@@ -1,0 +1,664 @@
+"""Widżet dziennika notatek z datą, godziną i osią czasu projekcji dla pojedynczego perfuma."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QDateTime, Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDateTimeEdit,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.models import (
+    NOTE_ENTRY_TYPE_LABELS,
+    NOTE_ENTRY_TYPES,
+    PerfumeNoteEntry,
+    compute_note_timelines,
+    parse_note_timestamp,
+)
+from src.ui.theme import DARK_PALETTE, ThemePalette
+from src.ui.widgets.colors import (
+    build_reminder_menu,
+    clear_layout_widgets,
+    install_no_wheel_without_focus,
+    set_plain_text_format,
+    show_plain_message,
+)
+
+if TYPE_CHECKING:
+    from src.database import PerfumeDatabase
+
+
+def _format_display_timestamp(iso_str: str) -> str:
+    dt = parse_note_timestamp(iso_str)
+    if dt is None:
+        return (iso_str or "")[:16].replace("T", " ")
+    return dt.strftime("%d.%m.%Y %H:%M")
+
+
+def _build_latest_session_summary(timeline: list[tuple[PerfumeNoteEntry, str]]) -> str:
+    """Tworzy krótkie podsumowanie najnowszego dnia testowego (np. 'Ostatni test (13.12): 6h 15m · 4 wpisy')."""
+    if not timeline:
+        return ""
+    latest_dt = parse_note_timestamp(timeline[0][0].created_at)
+    if latest_dt is None:
+        return f"Łącznie wpisów: {len(timeline)}"
+    latest_day = latest_dt.strftime("%Y-%m-%d")
+    same_day = [
+        (entry, elapsed)
+        for entry, elapsed in timeline
+        if (dt := parse_note_timestamp(entry.created_at)) is not None and dt.strftime("%Y-%m-%d") == latest_day
+    ]
+    day_label = latest_dt.strftime("%d.%m")
+    # Znajdź największy wyliczony czas od aplikacji w tym dniu
+    max_elapsed = ""
+    for _, elapsed in same_day:
+        if elapsed and elapsed != "+0h 00m":
+            max_elapsed = elapsed.lstrip("+")
+            break
+    if max_elapsed:
+        return f"Ostatni test ({day_label}): {max_elapsed} od aplikacji · {len(same_day)} wpisów (łącznie {len(timeline)})"
+    return f"Ostatni dzień ({day_label}): {len(same_day)} wpisów (łącznie {len(timeline)})"
+
+
+class _MultiLineNoteEdit(QPlainTextEdit):
+    """Wieloliniowe pole notatki: Enter dodaje nową linię, Ctrl+Enter zatwierdza wpis."""
+
+    submitRequested = Signal()
+
+    def setText(self, text: str) -> None:
+        self.setPlainText(text)
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if (
+            event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
+            self.submitRequested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class EditNoteEntryDialog(QDialog):
+    """Prosty dialog edycji pojedynczego wpisu dziennika (wieloliniowa treść, faza, data i godzina)."""
+
+    def __init__(self, entry: PerfumeNoteEntry, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edytuj wpis z dziennika")
+        self.resize(480, 280)
+        self.edited_type = entry.entry_type
+        self.edited_content = entry.content
+        self.edited_created_at = entry.created_at
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        row_top = QHBoxLayout()
+        row_top.setSpacing(8)
+        self._type_combo = QComboBox()
+        for key, lbl in NOTE_ENTRY_TYPES:
+            self._type_combo.addItem(lbl, key)
+        idx = self._type_combo.findData(entry.entry_type)
+        if idx >= 0:
+            self._type_combo.setCurrentIndex(idx)
+        install_no_wheel_without_focus(self._type_combo)
+
+        self._dt_edit = QDateTimeEdit()
+        self._dt_edit.setDisplayFormat("dd.MM.yyyy HH:mm")
+        self._dt_edit.setCalendarPopup(True)
+        install_no_wheel_without_focus(self._dt_edit)
+        parsed = parse_note_timestamp(entry.created_at)
+        if parsed is not None:
+            qdt = QDateTime(parsed.year, parsed.month, parsed.day, parsed.hour, parsed.minute, parsed.second)
+            self._dt_edit.setDateTime(qdt)
+        else:
+            self._dt_edit.setDateTime(QDateTime.currentDateTime())
+
+        row_top.addWidget(self._type_combo, 1)
+        row_top.addWidget(self._dt_edit)
+        root.addLayout(row_top)
+
+        self._content_edit = _MultiLineNoteEdit()
+        self._content_edit.setPlainText(entry.content)
+        self._content_edit.setPlaceholderText(
+            "Treść obserwacji (Enter = nowa linia, Ctrl+Enter = zapisz)..."
+        )
+        self._content_edit.setMinimumHeight(96)
+        self._content_edit.submitRequested.connect(self._on_accept)
+        root.addWidget(self._content_edit, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Anuluj")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("Zapisz")
+        btn_ok.setProperty("variant", "primary")
+        btn_ok.setDefault(True)
+        btn_ok.clicked.connect(self._on_accept)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        root.addLayout(btns)
+
+    def _on_accept(self) -> None:
+        self.edited_type = str(self._type_combo.currentData() or "note")
+        self.edited_content = self._content_edit.text().strip()
+        self.edited_created_at = self._dt_edit.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
+        self.accept()
+
+
+# Zachowaj dotychczasowy alias prywatny dla wstecznej kompatybilności (np. wear_log_tab / testy)
+_EditNoteEntryDialog = EditNoteEntryDialog
+
+
+class PerfumeNotesTimelineWidget(QWidget):
+    """Widżet osi czasu wielokrotnych notatek z datą, godziną i czasem od aplikacji."""
+
+    notesChanged = Signal()
+    reminderRequested = Signal(int, str)  # minutes, message
+
+    def __init__(
+        self,
+        palette: ThemePalette = DARK_PALETTE,
+        *,
+        compact: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._palette = palette
+        self._compact = compact
+        self._db: PerfumeDatabase | None = None
+        self._perfume_id: int | None = None
+        self._session_id: int | None = None
+        self._default_spot: str = ""
+        self._entries: list[PerfumeNoteEntry] = []
+        self._show_all: bool = False
+        self._preset_buttons: list[QPushButton] = []
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.setInterval(2000)
+        self._copy_reset_timer.timeout.connect(lambda: self._btn_copy_timeline.setText("📋 Kopiuj dziennik"))
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        # Podsumowanie najnowszego testu / liczby wpisów
+        self._summary_lbl = set_plain_text_format(QLabel(""))
+        self._summary_lbl.setProperty("muted", True)
+        self._summary_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        self._summary_lbl.hide()
+        root.addWidget(self._summary_lbl)
+
+        # Pasek dodawania: Start aplikacji + faza + opcjonalna własna data/godzina
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+
+        self._btn_start = QPushButton("🧴 Start aplikacji")
+        self._btn_start.setToolTip(
+            "Zapisuje dokładną godzinę aplikacji (0h 00m) — kolejne notatki automatycznie pokażą czas od psiknięcia"
+        )
+        self._btn_start.clicked.connect(self._on_log_start_clicked)
+
+        self._type_combo = QComboBox()
+        for key, lbl in NOTE_ENTRY_TYPES:
+            if key != "start":
+                self._type_combo.addItem(lbl, key)
+        # Domyślnie „Projekcja” lub „Notatka” — ustaw Notatka na start
+        note_idx = self._type_combo.findData("note")
+        if note_idx >= 0:
+            self._type_combo.setCurrentIndex(note_idx)
+        install_no_wheel_without_focus(self._type_combo)
+
+        self._chk_custom_time = QCheckBox("📅 Własna godzina")
+        self._chk_custom_time.toggled.connect(self._on_custom_time_toggled)
+
+        self._dt_edit = QDateTimeEdit()
+        self._dt_edit.setDisplayFormat("dd.MM.yyyy HH:mm")
+        self._dt_edit.setCalendarPopup(True)
+        self._dt_edit.setDateTime(QDateTime.currentDateTime())
+        install_no_wheel_without_focus(self._dt_edit)
+        self._dt_edit.hide()
+
+        self._btn_remind = QPushButton("⏰ ▾")
+        self._btn_remind.setToolTip("Ustaw przypomnienie o sprawdzeniu projekcji / bazy (30m, 1h, 2h, 4h)")
+        self._btn_remind.setMenu(
+            build_reminder_menu(
+                self._btn_remind,
+                self.reminderRequested.emit,
+                message_template="⏰ Minęło {duration} — sprawdź projekcję i dopisz obserwację w Dzienniku!",
+            )
+        )
+
+        top_row.addWidget(self._btn_start)
+        top_row.addWidget(self._type_combo)
+        top_row.addWidget(self._chk_custom_time)
+        top_row.addWidget(self._dt_edit)
+        top_row.addWidget(self._btn_remind)
+        top_row.addStretch()
+        root.addLayout(top_row)
+
+        # Wiersz wieloliniowej treści i przycisku Dodaj
+        input_row = QHBoxLayout()
+        input_row.setSpacing(6)
+        self._input_edit = _MultiLineNoteEdit()
+        self._input_edit.setPlaceholderText(
+            "Dodaj notatkę z godziną (Enter = nowa linia, Ctrl+Enter lub „＋ Dodaj” = zapisz wpis)..."
+        )
+        self._input_edit.setMinimumHeight(56)
+        self._input_edit.setMaximumHeight(96)
+        self._input_edit.submitRequested.connect(self._on_add_note_clicked)
+
+        self._btn_add = QPushButton("＋ Dodaj")
+        self._btn_add.setProperty("variant", "primary")
+        self._btn_add.clicked.connect(self._on_add_note_clicked)
+
+        input_row.addWidget(self._input_edit, 1)
+        input_row.addWidget(self._btn_add, 0, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(input_row)
+
+        # Pasek szybkich presetów obserwacji + filtr fazy + kopiowanie osi czasu
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(6)
+        self._preset_buttons = []
+        for label, entry_type, text_val in (
+            ("🌬️ Mocna projekcja", "projection", "Mocna, wyraźna projekcja"),
+            ("🫧 Bliskoskórny", "drydown", "Zapach osiadł blisko skóry"),
+            ("⏳ Wygasł", "fade", "Zapach wygasł / niewyczuwalny"),
+        ):
+            btn_p = QPushButton(label)
+            btn_p.setProperty("variant", "chip")
+            btn_p.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+            btn_p.setToolTip(f"Szybki wpis 1-klik: „{text_val}”")
+            btn_p.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_p.clicked.connect(
+                lambda _=False, et=entry_type, txt=text_val: self._on_quick_preset_clicked(et, txt)
+            )
+            self._preset_buttons.append(btn_p)
+            tools_row.addWidget(btn_p)
+
+        tools_row.addStretch()
+
+        self._filter_combo = QComboBox()
+        self._filter_combo.addItem("Wszystkie wpisy", "all")
+        for key, lbl in NOTE_ENTRY_TYPES:
+            self._filter_combo.addItem(lbl, key)
+        self._filter_combo.addItem("⚔️ Tylko z Areny", "arena")
+        self._filter_combo.setToolTip("Filtruj wpisy dziennika według fazy lub źródła")
+        install_no_wheel_without_focus(self._filter_combo)
+        self._filter_combo.currentIndexChanged.connect(self._render_entries)
+        tools_row.addWidget(self._filter_combo)
+
+        self._btn_copy_timeline = QPushButton("📋 Kopiuj dziennik")
+        self._btn_copy_timeline.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+        self._btn_copy_timeline.setToolTip("Kopiuje chronologiczną oś czasu testów (z czasami od aplikacji) do schowka")
+        self._btn_copy_timeline.clicked.connect(self._on_copy_timeline)
+        tools_row.addWidget(self._btn_copy_timeline)
+
+        root.addLayout(tools_row)
+
+        # Kontener na listę wpisów (oś czasu)
+        self._list_holder = QWidget()
+        self._list_holder.setObjectName("NotesTimelineHolder")
+        self._list_holder.setStyleSheet("#NotesTimelineHolder { background: transparent; }")
+        self._list_layout = QVBoxLayout(self._list_holder)
+        self._list_layout.setContentsMargins(0, 2, 0, 0)
+        self._list_layout.setSpacing(6)
+        root.addWidget(self._list_holder)
+
+        self._empty_lbl = set_plain_text_format(
+            QLabel("Brak wpisów w dzienniku. Kliknij „🧴 Start aplikacji” lub dopisz pierwszą obserwację z godziną.")
+        )
+        self._empty_lbl.setProperty("muted", True)
+        self._empty_lbl.setWordWrap(True)
+        self._empty_lbl.setStyleSheet("font-size: 11.5px; background: transparent;")
+        root.addWidget(self._empty_lbl)
+
+    def set_database(self, db: PerfumeDatabase | None) -> None:
+        self._db = db
+        self.reload()
+
+    def set_palette_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self._render_entries()
+
+    def set_context(
+        self,
+        perfume_id: int | None,
+        *,
+        session_id: int | None = None,
+        default_spot: str = "",
+    ) -> None:
+        self._perfume_id = int(perfume_id) if perfume_id is not None else None
+        self._session_id = int(session_id) if session_id is not None else None
+        self._default_spot = default_spot.strip()
+        self._show_all = False
+        self._input_edit.clear()
+        self._chk_custom_time.setChecked(False)
+        self._filter_combo.blockSignals(True)
+        self._filter_combo.setCurrentIndex(0)
+        self._filter_combo.blockSignals(False)
+        self.reload()
+
+    def reload(self) -> None:
+        if self._db is None or self._perfume_id is None:
+            self._entries = []
+            self._render_entries()
+            return
+        self._entries = self._db.list_perfume_notes(self._perfume_id)
+        self._render_entries()
+
+    def _on_custom_time_toggled(self, checked: bool) -> None:
+        if checked:
+            self._dt_edit.setDateTime(QDateTime.currentDateTime())
+        self._dt_edit.setVisible(checked)
+
+    def _selected_timestamp(self) -> str:
+        if self._chk_custom_time.isChecked():
+            return self._dt_edit.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
+        return ""
+
+    def _on_log_start_clicked(self) -> None:
+        if self._db is None or self._perfume_id is None:
+            return
+        custom_txt = self._input_edit.text().strip()
+        content = custom_txt or (f"Aplikacja ({self._default_spot})" if self._default_spot else "Aplikacja zapachu")
+        self._db.add_perfume_note(
+            self._perfume_id,
+            content,
+            entry_type="start",
+            created_at=self._selected_timestamp(),
+            session_id=self._session_id,
+        )
+        self._input_edit.clear()
+        self._chk_custom_time.setChecked(False)
+        self.reload()
+        self.notesChanged.emit()
+
+    def _on_quick_preset_clicked(self, entry_type: str, content: str) -> None:
+        if self._db is None or self._perfume_id is None:
+            return
+        self._db.add_perfume_note(
+            self._perfume_id,
+            content,
+            entry_type=entry_type,
+            created_at=self._selected_timestamp(),
+            session_id=self._session_id,
+        )
+        self._chk_custom_time.setChecked(False)
+        self.reload()
+        self.notesChanged.emit()
+
+    def _filtered_timeline(self) -> list[tuple[PerfumeNoteEntry, str]]:
+        timeline = compute_note_timelines(self._entries)
+        flt = str(self._filter_combo.currentData() or "all")
+        if flt == "all":
+            return timeline
+        if flt == "arena":
+            return [(e, el) for e, el in timeline if e.session_id is not None]
+        return [(e, el) for e, el in timeline if e.entry_type == flt]
+
+    def format_timeline_text(self) -> str:
+        """Formatuje widoczne wpisy osi czasu (z czasami od aplikacji) do skopiowania."""
+        rows = self._filtered_timeline()
+        if not rows:
+            return ""
+        lines: list[str] = []
+        for entry, elapsed in rows:
+            ts = _format_display_timestamp(entry.created_at)
+            el_part = f" [{elapsed}]" if elapsed else ""
+            type_lbl = NOTE_ENTRY_TYPE_LABELS.get(entry.entry_type, "📝 Notatka")
+            arena_part = " (Arena)" if entry.session_id is not None else ""
+            body = (entry.content or "").strip()
+            lines.append(f"{ts}{el_part} — {type_lbl}{arena_part}: {body}" if body else f"{ts}{el_part} — {type_lbl}{arena_part}")
+        return "\n".join(lines)
+
+    def _on_copy_timeline(self) -> None:
+        txt = self.format_timeline_text()
+        if not txt:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(txt)
+            self._btn_copy_timeline.setText("✓ Skopiowano")
+            self._copy_reset_timer.start()
+
+    def _on_add_note_clicked(self) -> None:
+        if self._db is None or self._perfume_id is None:
+            return
+        content = self._input_edit.text().strip()
+        entry_type = str(self._type_combo.currentData() or "note")
+        if not content:
+            # Pozwól na szybkie kliknięcie np. dla fazy „Zanik / Koniec” bez wpisywania tekstu
+            if entry_type == "fade":
+                content = "Zapach wygasł / niewyczuwalny"
+            else:
+                self._input_edit.setFocus()
+                return
+        self._db.add_perfume_note(
+            self._perfume_id,
+            content,
+            entry_type=entry_type,
+            created_at=self._selected_timestamp(),
+            session_id=self._session_id,
+        )
+        self._input_edit.clear()
+        self._chk_custom_time.setChecked(False)
+        self.reload()
+        self.notesChanged.emit()
+
+    def _on_edit_entry(self, entry: PerfumeNoteEntry) -> None:
+        if self._db is None or entry.id is None:
+            return
+        dlg = EditNoteEntryDialog(entry, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._db.update_perfume_note(
+                entry.id,
+                dlg.edited_content,
+                entry_type=dlg.edited_type,
+                created_at=dlg.edited_created_at,
+            )
+            self.reload()
+            self.notesChanged.emit()
+
+    def _on_delete_entry(self, note_id: int, preview: str = "") -> None:
+        if self._db is None:
+            return
+        snippet = (preview or "").strip()
+        if len(snippet) > 120:
+            snippet = snippet[:117] + "..."
+        msg = (
+            f"Czy na pewno usunąć ten wpis z dziennika notatek?\n\n„{snippet}”"
+            if snippet
+            else "Czy na pewno usunąć ten wpis z dziennika notatek?"
+        )
+        reply = show_plain_message(
+            self,
+            "Usuń notatkę",
+            msg,
+            icon=QMessageBox.Icon.Question,
+            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            default_button=QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._db.delete_perfume_note(note_id)
+        self.reload()
+        self.notesChanged.emit()
+
+    def _render_entries(self) -> None:
+        clear_layout_widgets(self._list_layout)
+        has_ctx = self._db is not None and self._perfume_id is not None
+        self._btn_start.setEnabled(has_ctx)
+        self._btn_add.setEnabled(has_ctx)
+        self._input_edit.setEnabled(has_ctx)
+        for btn_p in self._preset_buttons:
+            btn_p.setEnabled(has_ctx)
+
+        if not self._entries:
+            self._summary_lbl.hide()
+            self._btn_copy_timeline.setEnabled(False)
+            self._empty_lbl.setText(
+                "Brak wpisów w dzienniku. Kliknij „🧴 Start aplikacji” lub dopisz pierwszą obserwację z godziną."
+            )
+            self._empty_lbl.setVisible(True)
+            return
+
+        full_timeline = compute_note_timelines(self._entries)
+        summary = _build_latest_session_summary(full_timeline)
+        self._summary_lbl.setText(summary)
+        self._summary_lbl.setVisible(bool(summary))
+
+        timeline = self._filtered_timeline()
+        self._btn_copy_timeline.setEnabled(bool(timeline))
+        if not timeline:
+            self._empty_lbl.setText("Brak wpisów pasujących do wybranego filtra fazy.")
+            self._empty_lbl.setVisible(True)
+            return
+
+        self._empty_lbl.hide()
+
+        p = self._palette
+        base_limit = 20 if self._compact else 40
+        visible_timeline = timeline if self._show_all else timeline[:base_limit]
+        for entry, elapsed in visible_timeline:
+            row_card = QFrame()
+            row_card.setProperty("card", "subtle")
+            rl = QHBoxLayout(row_card)
+            rl.setContentsMargins(10, 6, 8, 6)
+            rl.setSpacing(8)
+
+            # Lewa część: data/godzina + odznaka czasu od aplikacji
+            ts_col = QVBoxLayout()
+            ts_col.setSpacing(1)
+            ts_lbl = set_plain_text_format(QLabel(_format_display_timestamp(entry.created_at)))
+            ts_lbl.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {p.text_muted}; background: transparent;")
+            ts_col.addWidget(ts_lbl)
+
+            if elapsed:
+                el_color = p.success if entry.entry_type == "start" else p.accent
+                el_lbl = set_plain_text_format(QLabel(elapsed))
+                el_lbl.setStyleSheet(f"font-size: 10.5px; font-weight: 700; color: {el_color}; background: transparent;")
+                ts_col.addWidget(el_lbl)
+            rl.addLayout(ts_col)
+
+            # Środek: faza + treść
+            body_col = QVBoxLayout()
+            body_col.setSpacing(2)
+            type_lbl_txt = NOTE_ENTRY_TYPE_LABELS.get(entry.entry_type, "📝 Notatka")
+            if entry.session_id is not None:
+                type_lbl_txt += " · ⚔️ Arena"
+            tag_lbl = set_plain_text_format(QLabel(type_lbl_txt))
+            tag_lbl.setStyleSheet(f"font-size: 10.5px; font-weight: 700; color: {p.blue}; background: transparent;")
+            body_col.addWidget(tag_lbl)
+
+            if entry.content:
+                txt_lbl = set_plain_text_format(QLabel(entry.content))
+                txt_lbl.setWordWrap(True)
+                txt_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                txt_lbl.setStyleSheet("font-size: 12px; background: transparent;")
+                body_col.addWidget(txt_lbl)
+            rl.addLayout(body_col, 1)
+
+            # Prawa część: Edytuj / Usuń (kompaktowy padding, aby ikony i napisy nie były obcinane przez globalny QSS)
+            btn_edit = QPushButton("✎ Edytuj")
+            btn_edit.setStyleSheet("padding: 3px 8px; font-size: 11px; min-height: 22px;")
+            btn_edit.setToolTip("Edytuj wpis, fazę lub godzinę")
+            btn_edit.clicked.connect(lambda _=False, ent=entry: self._on_edit_entry(ent))
+
+            btn_del = QPushButton("🗑 Usuń")
+            btn_del.setProperty("variant", "danger")
+            btn_del.setStyleSheet("padding: 3px 8px; font-size: 11px; min-height: 22px;")
+            btn_del.setToolTip("Usuń ten wpis")
+            if entry.id is not None:
+                preview_txt = f"{_format_display_timestamp(entry.created_at)} — {entry.content}".strip(" —")
+                btn_del.clicked.connect(
+                    lambda _=False, nid=int(entry.id), prev=preview_txt: self._on_delete_entry(nid, prev)
+                )
+            else:
+                btn_del.setEnabled(False)
+
+            rl.addWidget(btn_edit)
+            rl.addWidget(btn_del)
+            self._list_layout.addWidget(row_card)
+
+        if not self._show_all and len(timeline) > base_limit:
+            btn_more = QPushButton(f"Pokaż wszystkie wpisy ({len(timeline)})")
+            btn_more.setProperty("variant", "ghost")
+            btn_more.clicked.connect(self._on_show_all_clicked)
+            self._list_layout.addWidget(btn_more)
+
+    def _on_show_all_clicked(self) -> None:
+        self._show_all = True
+        self._render_entries()
+
+
+class PerfumeNotesDialog(QDialog):
+    """Szybkie okno dziennika notatek z datą i godziną (wywoływane np. z karty w Arenie Testów)."""
+
+    def __init__(
+        self,
+        db: PerfumeDatabase,
+        perfume_id: int,
+        title: str,
+        *,
+        session_id: int | None = None,
+        spot_label: str = "",
+        palette: ThemePalette = DARK_PALETTE,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"🕒 Dziennik notatek — {title}")
+        self.resize(620, 460)
+        self.changed = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        hdr = set_plain_text_format(QLabel(f"🕒 {title}" + (f" · {spot_label}" if spot_label else "")))
+        hdr.setProperty("sectionTitle", True)
+        root.addWidget(hdr)
+
+        self.timeline = PerfumeNotesTimelineWidget(palette=palette, compact=True, parent=self)
+        self.timeline.set_database(db)
+        self.timeline.set_context(perfume_id, session_id=session_id, default_spot=spot_label)
+        self.timeline.notesChanged.connect(self._mark_changed)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(self.timeline)
+        root.addWidget(scroll, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_close = QPushButton("Zamknij")
+        btn_close.setProperty("variant", "primary")
+        btn_close.clicked.connect(self.accept)
+        btns.addWidget(btn_close)
+        root.addLayout(btns)
+
+    def _mark_changed(self) -> None:
+        self.changed = True

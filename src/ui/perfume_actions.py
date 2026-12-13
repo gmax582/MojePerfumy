@@ -1,0 +1,516 @@
+"""Helpery menu kontekstowego PPM, ustawiania pozycji #N, usuwania i kopiowania perfuma między profilami."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QApplication, QInputDialog, QLabel, QMenu, QMessageBox, QWidget
+
+from src.database import PerfumeDatabase
+from src.deduplicator import PerfumeMatchIndex
+from src.enrichment import open_external_url
+from src.models import VALID_TIERS, Perfume, Shop, UserProfile
+from src.ui.profile_dialogs import prompt_pin_if_needed
+from src.ui.theme import ThemePalette
+from src.ui.widgets import (
+    DraggablePerfumeList,
+    escape_qt_mnemonic,
+    populate_copy_to_menu,
+    populate_other_profiles_menu,
+    show_plain_message,
+)
+
+
+def _populate_shop_submenu(
+    parent_menu: QMenu,
+    title: str,
+    shops: list[Shop],
+    on_select: Callable[[int], None],
+) -> None:
+    """Buduje ujednolicone podmenu wyboru sklepu (używane w menu pojedynczym i grupowym)."""
+    if not shops:
+        return
+    sub = parent_menu.addMenu(title)
+    for target_shop in shops:
+        if target_shop.id is None:
+            continue
+        sid = int(target_shop.id)
+        act = sub.addAction(f"🏪  {escape_qt_mnemonic(target_shop.name)}  ({target_shop.item_count})")
+        act.triggered.connect(lambda _=False, t_sid=sid: on_select(t_sid))
+
+
+def confirm_delete_perfume(parent: QWidget, perfume: Perfume) -> bool:
+    """Wyświetla ujednolicone okno potwierdzenia usunięcia perfuma (z ochroną PlainText)."""
+    reply = show_plain_message(
+        parent,
+        "Usuń perfum",
+        f"Czy na pewno usunąć „{perfume.display_title}”?",
+        icon=QMessageBox.Icon.Question,
+        buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        default_button=QMessageBox.StandardButton.No,
+    )
+    return reply == QMessageBox.StandardButton.Yes
+
+
+def prompt_set_rank_position(
+    parent: QWidget,
+    list_widget: DraggablePerfumeList,
+    perfume: Perfume,
+    *,
+    show_toast: Callable[[str], None],
+) -> None:
+    """Pyta o docelowe miejsce #N w rankingu i przesuwa wskazany klocek."""
+    total = list_widget.count()
+    if total <= 0:
+        return
+    if perfume.id is not None:
+        list_widget.select_by_id(perfume.id)
+    dlg = QInputDialog(parent)
+    dlg.setWindowTitle("Ustaw pozycję w rankingu")
+    dlg.setInputMode(QInputDialog.InputMode.IntInput)
+    dlg.setLabelText(f"Nowe miejsce dla „{perfume.display_title}” (1 – {total}):")
+    dlg.setIntRange(1, total)
+    dlg.setIntValue(max(1, min(total, perfume.rank_position + 1)))
+    for lbl in dlg.findChildren(QLabel):
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
+    if dlg.exec() == QInputDialog.DialogCode.Accepted:
+        pos = dlg.intValue()
+        list_widget.move_selected_to(pos - 1)
+        show_toast(f"✓ Przeniesiono „{perfume.display_title}” na #{pos}")
+
+
+def copy_perfume_to_other_profile(
+    parent: QWidget,
+    db: PerfumeDatabase,
+    *,
+    current_profile_id: int | None,
+    perfume: Perfume,
+    target_profile: UserProfile,
+    target_list: str,
+    palette: ThemePalette,
+    show_toast: Callable[[str], None],
+) -> None:
+    """Kopiuje specyfikację perfuma (bez prywatnych notatek/ocen) do innego profilu po weryfikacji PIN-u i duplikatów."""
+    if perfume.id is None or target_profile.id is None:
+        return
+    if not prompt_pin_if_needed(
+        db,
+        target_profile,
+        title="Weryfikacja profilu docelowego",
+        heading=f"Wpisz PIN profilu „{target_profile.name}”, aby skopiować tam zapach",
+        action_label="Kopiuj",
+        palette=palette,
+        parent=parent,
+    ):
+        return
+
+    target_shop_name = perfume.shop_name if (target_list == "shop" and perfume.list_type == "shop" and perfume.shop_name) else None
+    if target_list == "shop" and target_shop_name:
+        existing_shop = db.get_shop_by_name(target_shop_name, profile_id=target_profile.id)
+        existing_target = (
+            db.list_perfumes("shop", shop_id=existing_shop.id, profile_id=target_profile.id)
+            if existing_shop is not None
+            else []
+        )
+    else:
+        existing_target = db.list_perfumes(target_list, profile_id=target_profile.id)
+    hit = PerfumeMatchIndex(existing_target).find_match(perfume.display_title, mode="smart")
+    if hit is not None:
+        reply = show_plain_message(
+            parent,
+            "Możliwy duplikat w docelowym profilu",
+            f"Profil „{target_profile.name}” ma już podobny zapach („{hit[0]}”).\n\nSkopiować mimo to?",
+            icon=QMessageBox.Icon.Question,
+            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            default_button=QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+    copied = db.copy_perfume_to_profile(
+        perfume.id,
+        int(target_profile.id),
+        target_list_type=target_list,
+        target_shop_name=target_shop_name,
+        source_profile_id=current_profile_id,
+    )
+    dest_lbl = (
+        "Kolekcji"
+        if target_list == "owned"
+        else (
+            "Listy Życzeń"
+            if target_list == "wishlist"
+            else (f"sklepu „{copied.shop_name}”" if copied.shop_name else "Oferty sklepu")
+        )
+    )
+    show_toast(f"📤 Skopiowano „{perfume.display_title}” do {dest_lbl} profilu {target_profile.name}")
+
+
+def _copy_to_clipboard(text: str, label: str, show_toast: Callable[[str], None]) -> None:
+    if not text:
+        return
+    cb = QApplication.clipboard()
+    if cb is not None:
+        cb.setText(text)
+        show_toast(f"📋 Skopiowano {label} do schowka")
+
+
+def build_perfume_context_menu(
+    parent: QWidget,
+    *,
+    db: PerfumeDatabase,
+    current_profile_id: int | None,
+    perfume: Perfume,
+    list_type: str,
+    target_list: DraggablePerfumeList,
+    palette: ThemePalette,
+    on_manage_links: Callable[[Perfume], None],
+    on_refresh: Callable[[Perfume], None],
+    on_move_list: Callable[[Perfume], None],
+    on_delete: Callable[[Perfume], None],
+    show_toast: Callable[[str], None],
+    on_move_to_target: Callable[[Perfume, str], None] | None = None,
+    on_copy_to_target: Callable[[Perfume, str, int | None], None] | None = None,
+    available_shops: list[Shop] | None = None,
+    on_move_to_shop: Callable[[Perfume, int], None] | None = None,
+    on_log_application: Callable[[Perfume], None] | None = None,
+    on_open_notes_timeline: Callable[[Perfume], None] | None = None,
+    on_send_to_arena: Callable[[Perfume], None] | None = None,
+    on_open_layering: Callable[[Perfume], None] | None = None,
+    on_add_to_cart: Callable[[Perfume], None] | None = None,
+    on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+) -> QMenu:
+    """Buduje menu kontekstowe PPM dla karty perfuma (Kolekcja, Lista Życzeń, Oferta sklepu)."""
+    menu = QMenu(parent)
+
+    frag_url = perfume.fragrantica_url or perfume.fragrantica_en_url
+    if frag_url:
+        act_frag = menu.addAction("↗ Otwórz Fragrantica")
+        act_frag.triggered.connect(lambda: open_external_url(frag_url))
+    if perfume.parfumo_url:
+        act_parf = menu.addAction("↗ Otwórz Parfumo")
+        act_parf.triggered.connect(lambda: open_external_url(perfume.parfumo_url))
+    if perfume.perfumehub_url:
+        act_ph = menu.addAction("↗ Otwórz PerfumeHub")
+        act_ph.triggered.connect(lambda: open_external_url(perfume.perfumehub_url))
+
+    if not menu.isEmpty():
+        menu.addSeparator()
+
+    act_links = menu.addAction("🔗 Zarządzaj linkami / PerfumeHub...")
+    act_links.triggered.connect(lambda: on_manage_links(perfume))
+
+    act_ref = menu.addAction("🔄 Odśwież dane z sieci")
+    act_ref.triggered.connect(lambda: on_refresh(perfume))
+
+    # Podmenu kopiowania nazwy / linków do schowka
+    copy_clip_menu = menu.addMenu("📋 Kopiuj do schowka")
+    act_cp_name = copy_clip_menu.addAction("Nazwę zapachu")
+    act_cp_name.triggered.connect(lambda: _copy_to_clipboard(perfume.display_title, "nazwę zapachu", show_toast))
+    if frag_url:
+        act_cp_frag = copy_clip_menu.addAction("Link Fragrantica")
+        act_cp_frag.triggered.connect(lambda: _copy_to_clipboard(frag_url, "link Fragrantica", show_toast))
+    if perfume.parfumo_url:
+        act_cp_parf = copy_clip_menu.addAction("Link Parfumo")
+        act_cp_parf.triggered.connect(lambda: _copy_to_clipboard(perfume.parfumo_url, "link Parfumo", show_toast))
+    if perfume.perfumehub_url:
+        act_cp_ph = copy_clip_menu.addAction("Link PerfumeHub")
+        act_cp_ph.triggered.connect(lambda: _copy_to_clipboard(perfume.perfumehub_url, "link PerfumeHub", show_toast))
+
+    if (
+        on_log_application is not None
+        or on_open_notes_timeline is not None
+        or on_send_to_arena is not None
+        or (on_open_layering is not None and list_type == "owned")
+        or (on_add_to_cart is not None and list_type in ("wishlist", "shop"))
+        or (on_set_remaining_pct is not None and list_type == "owned")
+    ):
+        menu.addSeparator()
+        if on_log_application is not None:
+            act_wear = menu.addAction("🧴 Zapisz aplikację teraz (Start)")
+            act_wear.triggered.connect(lambda: on_log_application(perfume))
+        if on_open_notes_timeline is not None:
+            act_tl = menu.addAction("🕒 Otwórz dziennik notatek...")
+            act_tl.triggered.connect(lambda: on_open_notes_timeline(perfume))
+        if on_send_to_arena is not None:
+            act_ar = menu.addAction("⚔️ Wyślij do Areny Testów")
+            act_ar.triggered.connect(lambda: on_send_to_arena(perfume))
+        if on_open_layering is not None and list_type == "owned":
+            act_lay = menu.addAction("🧪 Dobierz do layeringu...")
+            act_lay.triggered.connect(lambda: on_open_layering(perfume))
+        if on_add_to_cart is not None and list_type in ("wishlist", "shop"):
+            act_cart = menu.addAction("🛒 Dodaj do koszyka zakupowego")
+            act_cart.triggered.connect(lambda: on_add_to_cart(perfume))
+        if on_set_remaining_pct is not None and list_type == "owned":
+            rem_menu = menu.addMenu("💧 Poziom flakonu")
+            for pct_val, pct_lbl in (
+                (100, "100% — Pełny"),
+                (75, "75%"),
+                (50, "50% — Połowa"),
+                (25, "25%"),
+                (10, "10% — Końcówka"),
+                (0, "0% — Pusty"),
+            ):
+                prefix = "✓ " if perfume.remaining_pct == pct_val else ""
+                act_p = rem_menu.addAction(f"{prefix}{pct_lbl}")
+                act_p.triggered.connect(lambda _=False, v=pct_val: on_set_remaining_pct(perfume, v))
+            rem_menu.addSeparator()
+            prefix_none = "✓ " if perfume.remaining_pct is None else ""
+            act_clr_rem = rem_menu.addAction(f"{prefix_none}✕ Nieśledzony")
+            act_clr_rem.triggered.connect(lambda: on_set_remaining_pct(perfume, None))
+
+    if target_list.dragEnabled() and target_list.count() > 1:
+        menu.addSeparator()
+        act_pos = menu.addAction("↕ Ustaw pozycję w rankingu (#N)...")
+        act_pos.triggered.connect(
+            lambda: prompt_set_rank_position(parent, target_list, perfume, show_toast=show_toast)
+        )
+        act_top = menu.addAction("⬆ Przenieś na #1")
+        act_top.triggered.connect(lambda: target_list.move_selected_to(0))
+
+    menu.addSeparator()
+    copy_cb = on_copy_to_target
+    if list_type == "shop":
+        if copy_cb is not None:
+            act_wl = menu.addAction("📋 Kopiuj na Listę Życzeń")
+            act_wl.triggered.connect(lambda: copy_cb(perfume, "wishlist", None))
+            act_own = menu.addAction("📋 Kupiłem! Kopiuj do Kolekcji")
+            act_own.triggered.connect(lambda: copy_cb(perfume, "owned", None))
+        elif on_move_to_target is not None:
+            act_wl = menu.addAction("📋 Kopiuj na Listę Życzeń")
+            act_wl.triggered.connect(lambda: on_move_to_target(perfume, "wishlist"))
+            act_own = menu.addAction("📋 Kupiłem! Kopiuj do Kolekcji")
+            act_own.triggered.connect(lambda: on_move_to_target(perfume, "owned"))
+        if available_shops:
+            other_shops = [s for s in available_shops if s.id is not None and s.id != perfume.shop_id]
+            if other_shops and copy_cb is not None:
+                _populate_shop_submenu(
+                    menu,
+                    "📋 Kopiuj do innego sklepu...",
+                    other_shops,
+                    lambda t_sid, p=perfume: copy_cb(p, "shop", t_sid),
+                )
+            if other_shops and on_move_to_shop is not None:
+                _populate_shop_submenu(
+                    menu,
+                    "🏪 Przenieś do innego sklepu...",
+                    other_shops,
+                    lambda t_sid, p=perfume: on_move_to_shop(p, t_sid),
+                )
+    else:
+        move_lbl = "✓ Mam! Przenieś do Kolekcji" if list_type == "wishlist" else "☆ Przenieś na Listę życzeń"
+        act_move = menu.addAction(move_lbl)
+        act_move.triggered.connect(lambda: on_move_list(perfume))
+        if copy_cb is not None:
+            copy_in_menu = menu.addMenu("📋 Kopiuj do...")
+            populate_copy_to_menu(
+                copy_in_menu,
+                list_type=list_type,
+                available_shops=available_shops or [],
+                current_shop_id=perfume.shop_id,
+                on_copy_target=lambda tgt, sid, p=perfume: copy_cb(p, tgt, sid),
+            )
+
+    other_profiles = [pr for pr in db.list_profiles() if pr.id != current_profile_id]
+    if other_profiles:
+        profiles_by_id = {int(pr.id): pr for pr in other_profiles if pr.id is not None}
+        copy_menu = menu.addMenu("📤 Kopiuj do profilu...")
+        populate_other_profiles_menu(
+            copy_menu,
+            profiles=other_profiles,
+            shop_label="🛒 Do Oferty sklepu",
+            on_copy_profile=lambda tid, tl, p=perfume: (
+                copy_perfume_to_other_profile(
+                    parent,
+                    db,
+                    current_profile_id=current_profile_id,
+                    perfume=p,
+                    target_profile=profiles_by_id[tid],
+                    target_list=tl,
+                    palette=palette,
+                    show_toast=show_toast,
+                )
+                if tid in profiles_by_id
+                else None
+            ),
+        )
+
+    menu.addSeparator()
+    act_del = menu.addAction("🗑 Usuń")
+    act_del.triggered.connect(lambda: on_delete(perfume))
+
+    return menu
+
+
+def exec_perfume_context_menu(
+    parent: QWidget,
+    *,
+    db: PerfumeDatabase,
+    current_profile_id: int | None,
+    perfume: Perfume,
+    global_pos: QPoint,
+    list_type: str,
+    target_list: DraggablePerfumeList,
+    palette: ThemePalette,
+    on_manage_links: Callable[[Perfume], None],
+    on_refresh: Callable[[Perfume], None],
+    on_move_list: Callable[[Perfume], None],
+    on_delete: Callable[[Perfume], None],
+    show_toast: Callable[[str], None],
+    on_move_to_target: Callable[[Perfume, str], None] | None = None,
+    on_copy_to_target: Callable[[Perfume, str, int | None], None] | None = None,
+    available_shops: list[Shop] | None = None,
+    on_move_to_shop: Callable[[Perfume, int], None] | None = None,
+    on_log_application: Callable[[Perfume], None] | None = None,
+    on_open_notes_timeline: Callable[[Perfume], None] | None = None,
+    on_send_to_arena: Callable[[Perfume], None] | None = None,
+    on_open_layering: Callable[[Perfume], None] | None = None,
+    on_add_to_cart: Callable[[Perfume], None] | None = None,
+    on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+) -> None:
+    """Buduje i wyświetla menu kontekstowe PPM dla karty perfuma (Kolekcja, Lista Życzeń, Oferta sklepu)."""
+    menu = build_perfume_context_menu(
+        parent,
+        db=db,
+        current_profile_id=current_profile_id,
+        perfume=perfume,
+        list_type=list_type,
+        target_list=target_list,
+        palette=palette,
+        on_manage_links=on_manage_links,
+        on_refresh=on_refresh,
+        on_move_list=on_move_list,
+        on_delete=on_delete,
+        show_toast=show_toast,
+        on_move_to_target=on_move_to_target,
+        on_copy_to_target=on_copy_to_target,
+        available_shops=available_shops,
+        on_move_to_shop=on_move_to_shop,
+        on_log_application=on_log_application,
+        on_open_notes_timeline=on_open_notes_timeline,
+        on_send_to_arena=on_send_to_arena,
+        on_open_layering=on_open_layering,
+        on_add_to_cart=on_add_to_cart,
+        on_set_remaining_pct=on_set_remaining_pct,
+    )
+    menu.exec(global_pos)
+
+
+def exec_batch_context_menu(
+    parent: QWidget,
+    *,
+    db: PerfumeDatabase,
+    current_profile_id: int | None,
+    count: int,
+    global_pos: QPoint,
+    list_type: str,
+    on_set_tier: Callable[[str], None],
+    on_set_kind: Callable[[str], None],
+    on_add_tag: Callable[[str], None],
+    on_refresh: Callable[[], None],
+    on_move_list: Callable[[], None],
+    on_copy_to_profile: Callable[[int, str], None],
+    on_delete: Callable[[], None],
+    quick_tags: list[str],
+    item_kinds: list[str],
+    on_move_to_target: Callable[[str], None] | None = None,
+    on_copy_to_target: Callable[[str, int | None], None] | None = None,
+    available_shops: list[Shop] | None = None,
+    current_shop_id: int | None = None,
+    on_move_to_shop: Callable[[int], None] | None = None,
+) -> None:
+    """Menu kontekstowe PPM dla wielokrotnego zaznaczenia (≥ 2 pozycji)."""
+    menu = QMenu(parent)
+    hdr = menu.addAction(f"✓ Zaznaczono {count} pozycji")
+    hdr.setEnabled(False)
+    menu.addSeparator()
+
+    tier_menu = menu.addMenu("🏅 Ustaw Tier")
+    for tier in VALID_TIERS:
+        act = tier_menu.addAction(f"Tier {tier}")
+        act.triggered.connect(lambda _=False, t=tier: on_set_tier(t))
+    tier_menu.addSeparator()
+    act_clr_tier = tier_menu.addAction("✕ Wyczyść tier")
+    act_clr_tier.triggered.connect(lambda: on_set_tier(""))
+
+    kind_menu = menu.addMenu("🧴 Ustaw formę")
+    for kind in item_kinds:
+        if not kind:
+            continue
+        act = kind_menu.addAction(escape_qt_mnemonic(kind))
+        act.triggered.connect(lambda _=False, k=kind: on_set_kind(k))
+    kind_menu.addSeparator()
+    act_clr_kind = kind_menu.addAction("✕ Wyczyść formę")
+    act_clr_kind.triggered.connect(lambda: on_set_kind(""))
+
+    tag_menu = menu.addMenu("🏷 Dodaj tag")
+    for tag in quick_tags:
+        act = tag_menu.addAction(escape_qt_mnemonic(tag))
+        act.triggered.connect(lambda _=False, tg=tag: on_add_tag(tg))
+
+    menu.addSeparator()
+    act_ref = menu.addAction(f"🔄 Odśwież zaznaczone z sieci ({count})")
+    act_ref.triggered.connect(on_refresh)
+
+    batch_copy_cb = on_copy_to_target
+    if list_type == "shop":
+        if batch_copy_cb is not None:
+            act_wl = menu.addAction(f"📋 Kopiuj zaznaczone na Listę Życzeń ({count})")
+            act_wl.triggered.connect(lambda: batch_copy_cb("wishlist", None))
+            act_own = menu.addAction(f"📋 Kupiłem! Kopiuj zaznaczone do Kolekcji ({count})")
+            act_own.triggered.connect(lambda: batch_copy_cb("owned", None))
+        elif on_move_to_target is not None:
+            act_wl = menu.addAction(f"📋 Kopiuj zaznaczone na Listę Życzeń ({count})")
+            act_wl.triggered.connect(lambda: on_move_to_target("wishlist"))
+            act_own = menu.addAction(f"📋 Kupiłem! Kopiuj zaznaczone do Kolekcji ({count})")
+            act_own.triggered.connect(lambda: on_move_to_target("owned"))
+        if available_shops:
+            target_shops = [s for s in available_shops if s.id is not None and s.id != current_shop_id]
+            if target_shops and batch_copy_cb is not None:
+                _populate_shop_submenu(
+                    menu,
+                    f"📋 Kopiuj zaznaczone ({count}) do sklepu...",
+                    target_shops,
+                    lambda t_sid: batch_copy_cb("shop", t_sid),
+                )
+            if target_shops and on_move_to_shop is not None:
+                _populate_shop_submenu(
+                    menu,
+                    f"🏪 Przenieś zaznaczone ({count}) do sklepu...",
+                    target_shops,
+                    on_move_to_shop,
+                )
+    else:
+        move_lbl = (
+            f"✓ Mam! Przenieś zaznaczone do Kolekcji ({count})"
+            if list_type == "wishlist"
+            else f"☆ Przenieś zaznaczone na Listę Życzeń ({count})"
+        )
+        act_move = menu.addAction(move_lbl)
+        act_move.triggered.connect(on_move_list)
+        if batch_copy_cb is not None:
+            copy_in_menu = menu.addMenu(f"📋 Kopiuj zaznaczone ({count}) do...")
+            populate_copy_to_menu(
+                copy_in_menu,
+                list_type=list_type,
+                available_shops=available_shops or [],
+                current_shop_id=current_shop_id,
+                on_copy_target=batch_copy_cb,
+            )
+
+    other_profiles = [pr for pr in db.list_profiles() if pr.id != current_profile_id]
+    if other_profiles:
+        copy_menu = menu.addMenu(f"📤 Kopiuj zaznaczone ({count}) do profilu...")
+        populate_other_profiles_menu(
+            copy_menu,
+            profiles=other_profiles,
+            shop_label="🛒 Do Oferty sklepu",
+            on_copy_profile=on_copy_to_profile,
+        )
+
+    menu.addSeparator()
+    act_del = menu.addAction(f"🗑 Usuń zaznaczone ({count})")
+    act_del.triggered.connect(on_delete)
+
+    menu.exec(global_pos)

@@ -1,0 +1,147 @@
+"""Wspólne, kanoniczne narzędzia normalizacji tekstu, ligatur, stężeń i marek wielowyrazowych."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+# Tabela rozkładu znaków, których standardowa normalizacja NFKD nie dekomponuje na ASCII.
+_LIGATURE_TABLE = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "L",
+        "œ": "oe",
+        "Œ": "OE",
+        "æ": "ae",
+        "Æ": "AE",
+        "ø": "o",
+        "Ø": "O",
+        "ß": "ss",
+        "đ": "d",
+        "Đ": "D",
+    }
+)
+
+# Kanoniczna lista popularnych marek wielowyrazowych (jedno źródło prawdy dla Fragrantica, PerfumeHub i Scento).
+KNOWN_MULTIWORD_BRANDS: frozenset[str] = frozenset(
+    {
+        "yves saint laurent",
+        "jean paul gaultier",
+        "parfums de marly",
+        "maison francis kurkdjian",
+        "ard al zaafaran",
+        "van cleef arpels",
+        "juliette has a gun",
+        "acqua di parma",
+        "tom ford",
+        "calvin klein",
+        "dolce gabbana",
+        "giorgio armani",
+        "emporio armani",
+        "paco rabanne",
+        "carolina herrera",
+        "louis vuitton",
+        "atelier cologne",
+        "jo malone",
+        "hugo boss",
+        "ralph lauren",
+        "marc jacobs",
+        "issey miyake",
+        "narciso rodriguez",
+        "roberto cavalli",
+        "salvatore ferragamo",
+        "bottega veneta",
+        "viktor rolf",
+        "fragrance world",
+        "paris corner",
+        "maison alhambra",
+        "swiss arabian",
+        "al haramain",
+        "french avenue",
+        "maison margiela",
+        "clive christian",
+        "frederic malle",
+        "tiziana terenzi",
+        "escentric molecules",
+        "essential parfums",
+        "memo paris",
+        "ex nihilo",
+        "le labo",
+        "bdk parfums",
+        "giardini di toscana",
+        "initio parfums",
+        "by kilian",
+        "kilian paris",
+        "nishane istanbul",
+        "penhaligons london",
+        "roja parfums",
+        "stephane humbert lucas",
+        "bortnikoff parfums",
+        "bond no 9",
+        "electimuss london",
+        "ormonde jayne",
+        "floris london",
+        "molinard parfums",
+        "santa maria novella",
+        "l artisan parfumeur",
+        "etat libre d orange",
+    }
+)
+
+_FILLER_BRAND_TOKENS: frozenset[str] = frozenset({"de", "la", "le", "les", "du", "des", "parfums", "perfumes"})
+
+
+def _build_multiword_token_prefixes() -> tuple[tuple[str, ...], ...]:
+    prefixes: set[tuple[str, ...]] = set()
+    for brand in KNOWN_MULTIWORD_BRANDS:
+        raw_parts = tuple(brand.split())
+        if len(raw_parts) >= 2:
+            prefixes.add(raw_parts)
+        stripped = tuple(tok for tok in raw_parts if tok not in _FILLER_BRAND_TOKENS)
+        if len(stripped) >= 2:
+            prefixes.add(stripped)
+        # Dodatkowo warianty z usuniętym 'di' (dla zapytań bez włoskiego przyimka)
+        no_di = tuple(tok for tok in stripped if tok != "di")
+        if len(no_di) >= 2:
+            prefixes.add(no_di)
+    return tuple(sorted(prefixes, key=lambda t: (-len(t), t)))
+
+
+MULTIWORD_BRAND_TOKEN_PREFIXES: tuple[tuple[str, ...], ...] = _build_multiword_token_prefixes()
+
+# Wspólne wzorce stężeń (silniejsze flankery jak Extrait / Elixir / Le Parfum mają wyższy priorytet niż ogólne EDP).
+CONCENTRATION_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:extrait\s+de\s+parfum|ekstrakt\s+perfum|extrait)\b", re.IGNORECASE), "Extrait de Parfum"),
+    (re.compile(r"\b(?:elixir)\b", re.IGNORECASE), "Elixir"),
+    (re.compile(r"\b(?:le\s+parfum|pure\s+parfum)\b", re.IGNORECASE), "Parfum"),
+    (re.compile(r"\b(?:eau\s+de\s+parfum|woda\s+perfumowana|edp)\b", re.IGNORECASE), "EDP"),
+    (re.compile(r"\b(?:eau\s+de\s+toilette|woda\s+toaletowa|edt)\b", re.IGNORECASE), "EDT"),
+    (re.compile(r"\b(?:eau\s+de\s+cologne|woda\s+kolońska|woda\s+kolonska|edc)\b", re.IGNORECASE), "EDC"),
+    (re.compile(r"\b(?:parfum)\b", re.IGNORECASE), "Parfum"),
+)
+
+
+def strip_diacritics(text: str) -> str:
+    """Usuwa znaki diakrytyczne oraz rozkłada ligatury (ł, œ, æ, ø, ß, đ) na ASCII."""
+    if not text:
+        return ""
+    translated = text.translate(_LIGATURE_TABLE)
+    nfkd = unicodedata.normalize("NFKD", translated)
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def normalize_key(text: str) -> str:
+    """Normalizuje etykietę/klucz domenowy bez diakrytyków i wielkości liter."""
+    if not text:
+        return ""
+    return " ".join(strip_diacritics(text).casefold().split())
+
+
+def extract_concentration_label(text: str) -> str:
+    """Wykrywa kanoniczną etykietę stężenia (Extrait / Elixir / Parfum / EDP / EDT / EDC)."""
+    if not text:
+        return ""
+    for pat, label in CONCENTRATION_LABEL_PATTERNS:
+        if pat.search(text):
+            return label
+    return ""

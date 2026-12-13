@@ -1,0 +1,205 @@
+"""Czysta logika filtrowania i wielowyrazowego wyszukiwania bez polskich znaków z wykluczaniem (-słowo)."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+from functools import lru_cache
+
+from src.models import Perfume
+from src.text_utils import strip_diacritics
+
+
+def normalize_search_text(text: str) -> str:
+    """Normalizuje tekst wyszukiwania: usuwa znaki diakrytyczne i sprowadza do małych liter."""
+    return strip_diacritics(text).lower().strip()
+
+
+def parse_search_query(query: str) -> tuple[list[str], list[str]]:
+    """Rozbija zapytanie na tokeny wymagane oraz wykluczane (poprzedzone znakiem '-', np. 'wanilia -oud')."""
+    norm = normalize_search_text(query)
+    include_tokens: list[str] = []
+    exclude_tokens: list[str] = []
+    for raw_tok in norm.split():
+        if raw_tok.startswith("-"):
+            cleaned = raw_tok.lstrip("-")
+            if cleaned:
+                exclude_tokens.append(cleaned)
+        elif raw_tok:
+            include_tokens.append(raw_tok)
+    return include_tokens, exclude_tokens
+
+
+def tokenize_search_query(query: str) -> list[str]:
+    """Rozbija zapytanie na znormalizowane tokeny wymagane (kompatybilność wsteczna)."""
+    include_tokens, _exclude = parse_search_query(query)
+    return include_tokens
+
+
+def build_search_haystack(p: Perfume) -> str:
+    """Buduje znormalizowany indeks tekstowy perfuma (nazwa, marka, opis, cena, rok, nuty, akordy, tagi, notatki)."""
+    raw = " ".join(
+        [
+            p.display_title,
+            p.brand,
+            p.official_name,
+            p.user_notes,
+            p.perfumer,
+            p.family,
+            p.subfamily,
+            p.gender,
+            p.concentration,
+            p.release_year,
+            p.volume,
+            p.item_kind,
+            p.price,
+            p.shop_name,
+            p.description,
+            " ".join(p.user_tags),
+            " ".join(a.name for a in p.accords),
+            " ".join(p.notes.all_notes()),
+            " ".join(p.signature_materials),
+            " ".join(p.character_words),
+            " ".join(p.similar_perfumes),
+        ]
+    )
+    return normalize_search_text(raw)
+
+
+def matches_gender_filter(p: Perfume, gender_f: str) -> bool:
+    """Sprawdza dopasowanie perfuma do wybranego filtra płci (PL, ASCII i EN)."""
+    if not gender_f:
+        return True
+    g = strip_diacritics(p.gender).lower().strip()
+    if gender_f == "male":
+        return g in ("meski", "meskie", "dla mezczyzn", "male", "men", "for men", "masculine")
+    if gender_f == "male_unisex":
+        return "strone meska" in g or g in ("male_unisex", "masculine unisex", "unisex (masculine)")
+    if gender_f == "unisex":
+        return g in (
+            "unisex",
+            "for women and men",
+            "for men and women",
+            "dla kobiet i mezczyzn",
+            "dla mezczyzn i kobiet",
+        )
+    if gender_f == "female_unisex":
+        return "strone damska" in g or g in ("female_unisex", "feminine unisex", "unisex (feminine)")
+    if gender_f == "female":
+        return g in ("damski", "damskie", "dla kobiet", "female", "women", "for women", "feminine")
+    return True
+
+
+@lru_cache(maxsize=256)
+def _compile_exclude_pattern(tok: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9]){re.escape(tok)}")
+
+
+def _compile_exclude_patterns(exclude_tokens: list[str] | None) -> list[re.Pattern[str]]:
+    if not exclude_tokens:
+        return []
+    return [_compile_exclude_pattern(tok) for tok in exclude_tokens]
+
+
+def _matches_haystack(
+    hay: str,
+    include_tokens: list[str] | None,
+    exclude_patterns: list[re.Pattern[str]] | None,
+) -> bool:
+    if include_tokens and not all(tok in hay for tok in include_tokens):
+        return False
+    return not (exclude_patterns and any(pat.search(hay) is not None for pat in exclude_patterns))
+
+
+def matches_collection_filters(
+    p: Perfume,
+    *,
+    query_tokens: list[str] | None = None,
+    exclude_tokens: list[str] | None = None,
+    exclude_patterns: list[re.Pattern[str]] | None = None,
+    tier_f: str = "",
+    season_f: str = "",
+    time_of_day_f: str = "",
+    gender_f: str = "",
+    kind_f: str = "",
+    status_f: str = "",
+    haystack: str | None = None,
+) -> bool:
+    """Sprawdza, czy perfum spełnia wszystkie aktywne filtry kolekcji (w tym wykluczenia i porę dnia)."""
+    if tier_f and p.tier != tier_f:
+        return False
+    if season_f and float(p.metrics.seasons.get(season_f, 0.0) or 0.0) < 60.0:
+        return False
+    if time_of_day_f and float(p.metrics.time_of_day.get(time_of_day_f, 0.0) or 0.0) < 60.0:
+        return False
+    if gender_f and not matches_gender_filter(p, gender_f):
+        return False
+    if kind_f and normalize_search_text(p.item_kind) != normalize_search_text(kind_f):
+        return False
+    if status_f == "missing" and p.primary_link and p.enrichment_status == "done":
+        return False
+    if status_f == "with_notes" and not p.user_notes.strip():
+        return False
+    if status_f == "low_level" and not (p.remaining_pct is not None and 0 < p.remaining_pct <= 20):
+        return False
+    if status_f == "empty_bottle" and not (p.remaining_pct is not None and p.remaining_pct == 0):
+        return False
+    if status_f == "unrated" and p.user_rating > 0:
+        return False
+    if status_f == "samples_decants" and normalize_search_text(p.item_kind) not in ("odlewka", "probka"):
+        return False
+    if query_tokens or exclude_tokens or exclude_patterns:
+        hay = haystack if haystack is not None else build_search_haystack(p)
+        pats = exclude_patterns if exclude_patterns is not None else _compile_exclude_patterns(exclude_tokens)
+        if not _matches_haystack(hay, query_tokens, pats):
+            return False
+    return True
+
+
+def filter_perfumes(
+    perfumes: Iterable[Perfume],
+    *,
+    query: str = "",
+    tier_f: str = "",
+    season_f: str = "",
+    time_of_day_f: str = "",
+    gender_f: str = "",
+    kind_f: str = "",
+    status_f: str = "",
+    haystack_cache: dict[int, str] | None = None,
+    arena_tested_ids: set[int] | None = None,
+    recent_worn_ids: set[int] | None = None,
+) -> list[Perfume]:
+    """Filtruje kolekcję z opcjonalnym cache'm znormalizowanych tekstów per perfume.id."""
+    include_tokens, exclude_tokens = parse_search_query(query)
+    exclude_patterns = _compile_exclude_patterns(exclude_tokens)
+    needs_hay = bool(include_tokens or exclude_patterns)
+    result: list[Perfume] = []
+    for p in perfumes:
+        if status_f == "not_in_arena" and arena_tested_ids is not None and p.id is not None and int(p.id) in arena_tested_ids:
+            continue
+        if status_f == "unworn_30d" and recent_worn_ids is not None and p.id is not None and int(p.id) in recent_worn_ids:
+            continue
+        # Najpierw tanie filtry metadanych, aby nie budować haystacka dla odrzuconych rekordów
+        if not matches_collection_filters(
+            p,
+            tier_f=tier_f,
+            season_f=season_f,
+            time_of_day_f=time_of_day_f,
+            gender_f=gender_f,
+            kind_f=kind_f,
+            status_f=status_f,
+        ):
+            continue
+        if needs_hay:
+            if haystack_cache is not None and p.id is not None:
+                hay = haystack_cache.get(p.id)
+                if hay is None:
+                    hay = build_search_haystack(p)
+                    haystack_cache[p.id] = hay
+            else:
+                hay = build_search_haystack(p)
+            if not _matches_haystack(hay, include_tokens, exclude_patterns):
+                continue
+        result.append(p)
+    return result

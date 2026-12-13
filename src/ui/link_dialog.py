@@ -1,0 +1,553 @@
+"""Dialog zarządzania linkami Fragrantica i Parfumo z bezpieczną wyszukiwarką kandydatów."""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from urllib.parse import urlencode
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.enrichment import CandidateLink, classify_supported_url, open_external_url
+from src.models import Perfume
+from src.ui.widgets import set_plain_text_format, show_plain_message
+from src.ui.workers import CandidateSearchThread
+
+# Trzyma referencje do odpiętych wątków wyszukiwania aż do ich naturalnego zakończenia (zero crashy QThread!)
+_DETACHED_SEARCH_THREADS: set[CandidateSearchThread] = set()
+
+
+def _release_detached_thread(thread: CandidateSearchThread) -> None:
+    """Zwalnia odpięty wątek wyszukiwania po jego zakończeniu bez przetrzymywania referencji do QDialog."""
+    _DETACHED_SEARCH_THREADS.discard(thread)
+    thread.deleteLater()
+
+
+def cleanup_detached_search_threads(timeout_ms: int = 1500) -> None:
+    """Anuluje i domyka wszystkie odpięte wątki wyszukiwania kandydatów ze wspólnym budżetem czasu."""
+    threads = list(_DETACHED_SEARCH_THREADS)
+    for thread in threads:
+        thread.cancel()
+    deadline = time.monotonic() + max(0.05, timeout_ms / 1000.0)
+    for thread in threads:
+        if thread.isRunning():
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            if remaining_ms > 0:
+                thread.wait(remaining_ms)
+        if not thread.isRunning():
+            _DETACHED_SEARCH_THREADS.discard(thread)
+
+
+@dataclass
+class LinksDialogResult:
+    fragrantica_url: str
+    parfumo_url: str
+    fragrantica_changed: bool
+    parfumo_changed: bool
+    fragrantica_cleared: bool
+    parfumo_cleared: bool
+    force_refresh: bool = False
+    perfumehub_url: str = ""
+    perfumehub_changed: bool = False
+    perfumehub_cleared: bool = False
+
+
+class ManageLinksDialog(QDialog):
+    """Pozwala edytować/czyścić linki Fragrantica, Parfumo i PerfumeHub oraz wybrać kandydata z wyszukiwarki."""
+
+    def __init__(
+        self,
+        perfume: Perfume,
+        parent: QWidget | None = None,
+        *,
+        catalog_cache: OrderedDict[str, list[tuple[str, str]]] | None = None,
+        breaker=None,
+        limiter=None,
+    ) -> None:
+        super().__init__(parent)
+        self._perfume = perfume
+        self._catalog_cache = catalog_cache
+        self._breaker = breaker
+        self._limiter = limiter
+        self._orig_frag = self._normalize_orig(perfume.fragrantica_url or perfume.fragrantica_en_url, "fragrantica")
+        self._orig_parfumo = self._normalize_orig(perfume.parfumo_url, "parfumo")
+        self._orig_perfumehub = self._normalize_orig(perfume.perfumehub_url, "perfumehub")
+        self._search_thread: CandidateSearchThread | None = None
+        self.result_data: LinksDialogResult | None = None
+
+        self.setWindowTitle(f"Zarządzaj linkami — {perfume.display_title}")
+        self.resize(700, 580)
+        self._build_ui()
+
+    @staticmethod
+    def _normalize_orig(raw: str, expected_src: str) -> str:
+        raw = (raw or "").strip()
+        if not raw:
+            return ""
+        src, norm = classify_supported_url(raw)
+        return norm if src == expected_src else raw
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        hdr = set_plain_text_format(QLabel(f"Linki dla: {self._perfume.display_title}"))
+        hdr.setProperty("sectionTitle", True)
+        root.addWidget(hdr)
+
+        # === SEKCJA 1: RĘCZNE POLA LINKÓW ===
+        links_card = QFrame()
+        links_card.setProperty("card", "true")
+        lc = QVBoxLayout(links_card)
+        lc.setContentsMargins(14, 12, 14, 12)
+        lc.setSpacing(10)
+
+        top_links_row = QHBoxLayout()
+        top_links_hdr = QLabel("Bezpośrednie linki portali")
+        top_links_hdr.setProperty("cardHeader", True)
+        self._btn_smart_paste = QPushButton("📋 Wklej ze schowka")
+        self._btn_smart_paste.setAutoDefault(False)
+        self._btn_smart_paste.setToolTip(
+            "Automatycznie rozpoznaje link Fragrantica, Parfumo lub PerfumeHub ze schowka i wstawia go we właściwe pole"
+        )
+        self._btn_smart_paste.clicked.connect(self._on_smart_paste)
+        top_links_row.addWidget(top_links_hdr)
+        top_links_row.addStretch()
+        top_links_row.addWidget(self._btn_smart_paste)
+        lc.addLayout(top_links_row)
+
+        f_lbl = QLabel("Link Fragrantica (.pl lub .com):")
+        f_lbl.setProperty("muted", True)
+        f_row = QHBoxLayout()
+        self._frag_edit = QLineEdit(self._orig_frag)
+        self._frag_edit.setPlaceholderText("https://www.fragrantica.pl/perfumy/...")
+        self._frag_edit.returnPressed.connect(self._on_accept)
+        self._frag_edit.textChanged.connect(self._validate_inputs_live)
+        self._btn_open_frag = QPushButton("↗")
+        self._btn_open_frag.setProperty("variant", "icon")
+        self._btn_open_frag.setAutoDefault(False)
+        self._btn_open_frag.setFixedWidth(34)
+        self._btn_open_frag.setToolTip("Otwórz wpisany link Fragrantica w przeglądarce")
+        self._btn_open_frag.clicked.connect(lambda: self._open_current_url(self._frag_edit, "fragrantica"))
+        btn_find_frag = QPushButton("🔍 Szukaj Fragrantica")
+        btn_find_frag.setAutoDefault(False)
+        btn_find_frag.setFixedWidth(158)
+        btn_find_frag.setToolTip("Otwiera wyszukiwarkę Fragrantica.pl w przeglądarce, aby łatwo skopiować link")
+        btn_find_frag.clicked.connect(self._open_fragrantica_browser_search)
+        btn_clr_f = QPushButton("✕")
+        btn_clr_f.setProperty("variant", "icon")
+        btn_clr_f.setAutoDefault(False)
+        btn_clr_f.setToolTip("Wyczyść link Fragrantica")
+        btn_clr_f.setFixedWidth(34)
+        btn_clr_f.clicked.connect(self._frag_edit.clear)
+        f_row.addWidget(self._frag_edit, 1)
+        f_row.addWidget(self._btn_open_frag)
+        f_row.addWidget(btn_find_frag)
+        f_row.addWidget(btn_clr_f)
+        lc.addWidget(f_lbl)
+        lc.addLayout(f_row)
+
+        p_lbl = QLabel("Link Parfumo (.com, .net lub .de):")
+        p_lbl.setProperty("muted", True)
+        p_row = QHBoxLayout()
+        self._parfumo_edit = QLineEdit(self._orig_parfumo)
+        self._parfumo_edit.setPlaceholderText("https://www.parfumo.com/Perfumes/...")
+        self._parfumo_edit.returnPressed.connect(self._on_accept)
+        self._parfumo_edit.textChanged.connect(self._validate_inputs_live)
+        self._btn_open_parf = QPushButton("↗")
+        self._btn_open_parf.setProperty("variant", "icon")
+        self._btn_open_parf.setAutoDefault(False)
+        self._btn_open_parf.setFixedWidth(34)
+        self._btn_open_parf.setToolTip("Otwórz wpisany link Parfumo w przeglądarce")
+        self._btn_open_parf.clicked.connect(lambda: self._open_current_url(self._parfumo_edit, "parfumo"))
+        btn_find_parfumo = QPushButton("🔍 Szukaj Parfumo")
+        btn_find_parfumo.setAutoDefault(False)
+        btn_find_parfumo.setFixedWidth(158)
+        btn_find_parfumo.setToolTip("Otwiera wyszukiwarkę Parfumo w przeglądarce, aby łatwo skopiować link")
+        btn_find_parfumo.clicked.connect(self._open_parfumo_browser_search)
+        btn_clr_p = QPushButton("✕")
+        btn_clr_p.setProperty("variant", "icon")
+        btn_clr_p.setAutoDefault(False)
+        btn_clr_p.setToolTip("Wyczyść link Parfumo")
+        btn_clr_p.setFixedWidth(34)
+        btn_clr_p.clicked.connect(self._parfumo_edit.clear)
+        p_row.addWidget(self._parfumo_edit, 1)
+        p_row.addWidget(self._btn_open_parf)
+        p_row.addWidget(btn_find_parfumo)
+        p_row.addWidget(btn_clr_p)
+        lc.addWidget(p_lbl)
+        lc.addLayout(p_row)
+
+        ph_lbl = QLabel("Link PerfumeHub.pl (ceny i przelicznik za 100 ml):")
+        ph_lbl.setProperty("muted", True)
+        ph_row = QHBoxLayout()
+        self._perfumehub_edit = QLineEdit(self._orig_perfumehub)
+        self._perfumehub_edit.setPlaceholderText("https://perfumehub.pl/...")
+        self._perfumehub_edit.returnPressed.connect(self._on_accept)
+        self._perfumehub_edit.textChanged.connect(self._validate_inputs_live)
+        self._btn_open_ph = QPushButton("↗")
+        self._btn_open_ph.setProperty("variant", "icon")
+        self._btn_open_ph.setAutoDefault(False)
+        self._btn_open_ph.setFixedWidth(34)
+        self._btn_open_ph.setToolTip("Otwórz wpisany link PerfumeHub w przeglądarce")
+        self._btn_open_ph.clicked.connect(lambda: self._open_current_url(self._perfumehub_edit, "perfumehub"))
+        btn_find_ph = QPushButton("🔍 Szukaj PerfumeHub")
+        btn_find_ph.setAutoDefault(False)
+        btn_find_ph.setFixedWidth(158)
+        btn_find_ph.setToolTip("Otwiera wyszukiwarkę PerfumeHub.pl w przeglądarce, aby łatwo skopiować link")
+        btn_find_ph.clicked.connect(self._open_perfumehub_browser_search)
+        btn_clr_ph = QPushButton("✕")
+        btn_clr_ph.setProperty("variant", "icon")
+        btn_clr_ph.setAutoDefault(False)
+        btn_clr_ph.setToolTip("Wyczyść link PerfumeHub")
+        btn_clr_ph.setFixedWidth(34)
+        btn_clr_ph.clicked.connect(self._perfumehub_edit.clear)
+        ph_row.addWidget(self._perfumehub_edit, 1)
+        ph_row.addWidget(self._btn_open_ph)
+        ph_row.addWidget(btn_find_ph)
+        ph_row.addWidget(btn_clr_ph)
+        lc.addWidget(ph_lbl)
+        lc.addLayout(ph_row)
+
+        self._validation_lbl = set_plain_text_format(QLabel(""))
+        self._validation_lbl.setWordWrap(True)
+        self._validation_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        self._validation_lbl.hide()
+        lc.addWidget(self._validation_lbl)
+
+        root.addWidget(links_card)
+
+        # === SEKCJA 2: WYSZUKIWARKA KANDYDATÓW FRAGRANTICA ===
+        search_card = QFrame()
+        search_card.setProperty("card", "true")
+        sc = QVBoxLayout(search_card)
+        sc.setContentsMargins(14, 12, 14, 12)
+        sc.setSpacing(8)
+
+        s_hdr = QLabel("Wyszukaj i wybierz kandydata na Fragrantica")
+        s_hdr.setProperty("cardHeader", True)
+        sc.addWidget(s_hdr)
+
+        s_row = QHBoxLayout()
+        self._query_edit = QLineEdit(self._perfume.display_title)
+        self._query_edit.setPlaceholderText("Wpisz markę i nazwę zapachu...")
+        self._query_edit.returnPressed.connect(self._start_candidate_search)
+        self._btn_search = QPushButton("🔍 Szukaj na Fragrantica")
+        self._btn_search.setAutoDefault(False)
+        self._btn_search.clicked.connect(self._start_candidate_search)
+        self._btn_cancel_search = QPushButton("⏹ Anuluj")
+        self._btn_cancel_search.setAutoDefault(False)
+        self._btn_cancel_search.hide()
+        self._btn_cancel_search.clicked.connect(self._cancel_candidate_search)
+        s_row.addWidget(self._query_edit, 1)
+        s_row.addWidget(self._btn_search)
+        s_row.addWidget(self._btn_cancel_search)
+        sc.addLayout(s_row)
+
+        self._search_status = set_plain_text_format(
+            QLabel("Kliknij „Szukaj na Fragrantica”, aby zobaczyć listę pasujących stron do wyboru.")
+        )
+        self._search_status.setProperty("muted", True)
+        self._search_status.setStyleSheet("font-size: 11px; background: transparent;")
+        sc.addWidget(self._search_status)
+
+        self._cand_list = QListWidget()
+        self._cand_list.setObjectName("CandidateList")
+        self._cand_list.setMinimumHeight(140)
+        self._cand_list.itemClicked.connect(self._on_candidate_picked)
+        self._cand_list.itemDoubleClicked.connect(self._on_candidate_double_clicked)
+        self._cand_list.currentItemChanged.connect(self._on_candidate_selection_changed)
+        sc.addWidget(self._cand_list, 1)
+
+        cand_actions = QHBoxLayout()
+        self._btn_preview_cand = QPushButton("↗ Podgląd zaznaczonego w przeglądarce")
+        self._btn_preview_cand.setAutoDefault(False)
+        self._btn_preview_cand.setEnabled(False)
+        self._btn_preview_cand.clicked.connect(self._on_preview_candidate)
+        cand_actions.addWidget(self._btn_preview_cand)
+        cand_actions.addStretch()
+        sc.addLayout(cand_actions)
+
+        root.addWidget(search_card, 1)
+
+        # === PRZYCISKI OK / ANULUJ ===
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Anuluj")
+        btn_cancel.setAutoDefault(False)
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("💾 Zapisz i pobierz dane")
+        btn_save.setProperty("variant", "primary")
+        btn_save.setDefault(True)
+        btn_save.clicked.connect(self._on_accept)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_save)
+        root.addLayout(btns)
+        self._validate_inputs_live()
+
+    def _on_smart_paste(self) -> None:
+        cb = QApplication.clipboard()
+        raw = (cb.text() if cb is not None else "").strip()
+        if not raw:
+            self._show_validation_hint("Schowek jest pusty — skopiuj link Fragrantica, Parfumo lub PerfumeHub.", is_error=True)
+            return
+        src, norm = classify_supported_url(raw)
+        if src == "fragrantica":
+            self._frag_edit.setText(norm)
+            self._show_validation_hint("✓ Wklejono rozpoznany link Fragrantica.", is_error=False)
+        elif src == "parfumo":
+            self._parfumo_edit.setText(norm)
+            self._show_validation_hint("✓ Wklejono rozpoznany link Parfumo.", is_error=False)
+        elif src == "perfumehub":
+            self._perfumehub_edit.setText(norm)
+            self._show_validation_hint("✓ Wklejono rozpoznany link PerfumeHub.", is_error=False)
+        else:
+            self._show_validation_hint(
+                "⚠️ Nie rozpoznano w schowku adresu z Fragrantica, Parfumo ani PerfumeHub.",
+                is_error=True,
+            )
+
+    def _show_validation_hint(self, text: str, *, is_error: bool) -> None:
+        self._validation_lbl.setText(text)
+        self._validation_lbl.setProperty("tone", "danger" if is_error else "success")
+        self._validation_lbl.style().unpolish(self._validation_lbl)
+        self._validation_lbl.style().polish(self._validation_lbl)
+        self._validation_lbl.setVisible(bool(text))
+
+    def _validate_inputs_live(self) -> None:
+        errors: list[str] = []
+        checks = (
+            (self._frag_edit, self._btn_open_frag, "fragrantica", "Fragrantica (.pl/.com)"),
+            (self._parfumo_edit, self._btn_open_parf, "parfumo", "Parfumo (.com/.net/.de)"),
+            (self._perfumehub_edit, self._btn_open_ph, "perfumehub", "PerfumeHub.pl"),
+        )
+        for edit, btn_open, expected_src, label in checks:
+            raw = edit.text().strip()
+            if not raw:
+                btn_open.setEnabled(False)
+                continue
+            src, _norm = classify_supported_url(raw)
+            valid = src == expected_src
+            btn_open.setEnabled(valid)
+            if not valid:
+                errors.append(label)
+        if errors:
+            self._show_validation_hint(
+                f"⚠️ Niepoprawny adres w polu: {', '.join(errors)}.",
+                is_error=True,
+            )
+        else:
+            self._validation_lbl.hide()
+
+    @staticmethod
+    def _open_current_url(edit: QLineEdit, expected_src: str) -> None:
+        raw = edit.text().strip()
+        if not raw:
+            return
+        src, norm = classify_supported_url(raw)
+        if src == expected_src and norm:
+            open_external_url(norm)
+
+    def _open_fragrantica_browser_search(self) -> None:
+        query = self._query_edit.text().strip() or self._perfume.display_title
+        qs = urlencode({"query": query})
+        open_external_url(f"https://www.fragrantica.pl/szukaj/?{qs}")
+
+    def _open_parfumo_browser_search(self) -> None:
+        query = self._query_edit.text().strip() or self._perfume.display_title
+        qs = urlencode({"in": "1", "filter": query})
+        open_external_url(f"https://www.parfumo.com/s_perfumes_x.php?{qs}")
+
+    def _open_perfumehub_browser_search(self) -> None:
+        query = self._query_edit.text().strip() or self._perfume.display_title
+        qs = urlencode({"q": query})
+        open_external_url(f"https://perfumehub.pl/search?{qs}")
+
+    def _start_candidate_search(self) -> None:
+        query = self._query_edit.text().strip()
+        if not query:
+            return
+        if self._search_thread is not None and self._search_thread.isRunning():
+            return
+        self._btn_search.setEnabled(False)
+        self._btn_cancel_search.show()
+        self._btn_preview_cand.setEnabled(False)
+        self._cand_list.clear()
+        self._search_status.setText(f"⏳ Szukam „{query}” w Fragrantica...")
+        parfumo_hint = self._parfumo_edit.text().strip() or self._perfume.parfumo_url
+        thread = CandidateSearchThread(
+            query,
+            parent=None,
+            brand_hint=self._perfume.brand,
+            parfumo_url=parfumo_hint,
+            catalog_cache=self._catalog_cache,
+            breaker=self._breaker,
+            limiter=self._limiter,
+        )
+        thread.candidatesReady.connect(self._on_candidates_ready)
+        thread.searchFailed.connect(self._on_search_failed)
+        thread.finished.connect(self._on_active_thread_finished)
+        thread.finished.connect(lambda t=thread: _release_detached_thread(t))
+        self._search_thread = thread
+        _DETACHED_SEARCH_THREADS.add(thread)
+        thread.start()
+
+    def _cancel_candidate_search(self) -> None:
+        self._detach_active_search()
+        self._btn_search.setEnabled(True)
+        self._btn_cancel_search.hide()
+        self._search_status.setText("Anulowano wyszukiwanie kandydatów.")
+
+    def _on_active_thread_finished(self) -> None:
+        sender = self.sender()
+        if sender is self._search_thread:
+            self._search_thread = None
+            self._btn_search.setEnabled(True)
+            self._btn_cancel_search.hide()
+
+    def _on_candidates_ready(self, candidates: list[CandidateLink]) -> None:
+        self._btn_search.setEnabled(True)
+        self._btn_cancel_search.hide()
+        self._cand_list.clear()
+        if not candidates:
+            self._search_status.setText("Nie znaleziono pasujących stron — spróbuj zmienić zapytanie albo wklej link ręcznie.")
+            return
+        self._search_status.setText(
+            f"Znaleziono {len(candidates)} propozycji — kliknij wybraną pozycję, aby wstawić link (2× klik = zapisz):"
+        )
+        for cand in candidates:
+            pct = min(100, int(cand.score * 75))
+            item = QListWidgetItem(f"[{pct}%] {cand.title}\n    {cand.url}")
+            item.setData(Qt.ItemDataRole.UserRole, cand.url)
+            self._cand_list.addItem(item)
+
+    def _on_search_failed(self, err: str) -> None:
+        self._btn_search.setEnabled(True)
+        self._btn_cancel_search.hide()
+        self._search_status.setText(f"Błąd wyszukiwania: {err}")
+
+    def _on_candidate_selection_changed(self, current: QListWidgetItem | None, _previous) -> None:
+        self._btn_preview_cand.setEnabled(current is not None and bool(current.data(Qt.ItemDataRole.UserRole)))
+
+    def _on_preview_candidate(self) -> None:
+        item = self._cand_list.currentItem()
+        if item is not None:
+            url = item.data(Qt.ItemDataRole.UserRole)
+            if url:
+                open_external_url(str(url))
+
+    def _on_candidate_picked(self, item: QListWidgetItem) -> None:
+        url = item.data(Qt.ItemDataRole.UserRole)
+        if url:
+            self._frag_edit.setText(str(url))
+            self._btn_preview_cand.setEnabled(True)
+
+    def _on_candidate_double_clicked(self, item: QListWidgetItem) -> None:
+        self._on_candidate_picked(item)
+        self._on_accept()
+
+    def _on_accept(self) -> None:
+        raw_frag = self._frag_edit.text().strip()
+        raw_parf = self._parfumo_edit.text().strip()
+        raw_ph = self._perfumehub_edit.text().strip()
+
+        norm_frag = ""
+        if raw_frag:
+            src, norm_frag = classify_supported_url(raw_frag)
+            if src != "fragrantica":
+                show_plain_message(
+                    self,
+                    "Nieprawidłowy link Fragrantica",
+                    "Podaj poprawny adres ze strony fragrantica.pl lub fragrantica.com (albo pozostaw pole puste).",
+                    icon=QMessageBox.Icon.Warning,
+                )
+                self._frag_edit.setFocus()
+                self._frag_edit.selectAll()
+                return
+
+        norm_parf = ""
+        if raw_parf:
+            src, norm_parf = classify_supported_url(raw_parf)
+            if src != "parfumo":
+                show_plain_message(
+                    self,
+                    "Nieprawidłowy link Parfumo",
+                    "Podaj poprawny adres ze strony parfumo.com, parfumo.net lub parfumo.de (albo pozostaw pole puste).",
+                    icon=QMessageBox.Icon.Warning,
+                )
+                self._parfumo_edit.setFocus()
+                self._parfumo_edit.selectAll()
+                return
+
+        norm_ph = ""
+        if raw_ph:
+            src, norm_ph = classify_supported_url(raw_ph)
+            if src != "perfumehub":
+                show_plain_message(
+                    self,
+                    "Nieprawidłowy link PerfumeHub",
+                    "Podaj poprawny adres ze strony perfumehub.pl (albo pozostaw pole puste).",
+                    icon=QMessageBox.Icon.Warning,
+                )
+                self._perfumehub_edit.setFocus()
+                self._perfumehub_edit.selectAll()
+                return
+
+        frag_changed = norm_frag != self._orig_frag
+        parf_changed = norm_parf != self._orig_parfumo
+        ph_changed = norm_ph != self._orig_perfumehub
+        frag_cleared = not norm_frag and bool(self._orig_frag)
+        parf_cleared = not norm_parf and bool(self._orig_parfumo)
+        ph_cleared = not norm_ph and bool(self._orig_perfumehub)
+        unchanged_with_links = not (
+            frag_changed or parf_changed or ph_changed or frag_cleared or parf_cleared or ph_cleared
+        ) and bool(norm_frag or norm_parf or norm_ph)
+
+        self.result_data = LinksDialogResult(
+            fragrantica_url=norm_frag,
+            parfumo_url=norm_parf,
+            fragrantica_changed=frag_changed,
+            parfumo_changed=parf_changed,
+            fragrantica_cleared=frag_cleared,
+            parfumo_cleared=parf_cleared,
+            force_refresh=unchanged_with_links,
+            perfumehub_url=norm_ph,
+            perfumehub_changed=ph_changed,
+            perfumehub_cleared=ph_cleared,
+        )
+        self.accept()
+
+    def _detach_active_search(self) -> None:
+        thread = self._search_thread
+        if thread is None:
+            return
+        self._search_thread = None
+        for sig, slot in (
+            (thread.candidatesReady, self._on_candidates_ready),
+            (thread.searchFailed, self._on_search_failed),
+            (thread.finished, self._on_active_thread_finished),
+        ):
+            with contextlib.suppress(RuntimeError, TypeError):
+                sig.disconnect(slot)
+        thread.cancel()
+
+    def done(self, result: int) -> None:
+        self._detach_active_search()
+        super().done(result)

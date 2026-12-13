@@ -1,0 +1,723 @@
+"""Okna dialogowe zakładki Sklepy: edytor sklepu, wybór sklepu docelowego oraz wklejanie oferty sklepu."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.deduplicator import deduplicate_store_list
+from src.models import (
+    MAX_SHOP_NAME_LEN,
+    MAX_SHOP_NOTES_LEN,
+    CleanedPerfumeEntry,
+    DuplicateMatch,
+    Perfume,
+    Shop,
+    validate_shop_name,
+    validate_shop_notes,
+)
+from src.ui.shop_picker_widget import populate_shop_target_combo, validate_new_shop_name
+from src.ui.widgets import escape_qt_mnemonic, plain_tooltip, set_plain_text_format, show_plain_message
+
+ALL_SHOPS_ID = -1
+NEW_SHOP_SENTINEL = -2
+
+
+def _confirm_replace_shop_offer(parent: QWidget, shop_name: str, existing_count: int) -> bool:
+    """Wymaga jawnego potwierdzenia przed nadpisaniem niepustej oferty wybranego sklepu."""
+    if existing_count <= 0:
+        return True
+    reply = show_plain_message(
+        parent,
+        "Potwierdź zastąpienie oferty sklepu",
+        f"Sklep „{shop_name}” zawiera obecnie {existing_count} pozycji.\n"
+        "Zastąpienie trwale usunie dotychczasową ofertę tego sklepu i wstawi nową listę.\n\n"
+        "Czy na pewno chcesz zastąpić obecną ofertę?",
+        icon=QMessageBox.Icon.Question,
+        buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        default_button=QMessageBox.StandardButton.No,
+    )
+    return reply == QMessageBox.StandardButton.Yes
+
+
+class ShopEditorDialog(QDialog):
+    """Kompaktowe okno tworzenia lub edycji nazwy i notatki sklepu/sprzedawcy (np. dv44)."""
+
+    def __init__(
+        self,
+        existing_names: list[str],
+        *,
+        shop: Shop | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._shop = shop
+        self._existing_cf = {
+            n.strip().casefold()
+            for n in existing_names
+            if shop is None or n.strip().casefold() != shop.name.strip().casefold()
+        }
+        self.saved_name: str = ""
+        self.saved_notes: str = ""
+
+        is_edit = shop is not None
+        self.setWindowTitle(f"Edytuj sklep „{shop.name}”" if is_edit and shop else "Nowy sklep / sprzedawca")
+        self.setMinimumWidth(420)
+        self.setModal(True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        hdr = QLabel("Edytuj dane sklepu lub sprzedawcy" if is_edit else "Dodaj nowy sklep lub sprzedawcę")
+        hdr.setProperty("sectionTitle", True)
+        root.addWidget(hdr)
+
+        lbl_name = QLabel("Nazwa sklepu / sprzedawcy *")
+        lbl_name.setProperty("muted", True)
+        self.name_edit = QLineEdit(shop.name if shop else "")
+        self.name_edit.setMaxLength(MAX_SHOP_NAME_LEN)
+        self.name_edit.setPlaceholderText("np. dv44, stragan Wykop, Notino, rozlewnia...")
+        self.name_edit.textChanged.connect(lambda: self._error_lbl.hide())
+        root.addWidget(lbl_name)
+        root.addWidget(self.name_edit)
+
+        lbl_notes = QLabel("Notatka (opcjonalnie: kontakt, szkło, wysyłka)")
+        lbl_notes.setProperty("muted", True)
+        self.notes_edit = QLineEdit(shop.notes if shop else "")
+        self.notes_edit.setMaxLength(MAX_SHOP_NOTES_LEN)
+        self.notes_edit.setPlaceholderText("np. Szkło 3 zł, InPost 11.50, kontakt Wykop/FB...")
+        root.addWidget(lbl_notes)
+        root.addWidget(self.notes_edit)
+
+        self._error_lbl = set_plain_text_format(QLabel(""))
+        self._error_lbl.setProperty("tone", "danger")
+        self._error_lbl.setWordWrap(True)
+        self._error_lbl.hide()
+        root.addWidget(self._error_lbl)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Anuluj")
+        btn_cancel.setAutoDefault(False)
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("💾 Zapisz zmiany" if is_edit else "＋ Utwórz sklep")
+        btn_save.setProperty("variant", "primary")
+        btn_save.setDefault(True)
+        btn_save.clicked.connect(self._on_accept)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_save)
+        root.addLayout(btns)
+
+        self.name_edit.setFocus()
+        if is_edit:
+            self.name_edit.selectAll()
+
+    def _on_accept(self) -> None:
+        try:
+            clean_name = validate_shop_name(self.name_edit.text())
+        except ValueError as exc:
+            self._error_lbl.setText(str(exc))
+            self._error_lbl.show()
+            self.name_edit.setFocus()
+            return
+        if clean_name.casefold() in self._existing_cf:
+            self._error_lbl.setText(f"Sklep o nazwie „{clean_name}” już istnieje w tym profilu.")
+            self._error_lbl.show()
+            self.name_edit.setFocus()
+            self.name_edit.selectAll()
+            return
+        self.saved_name = clean_name
+        self.saved_notes = validate_shop_notes(self.notes_edit.text())
+        self.accept()
+
+
+class SaveToShopTargetDialog(QDialog):
+    """Okno wyboru istniejącego sklepu lub utworzenia nowego przy wysyłaniu listy z Filtra Duplikatów."""
+
+    def __init__(
+        self,
+        shops: list[Shop],
+        *,
+        active_shop_id: int | None = None,
+        item_count: int = 0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._shops = list(shops)
+        self._shops_by_id: dict[int, Shop] = {int(s.id): s for s in self._shops if s.id is not None}
+        self._existing_cf = {s.name.strip().casefold() for s in self._shops}
+
+        self.selected_shop_id: int | None = None
+        self.new_shop_name: str = ""
+        self.replace_existing: bool = False
+
+        self.setWindowTitle("Zapisz listę do sklepu")
+        self.setMinimumWidth(440)
+        self.setModal(True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        hdr = QLabel(f"Wybierz docelowy sklep ({item_count} poz.)" if item_count > 0 else "Wybierz docelowy sklep")
+        hdr.setProperty("sectionTitle", True)
+        root.addWidget(hdr)
+
+        self.shop_combo = QComboBox()
+        populate_shop_target_combo(
+            self.shop_combo,
+            self._shops,
+            active_shop_id=active_shop_id,
+            new_shop_sentinel=NEW_SHOP_SENTINEL,
+            all_shops_id=ALL_SHOPS_ID,
+            prefix="🏪 ",
+        )
+        self.shop_combo.currentIndexChanged.connect(self._on_target_changed)
+        root.addWidget(self.shop_combo)
+
+        self.new_name_edit = QLineEdit()
+        self.new_name_edit.setMaxLength(MAX_SHOP_NAME_LEN)
+        self.new_name_edit.setPlaceholderText("Nazwa nowego sklepu / sprzedawcy (np. dv44)...")
+        self.new_name_edit.textChanged.connect(lambda: self._error_lbl.hide())
+        root.addWidget(self.new_name_edit)
+
+        self.chk_replace = QCheckBox("Zastąp obecną ofertę wybranego sklepu")
+        self.chk_replace.setChecked(False)
+        root.addWidget(self.chk_replace)
+
+        self._error_lbl = set_plain_text_format(QLabel(""))
+        self._error_lbl.setProperty("tone", "danger")
+        self._error_lbl.setWordWrap(True)
+        self._error_lbl.hide()
+        root.addWidget(self._error_lbl)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Anuluj")
+        btn_cancel.setAutoDefault(False)
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("🛒 Zapisz do sklepu")
+        btn_save.setProperty("variant", "primary")
+        btn_save.setDefault(True)
+        btn_save.clicked.connect(self._on_accept)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_save)
+        root.addLayout(btns)
+
+        self._on_target_changed()
+
+    def _on_target_changed(self) -> None:
+        self._error_lbl.hide()
+        data = self.shop_combo.currentData()
+        is_new = data == NEW_SHOP_SENTINEL
+        self.new_name_edit.setVisible(is_new)
+        self.chk_replace.setVisible(not is_new)
+        if is_new:
+            self.new_name_edit.setFocus()
+        elif isinstance(data, int) and data in self._shops_by_id:
+            shop = self._shops_by_id[data]
+            safe_name = escape_qt_mnemonic(shop.name)
+            self.chk_replace.setText(
+                f"Zastąp obecną ofertę sklepu „{safe_name}” ({shop.item_count} poz.)"
+                if shop.item_count > 0
+                else f"Zastąp obecną ofertę sklepu „{safe_name}”"
+            )
+
+    def _on_accept(self) -> None:
+        data = self.shop_combo.currentData()
+        if data == NEW_SHOP_SENTINEL:
+            clean_name, err_msg = validate_new_shop_name(self.new_name_edit.text(), self._shops, allow_empty=False)
+            if err_msg:
+                self._error_lbl.setText(err_msg)
+                self._error_lbl.show()
+                self.new_name_edit.setFocus()
+                return
+            self.selected_shop_id = None
+            self.new_shop_name = clean_name
+            self.replace_existing = False
+        else:
+            target_id = int(data) if isinstance(data, int) else None
+            replace = self.chk_replace.isChecked()
+            if replace and target_id is not None and target_id in self._shops_by_id:
+                shop = self._shops_by_id[target_id]
+                if not _confirm_replace_shop_offer(self, shop.name, shop.item_count):
+                    return
+            self.selected_shop_id = target_id
+            self.new_shop_name = ""
+            self.replace_existing = replace
+        self.accept()
+
+
+@dataclass
+class PasteShopOfferResult:
+    entries: list[CleanedPerfumeEntry]
+    replace_existing: bool
+    auto_enrich: bool
+    target_shop_id: int | None = None
+    new_shop_name: str = ""
+
+
+class PasteShopOfferDialog(QDialog):
+    """Okno szybkiego wklejenia nowej oferty sklepu z wyborem sklepu (istniejącego lub nowego) i deduplikacją."""
+
+    def __init__(
+        self,
+        owned_perfumes: list[Perfume],
+        wishlist_perfumes: list[Perfume],
+        *,
+        existing_shop_count: int = 0,
+        shops: list[Shop] | None = None,
+        active_shop_id: int | None = None,
+        existing_shop_perfumes: list[Perfume] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._owned = owned_perfumes
+        self._wishlist = wishlist_perfumes
+        self._existing_shop_count = existing_shop_count
+        self._existing_shop_perfumes: list[Perfume] = list(existing_shop_perfumes or [])
+        self._has_shop_picker = shops is not None
+        self._shops: list[Shop] = list(shops or [])
+        self._shops_by_id: dict[int, Shop] = {int(s.id): s for s in self._shops if s.id is not None}
+        self._active_shop_id = active_shop_id
+        self._kept_entries: list[CleanedPerfumeEntry] = []
+        self._removed_matches: list[DuplicateMatch] = []
+        self._skip_flags: list[bool] = []  # True = pomiń duplikat, False = zachowaj (użytkownik odznaczył)
+        self._manual_keep_keys: set[tuple[int, str]] = set()
+        self._updating_dups_table = False
+        self._total_input = 0
+        self.result_data: PasteShopOfferResult | None = None
+
+        self.setWindowTitle("Wklej ofertę sklepu")
+        self.resize(800, 650)
+        self.setMinimumSize(640, 500)
+        self.setModal(True)
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(160)
+        self._timer.timeout.connect(self._recompute_preview)
+
+        self._build_ui()
+
+    @staticmethod
+    def _match_key(match: DuplicateMatch) -> tuple[int, str]:
+        return (int(match.entry.source_line_no), match.entry.clean_name.strip().casefold())
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        hdr = QLabel("Wklej listę perfum z oferty sklepu lub rozlewni")
+        hdr.setProperty("sectionTitle", True)
+        sub = QLabel(
+            "Program wyciągnie wyłącznie czyste nazwy perfum (pomijając notatki, linki i stawki typu „1.50/ml”). "
+            "Ceny za 100 ml pobierzesz przez link PerfumeHub.pl."
+        )
+        sub.setProperty("muted", True)
+        sub.setWordWrap(True)
+        root.addWidget(hdr)
+        root.addWidget(sub)
+
+        self._shop_target_combo: QComboBox | None = None
+        self._new_shop_name_edit: QLineEdit | None = None
+        self._shop_error_lbl: QLabel | None = None
+
+        if self._has_shop_picker:
+            shop_box = QFrame()
+            shop_box.setProperty("card", "subtle")
+            sbl = QVBoxLayout(shop_box)
+            sbl.setContentsMargins(12, 8, 12, 8)
+            sbl.setSpacing(6)
+
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            s_lbl = QLabel("🏪 Docelowy sklep:")
+            s_lbl.setStyleSheet("font-weight: 700; background: transparent;")
+
+            self._shop_target_combo = QComboBox()
+            populate_shop_target_combo(
+                self._shop_target_combo,
+                self._shops,
+                active_shop_id=self._active_shop_id,
+                new_shop_sentinel=NEW_SHOP_SENTINEL,
+                all_shops_id=ALL_SHOPS_ID,
+                prefer_new_when_all=True,
+            )
+            self._shop_target_combo.currentIndexChanged.connect(self._on_shop_target_changed)
+
+            self._new_shop_name_edit = QLineEdit()
+            self._new_shop_name_edit.setMaxLength(MAX_SHOP_NAME_LEN)
+            self._new_shop_name_edit.setPlaceholderText("Nazwa nowego sklepu / sprzedawcy (np. dv44)...")
+            self._new_shop_name_edit.textChanged.connect(self._clear_shop_error)
+
+            row.addWidget(s_lbl)
+            row.addWidget(self._shop_target_combo, 1)
+            row.addWidget(self._new_shop_name_edit, 1)
+            sbl.addLayout(row)
+
+            self._shop_error_lbl = set_plain_text_format(QLabel(""))
+            self._shop_error_lbl.setProperty("tone", "danger")
+            self._shop_error_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+            self._shop_error_lbl.hide()
+            sbl.addWidget(self._shop_error_lbl)
+
+            root.addWidget(shop_box)
+
+        self._text_edit = QPlainTextEdit()
+        self._text_edit.setPlaceholderText(
+            "Wklej tutaj cennik lub listę ze sklepu (1 pozycja w linii):\n\n"
+            "1. Lattafa Asad 100ml - 79 zł\n"
+            "2. Dior Sauvage EDP (5ml odlewka) - 29 zł\n"
+            "3. Parfums de Marly Layton 125ml - 789 zł"
+        )
+        self._text_edit.textChanged.connect(self._timer.start)
+        root.addWidget(self._text_edit, 1)
+
+        opts = QFrame()
+        opts.setProperty("card", "subtle")
+        ol = QVBoxLayout(opts)
+        ol.setContentsMargins(12, 10, 12, 10)
+        ol.setSpacing(6)
+
+        self._chk_replace = QCheckBox(
+            f"Zastąp obecną ofertę sklepu ({self._existing_shop_count} poz.)"
+            if self._existing_shop_count > 0
+            else "Zastąp obecną ofertę sklepu"
+        )
+        self._chk_replace.setChecked(False)
+        self._chk_replace.toggled.connect(self._recompute_preview)
+
+        self._chk_skip_owned = QCheckBox("Pomiń perfumy, które już mam w Mojej Kolekcji")
+        self._chk_skip_owned.setChecked(True)
+        self._chk_skip_owned.toggled.connect(self._recompute_preview)
+
+        self._chk_skip_wishlist = QCheckBox("Pomiń też perfumy z mojej Listy Życzeń")
+        self._chk_skip_wishlist.setChecked(False)
+        self._chk_skip_wishlist.toggled.connect(self._recompute_preview)
+
+        self._chk_skip_internal = QCheckBox("Usuń powtórzenia wewnątrz wklejonej listy")
+        self._chk_skip_internal.setChecked(True)
+        self._chk_skip_internal.toggled.connect(self._recompute_preview)
+
+        self._chk_auto_enrich = QCheckBox("Automatycznie pobierz linki Fragrantica, nuty i parametry w tle")
+        self._chk_auto_enrich.setChecked(True)
+
+        ol.addWidget(self._chk_replace)
+        ol.addWidget(self._chk_skip_owned)
+        ol.addWidget(self._chk_skip_wishlist)
+        ol.addWidget(self._chk_skip_internal)
+        ol.addWidget(self._chk_auto_enrich)
+        root.addWidget(opts)
+
+        # Podgląd wykrytych duplikatów z indywidualnymi checkboxami „Pomiń” dla każdego wiersza
+        self._dups_box = QFrame()
+        self._dups_box.setProperty("card", "subtle")
+        dl = QVBoxLayout(self._dups_box)
+        dl.setContentsMargins(10, 8, 10, 8)
+        dl.setSpacing(6)
+
+        dups_hdr_row = QHBoxLayout()
+        self._dups_hdr = set_plain_text_format(
+            QLabel("⚠ Wykryte duplikaty (0) — odznacz wiersz, jeśli chcesz go zapisać:")
+        )
+        self._dups_hdr.setProperty("tone", "danger")
+        self._dups_hdr.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
+        self._btn_skip_all_dups = QPushButton("Zaznacz wszystkie")
+        self._btn_skip_all_dups.setAutoDefault(False)
+        self._btn_skip_all_dups.setToolTip("Zaznacza wszystkie wykryte duplikaty do pominięcia")
+        self._btn_skip_all_dups.clicked.connect(lambda: self._set_all_duplicates_skipped(True))
+        self._btn_keep_all_dups = QPushButton("Odznacz wszystkie")
+        self._btn_keep_all_dups.setAutoDefault(False)
+        self._btn_keep_all_dups.setToolTip("Odznacza wszystkie wiersze — żaden z nich nie zostanie pominięty")
+        self._btn_keep_all_dups.clicked.connect(lambda: self._set_all_duplicates_skipped(False))
+        dups_hdr_row.addWidget(self._dups_hdr)
+        dups_hdr_row.addStretch()
+        dups_hdr_row.addWidget(self._btn_skip_all_dups)
+        dups_hdr_row.addWidget(self._btn_keep_all_dups)
+        dl.addLayout(dups_hdr_row)
+
+        self._dups_table = QTableWidget(0, 5)
+        self._dups_table.setHorizontalHeaderLabels(["Pomiń", "Linia", "Pozycja", "Dopasowano do", "Powód"])
+        self._dups_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._dups_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._dups_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._dups_table.verticalHeader().setVisible(False)
+        self._dups_table.setMaximumHeight(185)
+        dh = self._dups_table.horizontalHeader()
+        dh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        dh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        dh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        dh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        dh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self._dups_table.itemChanged.connect(self._on_dup_checkbox_changed)
+        dl.addWidget(self._dups_table)
+        self._dups_box.hide()
+        root.addWidget(self._dups_box)
+
+        self._summary_lbl = set_plain_text_format(QLabel("Wklej listę powyżej, aby zobaczyć podsumowanie."))
+        self._summary_lbl.setProperty("muted", True)
+        root.addWidget(self._summary_lbl)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Anuluj")
+        btn_cancel.setAutoDefault(False)
+        btn_cancel.clicked.connect(self.reject)
+        self._btn_save = QPushButton("🛒 Zapisz ofertę sklepu (0)")
+        self._btn_save.setProperty("variant", "primary")
+        self._btn_save.setAutoDefault(False)
+        self._btn_save.setEnabled(False)
+        self._btn_save.clicked.connect(self._on_save)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(self._btn_save)
+        root.addLayout(btns)
+
+        if self._has_shop_picker:
+            self._on_shop_target_changed()
+
+    def _clear_shop_error(self) -> None:
+        if self._shop_error_lbl is not None:
+            self._shop_error_lbl.hide()
+
+    def _on_shop_target_changed(self) -> None:
+        if self._shop_target_combo is None or self._new_shop_name_edit is None:
+            return
+        self._clear_shop_error()
+        data = self._shop_target_combo.currentData()
+        is_new = data == NEW_SHOP_SENTINEL
+        self._new_shop_name_edit.setVisible(is_new)
+        self._chk_replace.blockSignals(True)
+        self._chk_replace.setChecked(False)
+        self._chk_replace.setVisible(not is_new)
+        self._chk_replace.blockSignals(False)
+        if not is_new and isinstance(data, int) and data in self._shops_by_id:
+            shop = self._shops_by_id[data]
+            safe_name = escape_qt_mnemonic(shop.name)
+            self._chk_replace.setText(
+                f"Zastąp obecną ofertę sklepu „{safe_name}” ({shop.item_count} poz.)"
+                if shop.item_count > 0
+                else f"Zastąp obecną ofertę sklepu „{safe_name}”"
+            )
+        if self._text_edit.toPlainText().strip():
+            self._recompute_preview()
+
+    def _current_target_shop_items(self) -> list[Perfume]:
+        if not self._existing_shop_perfumes or self._chk_replace.isChecked():
+            return []
+        if self._has_shop_picker and self._shop_target_combo is not None:
+            data = self._shop_target_combo.currentData()
+            if data == NEW_SHOP_SENTINEL or not isinstance(data, int):
+                return []
+            return [p for p in self._existing_shop_perfumes if p.shop_id == data]
+        return list(self._existing_shop_perfumes)
+
+    def _recompute_preview(self) -> None:
+        self._timer.stop()
+        raw = self._text_edit.toPlainText()
+        if not raw.strip():
+            self._kept_entries = []
+            self._removed_matches = []
+            self._skip_flags = []
+            self._manual_keep_keys.clear()
+            self._total_input = 0
+            self._render_duplicates_table()
+            self._update_summary_counts()
+            return
+
+        target_shop_items = self._current_target_shop_items()
+        report = deduplicate_store_list(
+            raw,
+            self._owned if self._chk_skip_owned.isChecked() else (),
+            wishlist_perfumes=self._wishlist if self._chk_skip_wishlist.isChecked() else (),
+            remove_wishlist_duplicates=self._chk_skip_wishlist.isChecked(),
+            remove_internal_duplicates=self._chk_skip_internal.isChecked(),
+            target_shop_perfumes=target_shop_items,
+            mode="smart",
+        )
+        self._kept_entries = list(report.kept)
+        self._removed_matches = list(report.removed)
+        # Zachowaj ręcznie odznaczone wiersze przy zmianie opcji filtrowania
+        self._skip_flags = [self._match_key(m) not in self._manual_keep_keys for m in self._removed_matches]
+        self._total_input = report.total_input
+        self._render_duplicates_table()
+        self._update_summary_counts()
+
+    def _render_duplicates_table(self) -> None:
+        removed = self._removed_matches
+        self._dups_box.setVisible(bool(removed))
+        self._updating_dups_table = True
+        self._dups_table.setUpdatesEnabled(False)
+        try:
+            self._dups_table.setRowCount(len(removed))
+            for row, match in enumerate(removed):
+                is_skipped = self._skip_flags[row] if row < len(self._skip_flags) else True
+                chk_item = QTableWidgetItem("Pomiń" if is_skipped else "Zapisz")
+                chk_item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                chk_item.setCheckState(Qt.CheckState.Checked if is_skipped else Qt.CheckState.Unchecked)
+                chk_item.setToolTip("Zaznaczone = pomiń duplikat; odznaczone = zachowaj i zapisz w ofercie sklepu")
+
+                ln_txt = f"#{match.entry.source_line_no}" if match.entry.source_line_no > 0 else "—"
+                c1 = QTableWidgetItem(ln_txt)
+                c1.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                c2 = QTableWidgetItem(match.entry.clean_name)
+                c2.setToolTip(plain_tooltip(match.entry.raw_line))
+
+                if match.match_source == "internal":
+                    prefix = f"linia #{match.matched_line_no}: " if match.matched_line_no > 0 else "wklejona lista: "
+                    matched_txt = f"{prefix}{match.matched_against}"
+                elif match.match_source == "collection":
+                    matched_txt = f"Kolekcja: {match.matched_against}"
+                elif match.match_source == "shop":
+                    matched_txt = f"Ten sklep: {match.matched_against}"
+                else:
+                    matched_txt = f"Lista Życzeń: {match.matched_against}"
+                c3 = QTableWidgetItem(matched_txt)
+
+                c4 = QTableWidgetItem(f"{match.reason} ({int(match.similarity * 100)}%)")
+                for col, item in enumerate((chk_item, c1, c2, c3, c4)):
+                    self._dups_table.setItem(row, col, item)
+        finally:
+            self._updating_dups_table = False
+            self._dups_table.setUpdatesEnabled(True)
+
+    def _on_dup_checkbox_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_dups_table or item.column() != 0:
+            return
+        row = item.row()
+        if 0 <= row < len(self._skip_flags):
+            is_skipped = item.checkState() == Qt.CheckState.Checked
+            self._skip_flags[row] = is_skipped
+            if row < len(self._removed_matches):
+                mkey = self._match_key(self._removed_matches[row])
+                if is_skipped:
+                    self._manual_keep_keys.discard(mkey)
+                else:
+                    self._manual_keep_keys.add(mkey)
+            self._updating_dups_table = True
+            try:
+                item.setText("Pomiń" if is_skipped else "Zapisz")
+            finally:
+                self._updating_dups_table = False
+            self._update_summary_counts()
+
+    def _set_all_duplicates_skipped(self, skip: bool) -> None:
+        self._timer.stop()
+        self._skip_flags = [skip] * len(self._removed_matches)
+        if skip:
+            self._manual_keep_keys.clear()
+        else:
+            self._manual_keep_keys = {self._match_key(m) for m in self._removed_matches}
+        self._updating_dups_table = True
+        self._dups_table.setUpdatesEnabled(False)
+        try:
+            state = Qt.CheckState.Checked if skip else Qt.CheckState.Unchecked
+            label = "Pomiń" if skip else "Zapisz"
+            for row in range(self._dups_table.rowCount()):
+                cell = self._dups_table.item(row, 0)
+                if cell is not None:
+                    cell.setCheckState(state)
+                    cell.setText(label)
+        finally:
+            self._updating_dups_table = False
+            self._dups_table.setUpdatesEnabled(True)
+        self._update_summary_counts()
+
+    def _final_entries_to_save(self) -> list[CleanedPerfumeEntry]:
+        out = list(self._kept_entries)
+        for match, skip in zip(self._removed_matches, self._skip_flags, strict=False):
+            if not skip:
+                out.append(match.entry)
+        out.sort(key=lambda e: e.source_line_no or 10**9)
+        return out
+
+    def _update_summary_counts(self) -> None:
+        total_dups = len(self._removed_matches)
+        skipped_cnt = sum(1 for flag in self._skip_flags if flag)
+        kept_cnt = len(self._kept_entries) + (total_dups - skipped_cnt)
+
+        self._dups_hdr.setText(
+            f"⚠ Wykryte duplikaty ({total_dups}, do pominięcia: {skipped_cnt}) — odznacz wiersz, aby go zapisać:"
+        )
+        if self._total_input == 0:
+            self._summary_lbl.setText("Wklej listę powyżej, aby zobaczyć podsumowanie.")
+            self._btn_save.setText("🛒 Zapisz ofertę sklepu (0)")
+            self._btn_save.setEnabled(False)
+            return
+
+        self._summary_lbl.setText(
+            f"Rozpoznano: {self._total_input} | Do zapisania: {kept_cnt} | Pominięte duplikaty: {skipped_cnt}"
+        )
+        self._btn_save.setText(f"🛒 Zapisz ofertę sklepu ({kept_cnt})")
+        self._btn_save.setEnabled(kept_cnt > 0)
+
+    def _on_save(self) -> None:
+        if self._timer.isActive():
+            self._timer.stop()
+            self._recompute_preview()
+        final_entries = self._final_entries_to_save()
+        if not final_entries:
+            return
+
+        target_shop_id: int | None = None
+        new_shop_name = ""
+        replace_existing = self._chk_replace.isChecked()
+        replace_shop_name = "wybrany sklep"
+        replace_existing_count = self._existing_shop_count
+
+        if self._has_shop_picker and self._shop_target_combo is not None and self._new_shop_name_edit is not None:
+            data = self._shop_target_combo.currentData()
+            if data == NEW_SHOP_SENTINEL:
+                clean_name, err_msg = validate_new_shop_name(
+                    self._new_shop_name_edit.text(), self._shops, allow_empty=True
+                )
+                if err_msg:
+                    if self._shop_error_lbl is not None:
+                        self._shop_error_lbl.setText(err_msg)
+                        self._shop_error_lbl.show()
+                    self._new_shop_name_edit.setFocus()
+                    return
+                new_shop_name = clean_name
+                replace_existing = False
+                target_shop_id = NEW_SHOP_SENTINEL
+            elif isinstance(data, int):
+                target_shop_id = data
+                if data in self._shops_by_id:
+                    replace_shop_name = self._shops_by_id[data].name
+                    replace_existing_count = self._shops_by_id[data].item_count
+
+        if replace_existing and not _confirm_replace_shop_offer(self, replace_shop_name, replace_existing_count):
+            return
+
+        self.result_data = PasteShopOfferResult(
+            entries=final_entries,
+            replace_existing=replace_existing,
+            auto_enrich=self._chk_auto_enrich.isChecked(),
+            target_shop_id=target_shop_id,
+            new_shop_name=new_shop_name,
+        )
+        self.accept()

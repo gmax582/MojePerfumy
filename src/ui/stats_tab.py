@@ -1,0 +1,778 @@
+"""Zakładka Statystyk i Analityki kolekcji perfum."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Callable
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.models import ITEM_KINDS, Perfume, effective_pln_price
+from src.ui.theme import DARK_PALETTE, ThemePalette
+from src.ui.wear_log_tab import WearLogTab
+from src.ui.widgets import LabeledProgressBar, clear_layout_widgets, plain_tooltip, set_plain_text_format
+
+_PERFUMER_SPLIT_RE = re.compile(r"[,;/]+")
+_PERFUMER_IGNORE = frozenset({"", "-", "—", "n/a", "unknown", "nieznany", "brak"})
+
+
+def _extract_pln_price(p: Perfume) -> float | None:
+    return effective_pln_price(p)
+
+
+class StatsTab(QWidget):
+    """Wyświetla podsumowanie statystyk: KPI, top akordy, pory roku, marki, tiery, płeć i formy (klikalne filtry)."""
+
+    filterRequested = Signal(str, str)  # filter_kind ("query"|"tier"|"season"|"season_time"|"time_of_day"|"gender"|"kind"), value
+    jumpToPerfumeRequested = Signal(int)  # perfume_id (z Dziennika Noszenia)
+    declutterRequested = Signal()
+    toastRequested = Signal(str)
+
+    def __init__(
+        self,
+        get_perfumes_cb: Callable[[str | None], list[Perfume]],
+        palette: ThemePalette = DARK_PALETTE,
+        get_profile_name_cb: Callable[[], str] | None = None,
+        *,
+        get_wear_analytics_cb: Callable[[], object] | None = None,
+        get_ranking_sessions_cb: Callable[[], list[object]] | None = None,
+        get_all_notes_cb: Callable[[], list[object]] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._get_perfumes = get_perfumes_cb
+        self._get_profile_name = get_profile_name_cb or (lambda: "")
+        self._get_wear_analytics = get_wear_analytics_cb
+        self._get_ranking_sessions = get_ranking_sessions_cb
+        self._get_all_notes = get_all_notes_cb
+        self._palette = palette
+        self._radar_buttons: dict[tuple[str, str], QPushButton] = {}
+        self._dirty = True
+        self._analytics_dirty = True
+        self._wear_log_dirty = True
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(14)
+
+        self._title_lbl = set_plain_text_format(QLabel("Statystyki Twojej Kolekcji"))
+        self._title_lbl.setProperty("sectionTitle", True)
+        subtitle = QLabel(
+            "Podsumowanie profili zapachowych, dominujących akordów, sezonowości, tierów oraz Twoich ocen. "
+            "Kliknij dowolny pasek, aby przefiltrować kolekcję."
+        )
+        subtitle.setProperty("muted", True)
+        subtitle.setWordWrap(True)
+        hdr_row = QHBoxLayout()
+        hdr_row.addWidget(self._title_lbl)
+        hdr_row.addStretch()
+        btn_declutter = QPushButton("🧹 Przegląd kolekcji (Do sprzedaży)")
+        btn_declutter.setToolTip("Wskazuje zdublowane DNA, zapomniane flakony i najsłabsze wyniki Areny")
+        btn_declutter.clicked.connect(self.declutterRequested.emit)
+        hdr_row.addWidget(btn_declutter)
+        root.addLayout(hdr_row)
+        root.addWidget(subtitle)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        body = QWidget()
+        self._body_layout = QVBoxLayout(body)
+        self._body_layout.setContentsMargins(0, 0, 6, 12)
+        self._body_layout.setSpacing(14)
+
+        self._kpi_grid = QGridLayout()
+        self._kpi_grid.setSpacing(10)
+        self._kpi_labels: dict[str, QLabel] = {}
+        self._kpi_color_keys = [
+            ("owned", "W kolekcji", "accent"),
+            ("wishlist", "Na liście życzeń", "blue"),
+            ("avg_user", "Średnia moja ocena", "success"),
+            ("avg_frag", "Średnia Fragrantica", "warning"),
+            ("avg_long", "Średnia trwałość (/10)", "purple"),
+            ("with_notes", "Z moimi notatkami", "pink"),
+        ]
+        for i, (key, label, _ckey) in enumerate(self._kpi_color_keys):
+            card = QFrame()
+            card.setProperty("card", "true")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 12, 14, 12)
+            cl.setSpacing(4)
+            lbl = QLabel(label)
+            lbl.setProperty("muted", True)
+            lbl.setStyleSheet("font-size: 11px; font-weight: 600; background: transparent;")
+            val = set_plain_text_format(QLabel("0"))
+            cl.addWidget(lbl)
+            cl.addWidget(val)
+            self._kpi_labels[key] = val
+            self._kpi_grid.addWidget(card, i // 3, i % 3)
+        self._body_layout.addLayout(self._kpi_grid)
+        self._apply_kpi_colors()
+
+        charts_row = QHBoxLayout()
+        charts_row.setSpacing(12)
+
+        acc_card, self._accords_box = self._make_chart_card("Dominujące akordy w kolekcji")
+        charts_row.addWidget(acc_card, 1)
+
+        right_col = QVBoxLayout()
+        right_col.setSpacing(12)
+        season_card, self._seasons_box = self._make_chart_card("Pokrycie pór roku", stretch=False)
+        brands_card, self._brands_box = self._make_chart_card("Najczęstsze marki w kolekcji")
+        right_col.addWidget(season_card)
+        right_col.addWidget(brands_card, 1)
+
+        charts_row.addLayout(right_col, 1)
+        self._body_layout.addLayout(charts_row)
+
+        # Radar luk kolekcji (macierz 4×2: Sezon × Pora dnia)
+        radar_card = QFrame()
+        radar_card.setProperty("card", "true")
+        rl = QVBoxLayout(radar_card)
+        rl.setContentsMargins(16, 14, 16, 14)
+        rl.setSpacing(8)
+        radar_hdr = QLabel("Radar luk w kolekcji (Sezon × Pora dnia)")
+        radar_hdr.setProperty("cardHeader", True)
+        radar_sub = QLabel(
+            "Liczba perfum z wynikiem ≥ 60% dla danej pory roku i pory dnia. "
+            "Kliknij dowolny kafelek, aby wyświetlić pasujące zapachy w Kolekcji."
+        )
+        radar_sub.setProperty("muted", True)
+        radar_sub.setWordWrap(True)
+        radar_sub.setStyleSheet("font-size: 11px; background: transparent;")
+        self._radar_grid = QGridLayout()
+        self._radar_grid.setSpacing(8)
+        self._radar_summary_lbl = set_plain_text_format(QLabel(""))
+        self._radar_summary_lbl.setProperty("muted", True)
+        self._radar_summary_lbl.setWordWrap(True)
+        self._radar_summary_lbl.setStyleSheet("font-size: 12px; background: transparent;")
+        rl.addWidget(radar_hdr)
+        rl.addWidget(radar_sub)
+        rl.addLayout(self._radar_grid)
+        rl.addWidget(self._radar_summary_lbl)
+        self._body_layout.addWidget(radar_card)
+
+        extra_row = QHBoxLayout()
+        extra_row.setSpacing(12)
+        tier_card, self._tiers_box = self._make_chart_card("Rozkład Tierów (S / A / B / C / D)")
+        gender_card, self._genders_box = self._make_chart_card("Profil płci w kolekcji")
+        kind_card, self._kinds_box = self._make_chart_card("Formy (Flakon / Odlewka / Próbka)")
+        extra_row.addWidget(tier_card, 1)
+        extra_row.addWidget(gender_card, 1)
+        extra_row.addWidget(kind_card, 1)
+        self._body_layout.addLayout(extra_row)
+
+        # Top nuty zapachowe + najczęstsi perfumiarze (Nosy)
+        deep_row = QHBoxLayout()
+        deep_row.setSpacing(12)
+        notes_card, self._notes_box = self._make_chart_card("Najczęstsze nuty zapachowe (Top 10)")
+        perfumers_card, self._perfumers_box = self._make_chart_card("Najczęstsi perfumiarze (Nosy)")
+        deep_row.addWidget(notes_card, 1)
+        deep_row.addWidget(perfumers_card, 1)
+        self._body_layout.addLayout(deep_row)
+
+        live_row = QHBoxLayout()
+        live_row.setSpacing(12)
+        wear_card, self._wear_box = self._make_chart_card("🧴 Twoje noszenie i trwałość (Dziennik)")
+        arena_card, self._arena_box = self._make_chart_card("⚔️ Postęp Areny Testów (TOP 4)")
+        budget_card, self._budget_box = self._make_chart_card("💰 Wartość i budżet (szacunek)")
+        live_row.addWidget(wear_card, 1)
+        live_row.addWidget(arena_card, 1)
+        live_row.addWidget(budget_card, 1)
+        self._body_layout.addLayout(live_row)
+
+        self._body_layout.addStretch()
+
+        scroll.setWidget(body)
+
+        self._subtabs = QTabWidget()
+        self._subtabs.addTab(scroll, "📊 Analityka kolekcji")
+        self.wear_log_tab = WearLogTab(
+            get_all_perfumes_cb=lambda: [
+                *self._get_perfumes("owned"),
+                *self._get_perfumes("wishlist"),
+                *self._get_perfumes("shop"),
+            ],
+            get_all_notes_cb=self._get_all_notes,  # type: ignore[arg-type]
+        )
+        self.wear_log_tab.jumpToPerfumeRequested.connect(self.jumpToPerfumeRequested.emit)
+        self.wear_log_tab.toastRequested.connect(self.toastRequested.emit)
+        self._subtabs.addTab(self.wear_log_tab, "📅 Dziennik noszenia")
+        self._subtabs.currentChanged.connect(self._on_subtab_changed)
+        root.addWidget(self._subtabs, 1)
+
+    @staticmethod
+    def _make_chart_card(title: str, *, stretch: bool = True) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setProperty("card", "true")
+        vl = QVBoxLayout(card)
+        vl.setContentsMargins(16, 14, 16, 14)
+        vl.setSpacing(8)
+        hdr = QLabel(title)
+        hdr.setProperty("cardHeader", True)
+        vl.addWidget(hdr)
+        box = QVBoxLayout()
+        box.setSpacing(6)
+        vl.addLayout(box)
+        if stretch:
+            vl.addStretch()
+        return card, box
+
+    def _apply_kpi_colors(self) -> None:
+        for key, _label, ckey in self._kpi_color_keys:
+            col = getattr(self._palette, ckey, self._palette.accent)
+            self._kpi_labels[key].setStyleSheet(
+                f"color: {col}; font-size: 22px; font-weight: 800; background: transparent;"
+            )
+
+    def mark_dirty(self) -> None:
+        self._dirty = True
+        self._analytics_dirty = True
+        self._wear_log_dirty = True
+
+    def reset_for_profile_switch(self) -> None:
+        self.wear_log_tab.reset_for_profile_switch()
+        self.mark_dirty()
+
+    def _on_subtab_changed(self, _index: int) -> None:
+        self.refresh_if_dirty()
+
+    def refresh_if_dirty(self) -> None:
+        if not self._dirty and not self._analytics_dirty and not self._wear_log_dirty:
+            return
+        if not self.isVisible():
+            self.refresh()
+            return
+        if self._subtabs.currentIndex() == 1:
+            if self._wear_log_dirty:
+                self.wear_log_tab.refresh()
+                self._wear_log_dirty = False
+            self._dirty = self._analytics_dirty
+        else:
+            if self._analytics_dirty:
+                self._refresh_analytics_only()
+                self._analytics_dirty = False
+            self._dirty = self._wear_log_dirty
+
+    def set_palette_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self._apply_kpi_colors()
+        if self.isVisible():
+            self.refresh()
+        else:
+            self.mark_dirty()
+
+    def _add_bar(
+        self,
+        layout: QVBoxLayout,
+        label: str,
+        val_text: str,
+        pct: int,
+        color: str,
+        *,
+        filter_kind: str = "",
+        filter_value: str = "",
+    ) -> None:
+        clickable = bool(filter_kind and filter_value)
+        bar = LabeledProgressBar(
+            label,
+            val_text,
+            pct,
+            color,
+            palette=self._palette,
+            min_bar_pct=4,
+            clickable=clickable,
+            tooltip=f"Kliknij, aby przefiltrować kolekcję: {label}" if clickable else "",
+        )
+        if clickable:
+            bar.clicked.connect(lambda fk=filter_kind, fv=filter_value: self.filterRequested.emit(fk, fv))
+        layout.addWidget(bar)
+
+    @staticmethod
+    def _add_empty(layout: QVBoxLayout, text: str) -> None:
+        lbl = QLabel(text)
+        lbl.setProperty("muted", True)
+        layout.addWidget(lbl)
+
+    def _refresh_analytics_only(self) -> None:
+        has_app = QApplication.instance() is not None
+        if has_app:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            profile_name = (self._get_profile_name() or "").strip()
+            self._title_lbl.setText(
+                f"Statystyki Kolekcji — {profile_name}" if profile_name else "Statystyki Twojej Kolekcji"
+            )
+            owned: list[Perfume] = self._get_perfumes("owned")
+            wishlist: list[Perfume] = self._get_perfumes("wishlist")
+            self._refresh_kpis(owned, wishlist)
+            self._refresh_accords(owned)
+            self._refresh_seasons(owned)
+            self._refresh_brands(owned)
+            self._refresh_radar(owned)
+            self._refresh_tiers(owned)
+            self._refresh_genders(owned)
+            self._refresh_kinds(owned)
+            self._refresh_top_notes(owned)
+            self._refresh_perfumers(owned)
+            self._refresh_wear_analytics(owned)
+            self._refresh_arena_summary(owned)
+            self._refresh_budget(owned, wishlist)
+        finally:
+            if has_app:
+                QApplication.restoreOverrideCursor()
+
+    def refresh(self) -> None:
+        self._dirty = False
+        self._analytics_dirty = False
+        self._wear_log_dirty = False
+        self._refresh_analytics_only()
+        self.wear_log_tab.refresh()
+
+    def _refresh_kpis(self, owned: list[Perfume], wishlist: list[Perfume]) -> None:
+        self._kpi_labels["owned"].setText(str(len(owned)))
+        self._kpi_labels["wishlist"].setText(str(len(wishlist)))
+
+        user_ratings = [item.user_rating for item in owned if item.user_rating > 0]
+        self._kpi_labels["avg_user"].setText(f"{sum(user_ratings)/len(user_ratings):.1f}/10" if user_ratings else "—")
+
+        frag_ratings = [item.metrics.fragrantica_rating for item in owned if item.metrics.fragrantica_rating]
+        self._kpi_labels["avg_frag"].setText(f"{sum(frag_ratings)/len(frag_ratings):.2f}/5" if frag_ratings else "—")
+
+        long_ratings = [
+            v for item in owned if (v := item.metrics.effective_longevity_10()) is not None and v > 0
+        ]
+        self._kpi_labels["avg_long"].setText(f"{sum(long_ratings)/len(long_ratings):.1f}/10" if long_ratings else "—")
+
+        with_notes = sum(1 for item in owned if item.user_notes.strip())
+        self._kpi_labels["with_notes"].setText(str(with_notes))
+
+    def _refresh_accords(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._accords_box)
+        acc_counter: Counter[str] = Counter()
+        acc_colors: dict[str, str] = {}
+        for item in owned:
+            for a in item.accords[:5]:
+                key = a.name.strip().lower()
+                if key:
+                    acc_counter[key] += 1
+                    acc_colors.setdefault(key, a.color)
+        if not acc_counter:
+            self._add_empty(self._accords_box, "Dodaj perfumy i pobierz dane z sieci, aby zobaczyć profil akordów.")
+            return
+        top_acc = acc_counter.most_common(10)
+        mx = top_acc[0][1]
+        for name, cnt in top_acc:
+            self._add_bar(
+                self._accords_box,
+                name.capitalize(),
+                f"{cnt} szt.",
+                int((cnt / mx) * 100),
+                acc_colors.get(name, self._palette.accent),
+                filter_kind="query",
+                filter_value=name,
+            )
+
+    def _refresh_seasons(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._seasons_box)
+        p = self._palette
+        season_sums: dict[str, list[float]] = {"winter": [], "spring": [], "summer": [], "autumn": []}
+        for item in owned:
+            for sk, bucket in season_sums.items():
+                if sk in item.metrics.seasons:
+                    bucket.append(float(item.metrics.seasons[sk]))
+        if not any(season_sums.values()):
+            self._add_empty(self._seasons_box, "Brak danych o porach roku.")
+            return
+        for sk, title, col in (
+            ("winter", "Zima", p.blue),
+            ("spring", "Wiosna", p.success),
+            ("summer", "Lato", p.warning),
+            ("autumn", "Jesień", p.orange),
+        ):
+            vals = season_sums[sk]
+            avg = int(sum(vals) / len(vals)) if vals else 0
+            self._add_bar(
+                self._seasons_box,
+                title,
+                f"średnio {avg}%",
+                avg,
+                col,
+                filter_kind="season",
+                filter_value=sk,
+            )
+
+    def _refresh_brands(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._brands_box)
+        brand_counter = Counter(item.brand.strip() for item in owned if item.brand.strip())
+        if not brand_counter:
+            self._add_empty(self._brands_box, "Brak rozpoznanych marek.")
+            return
+        top_b = brand_counter.most_common(8)
+        mx = top_b[0][1]
+        for bname, cnt in top_b:
+            self._add_bar(
+                self._brands_box,
+                bname,
+                f"{cnt} szt.",
+                int((cnt / mx) * 100),
+                self._palette.accent,
+                filter_kind="query",
+                filter_value=bname,
+            )
+
+    def _refresh_tiers(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._tiers_box)
+        p = self._palette
+        tier_counter = Counter(item.tier.strip() for item in owned if item.tier.strip())
+        if not tier_counter:
+            self._add_empty(self._tiers_box, "Przypisz tiery S–D w inspektorze.")
+            return
+        mx = max(tier_counter.values())
+        tier_colors = {"S": p.accent, "A": p.success, "B": p.blue, "C": p.purple, "D": p.danger}
+        for t in ("S", "A", "B", "C", "D"):
+            if cnt := tier_counter.get(t, 0):
+                self._add_bar(
+                    self._tiers_box,
+                    f"Tier {t}",
+                    f"{cnt} szt.",
+                    int((cnt / mx) * 100),
+                    tier_colors[t],
+                    filter_kind="tier",
+                    filter_value=t,
+                )
+
+    def _refresh_genders(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._genders_box)
+        p = self._palette
+        gender_counter = Counter(item.gender.strip() for item in owned if item.gender.strip())
+        if not gender_counter:
+            self._add_empty(self._genders_box, "Brak danych o płci zapachów.")
+            return
+        mx = max(gender_counter.values())
+        for gname, cnt in gender_counter.most_common(6):
+            low = gname.lower()
+            if "stronę męską" in low:
+                col, gkey = p.indigo, "male_unisex"
+            elif "stronę damską" in low:
+                col, gkey = p.pink, "female_unisex"
+            elif "męsk" in low or "mężczyzn" in low:
+                col, gkey = p.blue, "male"
+            elif "damsk" in low or "kobiet" in low:
+                col, gkey = p.pink, "female"
+            elif "unisex" in low:
+                col, gkey = p.purple, "unisex"
+            else:
+                col, gkey = p.purple, ""
+            self._add_bar(
+                self._genders_box,
+                gname,
+                f"{cnt} szt.",
+                int((cnt / mx) * 100),
+                col,
+                filter_kind="gender" if gkey else "",
+                filter_value=gkey,
+            )
+
+    def _refresh_kinds(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._kinds_box)
+        kind_counter = Counter((item.item_kind.strip() or "Nieokreślona") for item in owned)
+        if not kind_counter:
+            self._add_empty(self._kinds_box, "Brak perfum w kolekcji.")
+            return
+        mx = max(kind_counter.values())
+        standard_kinds = {k for k in ITEM_KINDS if k}
+        for kname, cnt in kind_counter.most_common(6):
+            fk = "kind" if kname in standard_kinds else ""
+            self._add_bar(
+                self._kinds_box,
+                kname,
+                f"{cnt} szt.",
+                int((cnt / mx) * 100),
+                self._palette.indigo,
+                filter_kind=fk,
+                filter_value=kname if fk else "",
+            )
+
+    def _refresh_radar(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._radar_grid)
+        self._radar_buttons.clear()
+        p = self._palette
+
+        has_metrics = any(item.metrics.seasons and item.metrics.time_of_day for item in owned)
+        if not has_metrics:
+            empty = QLabel("Pobierz dane z Fragrantica, aby zobaczyć radar luk Sezon × Pora dnia.")
+            empty.setProperty("muted", True)
+            self._radar_grid.addWidget(empty, 0, 0)
+            self._radar_summary_lbl.setText("")
+            return
+
+        seasons = (("winter", "❄ Zima"), ("spring", "🌸 Wiosna"), ("summer", "☀ Lato"), ("autumn", "🍂 Jesień"))
+        times = (("day", "☀ Dzień"), ("night", "🌙 Noc / Wieczór"))
+
+        counts: dict[tuple[str, str], int] = {}
+        for sk, _ in seasons:
+            for tk, _ in times:
+                counts[(sk, tk)] = sum(
+                    1
+                    for item in owned
+                    if float(item.metrics.seasons.get(sk, 0.0)) >= 60.0
+                    and float(item.metrics.time_of_day.get(tk, 0.0)) >= 60.0
+                )
+
+        min_cnt = min(counts.values())
+        max_cnt = max(counts.values())
+
+        # Nagłówki kolumn (pory roku)
+        corner = QLabel("")
+        self._radar_grid.addWidget(corner, 0, 0)
+        for col_i, (_sk, s_label) in enumerate(seasons, start=1):
+            lbl = QLabel(s_label)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
+            self._radar_grid.addWidget(lbl, 0, col_i)
+
+        gap_labels: list[str] = []
+        for row_i, (tk, t_label) in enumerate(times, start=1):
+            row_hdr = QLabel(t_label)
+            row_hdr.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+            self._radar_grid.addWidget(row_hdr, row_i, 0)
+
+            for col_i, (sk, s_label) in enumerate(seasons, start=1):
+                cnt = counts[(sk, tk)]
+                is_zero_gap = cnt == 0
+                is_low_gap = (not is_zero_gap) and len(owned) >= 8 and cnt == min_cnt and cnt <= 2 and min_cnt < max_cnt
+                is_strong = cnt == max_cnt and cnt > 0 and max_cnt > min_cnt
+
+                if is_zero_gap:
+                    btn_text = "0 szt.\n⚠ Luka"
+                    border_col, text_col = p.danger, p.danger
+                    gap_labels.append(f"{s_label.split()[-1]} ({t_label.split()[1]})")
+                elif is_low_gap:
+                    btn_text = f"{cnt} szt.\n⚠ Słabe pokrycie"
+                    border_col, text_col = p.warning, p.warning
+                    gap_labels.append(f"{s_label.split()[-1]} ({t_label.split()[1]}: {cnt})")
+                elif is_strong:
+                    btn_text = f"{cnt} szt.\n★ Najmocniejsze"
+                    border_col, text_col = p.accent, p.accent
+                else:
+                    btn_text = f"{cnt} szt."
+                    border_col, text_col = p.border_strong, p.text
+
+                btn = QPushButton(btn_text)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setMinimumHeight(52)
+                btn.setToolTip(plain_tooltip(f"Kliknij, aby przefiltrować kolekcję: {s_label} + {t_label}"))
+                btn.setStyleSheet(
+                    f"QPushButton {{ background-color: {p.surface_alt}; color: {text_col}; "
+                    f"border: 1.5px solid {border_col}; border-radius: 10px; "
+                    f"font-size: 12px; font-weight: 700; padding: 6px; }}"
+                    f"QPushButton:hover {{ background-color: {p.surface_hover}; border-color: {p.accent}; }}"
+                )
+                btn.clicked.connect(
+                    lambda _=False, fval=f"{sk}:{tk}": self.filterRequested.emit("season_time", fval)
+                )
+                self._radar_buttons[(sk, tk)] = btn
+                self._radar_grid.addWidget(btn, row_i, col_i)
+
+        if gap_labels:
+            self._radar_summary_lbl.setText("⚠ Największe luki do uzupełnienia: " + ", ".join(gap_labels))
+        else:
+            self._radar_summary_lbl.setText(
+                "✓ Świetny balans — masz zapachy na każdą kombinację pory roku i pory dnia."
+            )
+
+    def _refresh_top_notes(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._notes_box)
+        note_counts: Counter[str] = Counter()
+        note_labels: dict[str, str] = {}
+        for item in owned:
+            for note in item.notes.all_notes():
+                key = note.strip().lower()
+                if key:
+                    note_counts[key] += 1
+                    note_labels.setdefault(key, note.strip())
+        if not note_counts:
+            self._add_empty(self._notes_box, "Pobierz piramidy nut z sieci, aby zobaczyć najczęstsze nuty.")
+            return
+        top_notes = note_counts.most_common(10)
+        mx = top_notes[0][1]
+        for key, cnt in top_notes:
+            label = note_labels[key]
+            self._add_bar(
+                self._notes_box,
+                label,
+                f"{cnt} szt.",
+                int((cnt / mx) * 100),
+                self._palette.success,
+                filter_kind="query",
+                filter_value=label,
+            )
+
+    def _refresh_perfumers(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._perfumers_box)
+        perf_counts: Counter[str] = Counter()
+        perf_labels: dict[str, str] = {}
+        for item in owned:
+            raw = (item.perfumer or "").strip()
+            if not raw:
+                continue
+            seen_in_item: set[str] = set()
+            for part in _PERFUMER_SPLIT_RE.split(raw):
+                clean = part.strip()
+                key = clean.lower()
+                if key in _PERFUMER_IGNORE or key in seen_in_item:
+                    continue
+                seen_in_item.add(key)
+                perf_counts[key] += 1
+                perf_labels.setdefault(key, clean)
+        if not perf_counts:
+            self._add_empty(self._perfumers_box, "Brak rozpoznanych perfumiarzy w pobranych danych.")
+            return
+        top_perf = perf_counts.most_common(8)
+        mx = top_perf[0][1]
+        for key, cnt in top_perf:
+            label = perf_labels[key]
+            self._add_bar(
+                self._perfumers_box,
+                label,
+                f"{cnt} szt.",
+                int((cnt / mx) * 100),
+                self._palette.purple,
+                filter_kind="query",
+                filter_value=label,
+            )
+
+    def _refresh_wear_analytics(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._wear_box)
+        if self._get_wear_analytics is None:
+            self._add_empty(self._wear_box, "Zaloguj aplikacje w Dzienniku notatek, aby śledzić noszenie i trwałość.")
+            return
+        summary = self._get_wear_analytics()
+        wear_counts: dict[int, int] = getattr(summary, "wear_counts", {}) or {}
+        avg_long: dict[int, float] = getattr(summary, "avg_longevity_hours", {}) or {}
+        total_notes = int(getattr(summary, "total_notes", 0) or 0)
+        if not wear_counts and total_notes == 0:
+            self._add_empty(
+                self._wear_box,
+                "Brak wpisów w Dzienniku. Użyj „🧴 Start aplikacji” lub „✨ Co dziś nałożyć?”, aby zbierać statystyki.",
+            )
+            return
+
+        by_id = {int(p.id): p for p in owned if p.id is not None}
+        top_worn = sorted(
+            ((pid, cnt) for pid, cnt in wear_counts.items() if pid in by_id),
+            key=lambda x: (-x[1], by_id[x[0]].display_title),
+        )[:5]
+        if top_worn:
+            mx = top_worn[0][1]
+            for pid, cnt in top_worn:
+                p = by_id[pid]
+                h_txt = f" · ~{avg_long[pid]:.1f}h" if pid in avg_long else ""
+                self._add_bar(
+                    self._wear_box,
+                    p.display_title,
+                    f"{cnt}×{h_txt}",
+                    int((cnt / mx) * 100),
+                    self._palette.accent,
+                    filter_kind="query",
+                    filter_value=p.display_title,
+                )
+        forgotten_cnt = sum(1 for pid in by_id if pid not in wear_counts)
+        info_parts = [f"Wpisy w dzienniku: {total_notes}"]
+        if avg_long:
+            mean_h = sum(avg_long.values()) / len(avg_long)
+            info_parts.append(f"Śr. Twoja trwałość: ~{mean_h:.1f} h")
+        if by_id:
+            info_parts.append(f"Nielogowane w kolekcji: {forgotten_cnt}/{len(by_id)}")
+        lbl = set_plain_text_format(QLabel(" · ".join(info_parts)))
+        lbl.setProperty("muted", True)
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        self._wear_box.addWidget(lbl)
+
+    def _refresh_arena_summary(self, owned: list[Perfume]) -> None:
+        clear_layout_widgets(self._arena_box)
+        if self._get_ranking_sessions is None:
+            self._add_empty(self._arena_box, "Rozegraj pierwsze czwórki w ⚔️ Arenie Testów.")
+            return
+        from src.ranking_engine import compute_rankings  # noqa: PLC0415
+
+        sessions = self._get_ranking_sessions()
+        stats, ov = compute_rankings(owned, sessions, compute_last_delta=False)  # type: ignore[arg-type]
+        if ov.completed_sessions == 0:
+            self._add_empty(self._arena_box, "Brak zakończonych sesji w Arenie Testów.")
+            return
+        by_id = {int(p.id): p for p in owned if p.id is not None}
+        tested_top = [st for st in stats if st.sessions_count > 0 and st.perfume_id in by_id][:4]
+        if tested_top:
+            mx_score = max(1, max(st.display_score for st in tested_top))
+            for idx, st in enumerate(tested_top, start=1):
+                p = by_id[st.perfume_id]
+                self._add_bar(
+                    self._arena_box,
+                    f"#{idx} {p.display_title}",
+                    f"{st.display_score} pkt ({st.confidence_pct}%)",
+                    max(10, int((st.display_score / mx_score) * 100)),
+                    self._palette.blue,
+                    filter_kind="query",
+                    filter_value=p.display_title,
+                )
+        meta = set_plain_text_format(
+            QLabel(
+                f"Sesje: {ov.completed_sessions} · Przetestowane: {ov.tested_perfumes}/{ov.total_perfumes} "
+                f"· Śr. pewność: {ov.avg_confidence_pct}%"
+            )
+        )
+        meta.setProperty("muted", True)
+        meta.setWordWrap(True)
+        meta.setStyleSheet("font-size: 11px; background: transparent;")
+        self._arena_box.addWidget(meta)
+
+    def _refresh_budget(self, owned: list[Perfume], wishlist: list[Perfume]) -> None:
+        clear_layout_widgets(self._budget_box)
+        owned_prices = [v for p in owned if (v := _extract_pln_price(p)) is not None]
+        wish_prices = [v for p in wishlist if (v := _extract_pln_price(p)) is not None]
+        if not owned_prices and not wish_prices:
+            self._add_empty(
+                self._budget_box,
+                "Uzupełnij ceny perfum lub pobierz dane z PerfumeHub, aby zobaczyć wartość kolekcji i życzeń.",
+            )
+            return
+        total_owned = sum(owned_prices)
+        total_wish = sum(wish_prices)
+        mx = max(1.0, total_owned, total_wish)
+        if owned_prices:
+            avg_o = total_owned / len(owned_prices)
+            self._add_bar(
+                self._budget_box,
+                f"Kolekcja ({len(owned_prices)}/{len(owned)} z ceną)",
+                f"{total_owned:,.0f} zł (śr. {avg_o:.0f} zł)".replace(",", " "),
+                int((total_owned / mx) * 100),
+                self._palette.success,
+            )
+        if wish_prices:
+            avg_w = total_wish / len(wish_prices)
+            self._add_bar(
+                self._budget_box,
+                f"Lista życzeń ({len(wish_prices)}/{len(wishlist)} z ceną)",
+                f"{total_wish:,.0f} zł (śr. {avg_w:.0f} zł)".replace(",", " "),
+                int((total_wish / mx) * 100),
+                self._palette.warning,
+            )
