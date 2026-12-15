@@ -570,7 +570,7 @@ class CollectionTab(QWidget):
         self._smart_row.addStretch()
 
     def _apply_preset_dict(self, cfg: dict[str, str]) -> None:
-        self.apply_preset_filter(
+        self.apply_quick_filter(
             query=str(cfg.get("query") or ""),
             tier=str(cfg.get("tier") or ""),
             season=str(cfg.get("season") or ""),

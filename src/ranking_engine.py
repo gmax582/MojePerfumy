@@ -1269,7 +1269,7 @@ def format_ranking_report(
         p = perfumes_by_id.get(st.perfume_id)
         if p is None:
             continue
-        title = p.display_title.replace("|", "\\|")
+        title = " ".join(p.display_title.replace("\r", " ").replace("\n", " ").split()).replace("|", "\\|")
         score_txt = f"{st.display_score}" if st.sessions_count > 0 else "—"
         wr_txt = f"{st.winrate_pct:.0f}%" if st.pairwise_total > 0 else "—"
         tier_txt = st.suggested_tier or "—"

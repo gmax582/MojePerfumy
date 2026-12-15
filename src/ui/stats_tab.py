@@ -210,6 +210,7 @@ class StatsTab(QWidget):
                 *self._get_perfumes("shop"),
             ],
             get_all_notes_cb=self._get_all_notes,  # type: ignore[arg-type]
+            palette=self._palette,
         )
         self.wear_log_tab.jumpToPerfumeRequested.connect(self.jumpToPerfumeRequested.emit)
         self.wear_log_tab.toastRequested.connect(self.toastRequested.emit)
@@ -246,6 +247,10 @@ class StatsTab(QWidget):
         self._analytics_dirty = True
         self._wear_log_dirty = True
 
+    def show_wear_log_subtab(self) -> None:
+        """Przełącza wewnętrzną zakładkę Statystyk na Dziennik noszenia."""
+        self._subtabs.setCurrentIndex(1)
+
     def reset_for_profile_switch(self) -> None:
         self.wear_log_tab.reset_for_profile_switch()
         self.mark_dirty()
@@ -273,6 +278,7 @@ class StatsTab(QWidget):
     def set_palette_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self._apply_kpi_colors()
+        self.wear_log_tab.set_palette_theme(palette)
         if self.isVisible():
             self.refresh()
         else:
@@ -314,6 +320,7 @@ class StatsTab(QWidget):
         has_app = QApplication.instance() is not None
         if has_app:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.setUpdatesEnabled(False)
         try:
             profile_name = (self._get_profile_name() or "").strip()
             self._title_lbl.setText(
@@ -335,6 +342,7 @@ class StatsTab(QWidget):
             self._refresh_arena_summary(owned)
             self._refresh_budget(owned, wishlist)
         finally:
+            self.setUpdatesEnabled(True)
             if has_app:
                 QApplication.restoreOverrideCursor()
 

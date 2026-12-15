@@ -176,18 +176,37 @@ class DiagnosticsDialog(QDialog):
         vl.addLayout(btns)
 
     def _reload_log_view(self) -> None:
+        import re  # noqa: PLC0415
+
         raw = read_log_tail(self._log_path)
         if self._chk_warn_only.isChecked():
-            lines = [ln for ln in raw.splitlines() if any(lvl in ln for lvl in ("WARNING", "ERROR", "CRITICAL"))]
-            self._viewer.setPlainText("\n".join(lines) or "(brak ostrzeżeń i błędów w końcówce logu)")
+            rec_hdr_re = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\[")
+            kept: list[str] = []
+            keep_current = False
+            for ln in raw.splitlines():
+                if rec_hdr_re.match(ln):
+                    keep_current = any(lvl in ln for lvl in ("[WARNING]", "[ERROR]", "[CRITICAL]"))
+                elif not kept and any(lvl in ln for lvl in ("WARNING", "ERROR", "CRITICAL")):
+                    keep_current = True
+                if keep_current:
+                    kept.append(ln)
+            self._viewer.setPlainText("\n".join(kept) or "(brak ostrzeżeń i błędów w końcówce logu)")
         else:
             self._viewer.setPlainText(raw)
+        sb = self._viewer.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
 
     def _copy_diagnostic_report(self) -> None:
+        from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
+
         report = f"{self._info_lbl.text()}\n{self._storage_lbl.text()}\n\n--- LOG ---\n{self._viewer.toPlainText()}"
-        if cb := QApplication.clipboard():
-            cb.setText(report)
-            self._btn_copy_diag.setText("✓ Skopiowano")
+        copy_text_with_button_feedback(
+            self._btn_copy_diag,
+            report,
+            feedback_text="✓ Skopiowano",
+            reset_text="📋 Kopiuj raport",
+        )
 
     def _on_reset_circuit_blocks(self) -> None:
         if self._reset_circuit_cb is None:
@@ -222,6 +241,8 @@ class DiagnosticsDialog(QDialog):
         try:
             removed = self._db.cleanup_orphan_images(min_age_seconds=60)
             self._refresh_storage_label(f"✓ usunięto {removed} osieroconych zdjęć")
+        except Exception as exc:  # noqa: BLE001 — bezpieczna granica slotu UI
+            self._refresh_storage_label(f"⚠ Błąd czyszczenia zdjęć: {exc}")
         finally:
             QApplication.restoreOverrideCursor()
             self._set_maintenance_busy(False)

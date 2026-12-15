@@ -200,7 +200,7 @@ class ComparePerfumesDialog(QDialog):
             (self._arena_stats[int(p.id)].display_score if (p.id is not None and int(p.id) in self._arena_stats and self._arena_stats[int(p.id)].sessions_count > 0) else None)
             for p in self._perfumes
         ]
-        if any(v is not None for v in arena_vals):
+        if sum(1 for v in arena_vals if v is not None) >= 2:
             mx = max(v for v in arena_vals if v is not None)
             winner_cols["⚔️ Arena Testów"] = {i + 1 for i, v in enumerate(arena_vals) if v == mx}
         price_vals = [effective_offer_price_per_100ml(p) for p in self._perfumes]

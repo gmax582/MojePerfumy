@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from src.models import Perfume, effective_pln_price, parse_volume_ml
+from src.models import Perfume, parse_price_pln, parse_volume_ml
 from src.similarity_checker import CollectionSimilarityIndex
 
 
@@ -35,6 +35,29 @@ class CartSummary:
     over_budget_pln: float = 0.0
 
 
+def _resolve_offer_pricing(p: Perfume) -> tuple[float | None, float | None, float | None]:
+    """Zwraca spójną trójkę (price_pln, volume_ml, per_100ml) zawsze z tego samego źródła (własna oferta vs PerfumeHub)."""
+    own_price = parse_price_pln(p.price)
+    own_vol = parse_volume_ml(p.volume)
+    if own_price is not None and own_price > 0:
+        per100 = round((own_price / own_vol) * 100.0, 2) if (own_vol is not None and own_vol > 0) else None
+        return own_price, own_vol, per100
+
+    m = p.metrics
+    ph_price = m.perfumehub_price_pln
+    if ph_price is not None and ph_price > 0:
+        ph_vol = float(m.perfumehub_volume_ml) if (m.perfumehub_volume_ml is not None and m.perfumehub_volume_ml > 0) else None
+        if m.perfumehub_price_per_100ml is not None and m.perfumehub_price_per_100ml > 0:
+            per100 = round(float(m.perfumehub_price_per_100ml), 2)
+        elif ph_vol is not None:
+            per100 = round((float(ph_price) / ph_vol) * 100.0, 2)
+        else:
+            per100 = None
+        return float(ph_price), ph_vol, per100
+
+    return None, own_vol, None
+
+
 def build_cart_summary(
     selected: Sequence[Perfume],
     *,
@@ -48,11 +71,9 @@ def build_cart_summary(
     # Indeks najtańszej oferty per znormalizowana nazwa w innych sklepach
     cheapest_by_name: dict[str, tuple[float, str]] = {}
     for sp in all_shop_perfumes:
-        pr = effective_pln_price(sp)
-        vol = parse_volume_ml(sp.volume)
-        if pr is None or vol is None or vol <= 0:
+        _pr, _vol, per100 = _resolve_offer_pricing(sp)
+        if per100 is None or per100 <= 0:
             continue
-        per100 = (pr / vol) * 100.0
         key = sp.display_title.strip().casefold()
         if not key:
             continue
@@ -63,20 +84,23 @@ def build_cart_summary(
     lines: list[CartLine] = []
     total_pln = 0.0
     total_ml = 0.0
+    paired_pln = 0.0
+    paired_ml = 0.0
     priced_count = 0
     unpriced_count = 0
 
     for p in selected:
-        pr = effective_pln_price(p)
-        vol = parse_volume_ml(p.volume)
-        per100 = round((pr / vol) * 100.0, 2) if (pr is not None and vol is not None and vol > 0) else None
+        pr, vol, per100 = _resolve_offer_pricing(p)
         if pr is not None:
             total_pln += pr
             priced_count += 1
         else:
             unpriced_count += 1
-        if vol is not None:
+        if vol is not None and vol > 0:
             total_ml += vol
+        if pr is not None and vol is not None and vol > 0:
+            paired_pln += pr
+            paired_ml += vol
 
         cheaper_hint = ""
         if per100 is not None:
@@ -102,7 +126,7 @@ def build_cart_summary(
             )
         )
 
-    avg_per_100 = round((total_pln / total_ml) * 100.0, 2) if (total_pln > 0 and total_ml > 0) else None
+    avg_per_100 = round((paired_pln / paired_ml) * 100.0, 2) if (paired_pln > 0 and paired_ml > 0) else None
     over_budget = max(0.0, round(total_pln - budget_pln, 2)) if (budget_pln is not None and budget_pln > 0) else 0.0
     return CartSummary(
         lines=lines,
@@ -128,11 +152,10 @@ def auto_fill_cart_for_budget(
     tier_rank = {"S": 0, "A": 1, "B": 2, "C": 3, "D": 4, "": 5}
     scored: list[tuple[tuple[float, float, int], float, Perfume]] = []
     for idx, p in enumerate(candidates):
-        pr = effective_pln_price(p)
+        pr, _vol, per100_opt = _resolve_offer_pricing(p)
         if pr is None or pr <= 0 or pr > budget_pln:
             continue
-        vol = parse_volume_ml(p.volume)
-        per100 = (pr / vol) * 100.0 if (vol is not None and vol > 0) else 1e9
+        per100 = per100_opt if (per100_opt is not None and per100_opt > 0) else 1e9
         if priority == "tier":
             key = (float(tier_rank.get(p.tier, 5)), -float(p.user_rating or 0.0), idx)
         elif priority == "rank":

@@ -184,16 +184,30 @@ class NotesDatabaseMixin:
             return {}
         pid = self._resolve_profile_id(profile_id)
         since_clean = since_iso.strip()
+        since_dt = parse_note_timestamp(since_clean) if since_clean else None
         counts: dict[int, int] = {}
         for chunk in iter_chunks(clean_ids):
             placeholders = ",".join("?" for _ in chunk)
-            if since_clean:
+            if since_dt is not None:
+                rows = self._conn.execute(
+                    f"SELECT perfume_id, created_at FROM perfume_notes "
+                    f"WHERE profile_id = ? AND perfume_id IN ({placeholders})",
+                    (pid, *chunk),
+                ).fetchall()
+                for r in rows:
+                    row_dt = parse_note_timestamp(str(r["created_at"] or ""))
+                    if row_dt is not None and row_dt >= since_dt:
+                        p_key = int(r["perfume_id"])
+                        counts[p_key] = counts.get(p_key, 0) + 1
+            elif since_clean:
                 rows = self._conn.execute(
                     f"SELECT perfume_id, COUNT(*) AS cnt FROM perfume_notes "
                     f"WHERE profile_id = ? AND perfume_id IN ({placeholders}) AND created_at >= ? "
                     f"GROUP BY perfume_id",
                     (pid, *chunk, since_clean),
                 ).fetchall()
+                for r in rows:
+                    counts[int(r["perfume_id"])] = int(r["cnt"])
             else:
                 rows = self._conn.execute(
                     f"SELECT perfume_id, COUNT(*) AS cnt FROM perfume_notes "
@@ -201,8 +215,8 @@ class NotesDatabaseMixin:
                     f"GROUP BY perfume_id",
                     (pid, *chunk),
                 ).fetchall()
-            for r in rows:
-                counts[int(r["perfume_id"])] = int(r["cnt"])
+                for r in rows:
+                    counts[int(r["perfume_id"])] = int(r["cnt"])
         return counts
 
     def get_wear_analytics(self, *, profile_id: int | None = None) -> WearAnalyticsSummary:

@@ -742,10 +742,10 @@ def parse_note_timestamp(iso_str: str) -> datetime | None:
         cleaned = cleaned[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(cleaned)
-    except ValueError:
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+    except (ValueError, OSError, OverflowError):
         return None
-    if dt.tzinfo is not None:
-        dt = dt.astimezone().replace(tzinfo=None)
     return dt
 
 
@@ -908,19 +908,24 @@ def effective_pln_price(perfume: Perfume) -> float | None:
     return float(ph) if ph is not None and ph > 0.0 else None
 
 
+def effective_perfumehub_price_per_100ml(metrics: PerformanceMetrics) -> float | None:
+    """Wspólny przelicznik ceny za 100 ml z danych PerfumeHub.pl (bezpośredni lub fallback price / volume * 100)."""
+    if metrics.perfumehub_price_per_100ml is not None and metrics.perfumehub_price_per_100ml > 0.0:
+        return float(metrics.perfumehub_price_per_100ml)
+    ph_price = metrics.perfumehub_price_pln
+    ph_vol = metrics.perfumehub_volume_ml
+    if ph_price is not None and ph_vol is not None and ph_price > 0.0 and ph_vol > 0.0:
+        return round((float(ph_price) / float(ph_vol)) * 100.0, 2)
+    return None
+
+
 def effective_offer_price_per_100ml(perfume: Perfume) -> float | None:
     """Zwraca cenę za 100 ml z własnej oferty (price + volume) lub fallback z PerfumeHub.pl."""
     vol = parse_volume_ml(perfume.volume)
     price = parse_price_pln(perfume.price)
     if vol and price:
         return round((price / vol) * 100.0, 2)
-    if perfume.metrics.perfumehub_price_per_100ml is not None:
-        return perfume.metrics.perfumehub_price_per_100ml
-    ph_price = perfume.metrics.perfumehub_price_pln
-    ph_vol = perfume.metrics.perfumehub_volume_ml
-    if ph_price is not None and ph_vol is not None and ph_price > 0.0 and ph_vol > 0.0:
-        return round((ph_price / ph_vol) * 100.0, 2)
-    return None
+    return effective_perfumehub_price_per_100ml(perfume.metrics)
 
 
 def effective_offer_price_per_ml(perfume: Perfume) -> float | None:

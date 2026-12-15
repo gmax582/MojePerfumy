@@ -277,13 +277,14 @@ class PerfumeCardDelegate(QStyledItemDelegate):
             )
         if pix is not None:
             painter.fillPath(t_path, self._c_white)
-            painter.setClipPath(t_path)
+            painter.save()
+            painter.setClipPath(t_path, Qt.ClipOperation.IntersectClip)
             logical_w = pix.width() / max(1.0, pix.devicePixelRatio())
             logical_h = pix.height() / max(1.0, pix.devicePixelRatio())
             px = int(thumb_rect.center().x() - logical_w / 2)
             py = int(thumb_rect.center().y() - logical_h / 2)
             painter.drawPixmap(px, py, pix)
-            painter.setClipping(False)
+            painter.restore()
             painter.setPen(self._pen_border)
             painter.drawPath(t_path)
         else:
@@ -671,16 +672,22 @@ class DraggablePerfumeList(QListWidget):
     def update_perfume_items(self, perfumes: Iterable[Perfume]) -> int:
         """Wsadowo aktualizuje wiele kart w O(K) z pojedynczym odświeżeniem viewportu."""
         updated = 0
-        for perfume in perfumes:
-            if perfume.id is None:
-                continue
-            row = self._find_row_by_id(int(perfume.id))
-            if row < 0:
-                continue
-            item = self.item(row)
-            if item is not None:
-                item.setData(PERFUME_DATA_ROLE, perfume)
-                updated += 1
+        was_blocked = self.blockSignals(True)
+        self.setUpdatesEnabled(False)
+        try:
+            for perfume in perfumes:
+                if perfume.id is None:
+                    continue
+                row = self._find_row_by_id(int(perfume.id))
+                if row < 0:
+                    continue
+                item = self.item(row)
+                if item is not None:
+                    item.setData(PERFUME_DATA_ROLE, perfume)
+                    updated += 1
+        finally:
+            self.setUpdatesEnabled(True)
+            self.blockSignals(was_blocked)
         if updated > 0:
             self.viewport().update()
         return updated

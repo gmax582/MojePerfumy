@@ -7,7 +7,6 @@ from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication,
     QComboBox,
     QDialog,
     QFrame,
@@ -869,6 +868,11 @@ class ShopTab(QWidget):
             pr = f" — {p.price.strip()}" if p.price.strip() else ""
             shop = f" [{p.shop_name}]" if p.shop_name else ""
             lines.append(f"{idx}. {p.display_title}{vol}{pr}{shop}")
-        if cb := QApplication.clipboard():
-            cb.setText("\n".join(lines))
-            self._btn_copy_filtered.setText(f"✓ Skopiowano ({len(lines)})")
+        from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
+
+        copy_text_with_button_feedback(
+            self._btn_copy_filtered,
+            "\n".join(lines),
+            feedback_text=f"✓ Skopiowano ({len(lines)})",
+            reset_text="📋 Kopiuj listę",
+        )

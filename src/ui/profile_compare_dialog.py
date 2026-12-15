@@ -639,7 +639,8 @@ class ProfileCompareDialog(QDialog):
 
                 # Komórka akcji
                 act_holder = QWidget()
-                act_holder.setStyleSheet("background: transparent;")
+                act_holder.setObjectName("RecActHolder")
+                act_holder.setStyleSheet("#RecActHolder { background: transparent; }")
                 al = QHBoxLayout(act_holder)
                 al.setContentsMargins(4, 2, 4, 2)
                 al.setSpacing(4)

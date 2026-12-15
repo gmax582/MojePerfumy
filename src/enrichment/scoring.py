@@ -42,6 +42,8 @@ _PL_CONC_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         " ",
     ),
+    # Tokeny pojemności w tytułach/slugach PerfumeHub (np. "100 ml", "50ml", "3.4 fl. oz.")
+    (re.compile(r"\b\d+(?:[.,]\d+)?\s*(?:ml|fl\.?\s*oz)\b", re.IGNORECASE), " "),
 )
 
 _SLUG_SECTION_RE = re.compile(r"/(?:[a-z]{2}/)?(?:perfumy|perfume|perfumes|parfums)/", re.IGNORECASE)
@@ -120,9 +122,9 @@ def _score_candidate(query: str, title: str, url: str) -> float:
         segs = [x for x in parsed_url.path.split("/") if x]
         if len(segs) >= 3:
             brand_tokens = set(extract_signature(unquote(segs[-2]).replace("_", " "))[0])
-            name_tokens = set(
-                extract_signature(_SLUG_ID_SUFFIX_RE.sub("", unquote(segs[-1])).replace("_", " "))[0]
-            )
+            raw_last_seg = unquote(segs[-1])
+            clean_last_seg = _SLUG_ID_SUFFIX_RE.sub("", raw_last_seg) if is_frag else raw_last_seg
+            name_tokens = set(extract_signature(clean_last_seg.replace("_", " "))[0])
             distinct = [t for t in q_set if t not in brand_tokens]
             if distinct and not any(any(_tokens_close(t, n) for n in name_tokens) for t in distinct):
                 return 0.0

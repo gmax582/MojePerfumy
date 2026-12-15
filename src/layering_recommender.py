@@ -60,8 +60,10 @@ def recommend_layering_partners(
     base_notes = build_note_set(base_perfume)
     base_base_notes = _norm_note_set(base_perfume.notes.base)
     base_acc_keys = set(base_acc.keys())
-    base_is_fresh = bool(base_acc_keys & _FRESH_ACCORDS)
-    base_is_warm = bool(base_acc_keys & _WARM_HEAVY_ACCORDS)
+    base_fresh_cnt = len(base_acc_keys & _FRESH_ACCORDS)
+    base_warm_cnt = len(base_acc_keys & _WARM_HEAVY_ACCORDS)
+    base_is_predom_fresh = base_fresh_cnt > base_warm_cnt
+    base_is_predom_warm = base_warm_cnt > base_fresh_cnt
     base_lon = _effective_longevity(base_perfume, measured_longevity_hours)
 
     results: list[LayeringSuggestion] = []
@@ -88,9 +90,11 @@ def recommend_layering_partners(
             cand_warm_cnt = len(cand_acc_keys & _WARM_HEAVY_ACCORDS)
             cand_is_predom_fresh = cand_fresh_cnt > cand_warm_cnt
             cand_is_predom_warm = cand_warm_cnt > cand_fresh_cnt
-            complementary = (base_is_fresh and cand_is_predom_warm) or (base_is_warm and cand_is_predom_fresh)
-            # Kontrast: najlepiej gdy akordy się nie powielają (0.0..0.35), a łączą je wspólne nuty mostkujące
-            sweet_spot = 1.0 - max(0.0, acc_sim - 0.25) / 0.75
+            complementary = (base_is_predom_fresh and cand_is_predom_warm) or (
+                base_is_predom_warm and cand_is_predom_fresh
+            )
+            # Kontrast: najlepiej gdy akordy się nie powielają (0.0..0.35), ale nie premiuj nieuzupełnionych rekordów
+            sweet_spot = 0.0 if not base_acc or not cand_acc else 1.0 - max(0.0, acc_sim - 0.25) / 0.75
             score = 0.42 * max(0.0, sweet_spot) + (0.38 if complementary else 0.05) + min(0.20, 0.08 * len(shared_bridge))
             if complementary:
                 reasons.append("Komplementarny kontrast (świeży + ciepły)")

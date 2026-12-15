@@ -102,11 +102,12 @@ def _path_basename_lower(path_str: str) -> str:
 
 @dataclass
 class DeletedPerfumeSnapshot:
-    """Pełny snapshot usuniętego perfuma (pozycja w rankingu, notatki z session_id i wpisy sesji Areny)."""
+    """Pełny snapshot usuniętego perfuma (pozycja w rankingu, notatki z session_id, wpisy Areny i historia cen)."""
 
     perfume: Perfume
     notes: list[PerfumeNoteEntry] = field(default_factory=list)
     ranking_items: list[tuple[int, int, str, int | None, str]] = field(default_factory=list)
+    price_history: list[tuple[float, float, float, str]] = field(default_factory=list)
 
 
 class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMixin, NotesDatabaseMixin):
@@ -147,10 +148,7 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
             self._conn.execute("PRAGMA busy_timeout=10000")
             self._conn.execute("PRAGMA foreign_keys=ON")
 
-            self._init_schema()
             self._migrate_schema()
-            self._ensure_default_profile()
-            self._migrate_orphan_shop_perfumes()
             self._active_profile_id = self._resolve_initial_profile_id(active_profile_id)
             self._pin_failures: dict[int, tuple[int, float]] = {}
             self._load_persisted_pin_lockouts()
@@ -1193,7 +1191,7 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         *,
         pid: int,
         now: str,
-        shop_cache: dict[str, tuple[int, str]],
+        shop_cache: tuple[dict[int, str], dict[str, tuple[int, str]]],
         next_ranks: dict[tuple[str, int | None], int],
     ) -> tuple[list[tuple[Perfume, Perfume, int]], list[tuple[Perfume, Perfume]]]:
         inserted_all: list[tuple[Perfume, Perfume, int]] = []
@@ -1816,6 +1814,7 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         valid_ids = [pid for pid in ids if pid in by_id]
         notes_by_pid: dict[int, list[PerfumeNoteEntry]] = {pid: [] for pid in valid_ids}
         arena_by_pid: dict[int, list[tuple[int, int, str, int | None, str]]] = {pid: [] for pid in valid_ids}
+        price_hist_by_pid: dict[int, list[tuple[float, float, float, str]]] = {pid: [] for pid in valid_ids}
 
         for chunk in iter_chunks(valid_ids):
             ph = ",".join("?" for _ in chunk)
@@ -1847,11 +1846,28 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                     )
                 )
 
+            ph_rows = self._conn.execute(
+                f"SELECT perfume_id, price_pln, volume_ml, per_100ml, recorded_at "
+                f"FROM price_history WHERE profile_id = ? AND perfume_id IN ({ph}) "
+                f"ORDER BY recorded_at ASC, id ASC",
+                [prof_id, *chunk],
+            ).fetchall()
+            for phr in ph_rows:
+                price_hist_by_pid[int(phr["perfume_id"])].append(
+                    (
+                        float(phr["price_pln"]),
+                        float(phr["volume_ml"]),
+                        float(phr["per_100ml"]),
+                        str(phr["recorded_at"] or ""),
+                    )
+                )
+
         snapshots = [
             DeletedPerfumeSnapshot(
                 perfume=copy.deepcopy(by_id[pid]),
                 notes=notes_by_pid[pid],
                 ranking_items=arena_by_pid[pid],
+                price_history=price_hist_by_pid[pid],
             )
             for pid in valid_ids
         ]
@@ -1995,6 +2011,17 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                             valid_arena,
                         )
 
+                    if snap.price_history:
+                        self._conn.executemany(
+                            "INSERT INTO price_history "
+                            "(profile_id, perfume_id, price_pln, volume_ml, per_100ml, recorded_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            [
+                                (prof_id, new_pid, pr_pln, vol_ml, per100, rec_at)
+                                for pr_pln, vol_ml, per100, rec_at in snap.price_history
+                            ],
+                        )
+
             # Przemapuj wykluczenia Areny (ranking_excluded_ids_{prof_id}) ze starego ID na nowe ID
             if id_remap:
                 ex_key = f"ranking_excluded_ids_{prof_id}"
@@ -2027,11 +2054,13 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         tier: str | None = None,
         item_kind: str | None = None,
         volume: str | None = None,
+        remaining_pct: int | None = None,
+        update_remaining_pct: bool = False,
         add_tag: str | None = None,
         remove_tag: str | None = None,
         profile_id: int | None = None,
     ) -> int:
-        """Atomowo aktualizuje pola użytkownika (tier, forma, pojemność, tagi) dla wielu perfum naraz."""
+        """Atomowo aktualizuje pola użytkownika (tier, forma, pojemność, poziom flakonu, tagi) dla wielu perfum naraz."""
         ids = list(dict.fromkeys(int(pid) for pid in perfume_ids))
         if not ids:
             return 0
@@ -2059,6 +2088,10 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         if volume is not None:
             static_fields.append("volume = ?")
             static_values.append(volume.strip())
+        if update_remaining_pct:
+            clamped_pct = max(0, min(100, int(remaining_pct))) if remaining_pct is not None else None
+            static_fields.append("remaining_pct = ?")
+            static_values.append(clamped_pct)
 
         needs_tags = bool(clean_add_tag or clean_remove_tag)
         if not static_fields and not needs_tags:
@@ -2355,28 +2388,34 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         """Zapisuje punkt historii cen PerfumeHub (pomija duplikat tej samej ceny w ciągu 24h)."""
         if not (math.isfinite(price_pln) and math.isfinite(per_100ml) and price_pln > 0 and per_100ml > 0):
             return False
+        from src.models import parse_note_timestamp  # noqa: PLC0415
+
         pid = self._resolve_profile_id(profile_id)
+        safe_vol = round(max(0.0, volume_ml), 2) if math.isfinite(volume_ml) else 0.0
         ts = recorded_at or _now_iso()
-        latest = self._conn.execute(
-            "SELECT per_100ml, recorded_at FROM price_history "
-            "WHERE profile_id = ? AND perfume_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1",
-            (pid, int(perfume_id)),
-        ).fetchone()
-        if latest is not None:
-            prev_per100 = float(latest["per_100ml"])
-            if abs(prev_per100 - per_100ml) < 0.05:
-                try:
-                    prev_dt = datetime.fromisoformat(str(latest["recorded_at"]).replace("Z", "+00:00"))
-                    cur_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    if abs((cur_dt - prev_dt).total_seconds()) < 24 * 3600:
-                        return False
-                except ValueError:
-                    pass
         with self._conn:
+            owner = self._conn.execute(
+                "SELECT 1 FROM perfumes WHERE id = ? AND profile_id = ?",
+                (int(perfume_id), pid),
+            ).fetchone()
+            if owner is None:
+                return False
+            latest = self._conn.execute(
+                "SELECT per_100ml, recorded_at FROM price_history "
+                "WHERE profile_id = ? AND perfume_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1",
+                (pid, int(perfume_id)),
+            ).fetchone()
+            if latest is not None:
+                prev_per100 = float(latest["per_100ml"])
+                if abs(prev_per100 - per_100ml) < 0.05:
+                    prev_dt = parse_note_timestamp(str(latest["recorded_at"] or ""))
+                    cur_dt = parse_note_timestamp(ts)
+                    if prev_dt is not None and cur_dt is not None and abs((cur_dt - prev_dt).total_seconds()) < 24 * 3600:
+                        return False
             self._conn.execute(
                 "INSERT INTO price_history (profile_id, perfume_id, price_pln, volume_ml, per_100ml, recorded_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (pid, int(perfume_id), round(price_pln, 2), round(max(0.0, volume_ml), 2), round(per_100ml, 2), ts),
+                (pid, int(perfume_id), round(price_pln, 2), safe_vol, round(per_100ml, 2), ts),
             )
         return True
 

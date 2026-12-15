@@ -40,7 +40,7 @@ from src.enrichment.perfumehub import (
     parse_perfumehub_html,
     search_perfumehub_candidates,
 )
-from src.enrichment.scento import ScentoData, fetch_scento, fetch_scento_by_url, fetch_scento_ex
+from src.enrichment.scento import ScentoData, fetch_scento, fetch_scento_by_url_ex, fetch_scento_ex
 from src.enrichment.scoring import CandidateLink
 from src.logging_config import get_logger
 from src.models import PARFUMO_METRIC_ATTRS, Perfume
@@ -273,10 +273,17 @@ class PerfumeEnricher:
 
         def _try_fetch(url: str) -> tuple[FragranticaData | None, str, str, str]:
             res = self.http.get(url, headers=DEFAULT_HEADERS)
+            if res.cancelled:
+                return None, "", "", ""
             if res.ok and len(res.text) > 1500:
                 parsed = parse_fragrantica_html(res.text, url)
                 if is_valid_fragrantica_page(parsed, res.text):
                     return parsed, "", "", ""
+                self.http.breaker.record_transient_failure(
+                    url,
+                    "strona blokady / niekompletna odpowiedź",
+                    status_code=200,
+                )
                 return None, "strona blokady / niekompletna odpowiedź", "strona blokady", ""
             msg = res.blocked_reason or (f"HTTP {res.status_code}" if res.status_code else res.error)
             return None, msg, res.blocked_reason, res.error
@@ -399,11 +406,18 @@ class PerfumeEnricher:
             return step
 
         pres = self.http.get(step.parfumo_url, headers=DEFAULT_HEADERS, respect_breaker=not step.explicit)
+        if pres.cancelled:
+            return step
         if pres.ok and len(pres.text) > 1500:
             pdata = parse_parfumo_html(pres.text, step.parfumo_url)
             if is_valid_parfumo_page(pdata, pres.text):
                 step.data = pdata
                 return step
+            self.http.breaker.record_transient_failure(
+                step.parfumo_url,
+                "strona blokady / brak danych oceny",
+                status_code=200,
+            )
             step.block_msg = "strona blokady / brak danych oceny"
             step.blocked_reason = step.block_msg
         else:
@@ -458,14 +472,25 @@ class PerfumeEnricher:
         sdata: ScentoData | None = None
         if manual_source == "scento" and normalized_manual:
             perfume.scento_url = normalized_manual
-            sdata = fetch_scento_by_url(self.http, normalized_manual)
+            sdata, sc_blocked, sc_err = fetch_scento_by_url_ex(self.http, normalized_manual)
+            if sc_blocked and block_reasons is not None:
+                block_reasons.append(sc_blocked)
+            if sc_err and network_errors is not None:
+                network_errors.append(sc_err)
             if sdata is None:
                 outcome.warnings.append("Zapisano link Scento, ale API nie zwróciło danych dla podanego adresu.")
                 return
         else:
+            url_failed = False
             if perfume.scento_url:
-                sdata = fetch_scento_by_url(self.http, perfume.scento_url)
-            if sdata is None and query:
+                sdata, sc_blocked, sc_err = fetch_scento_by_url_ex(self.http, perfume.scento_url)
+                if sc_blocked or sc_err:
+                    url_failed = True
+                    if sc_blocked and block_reasons is not None:
+                        block_reasons.append(sc_blocked)
+                    if sc_err and network_errors is not None:
+                        network_errors.append(sc_err)
+            if sdata is None and not url_failed and query and not self.http._is_cancelled():
                 verified_query = ""
                 if perfume.brand and perfume.official_name:
                     verified_query = (
@@ -698,7 +723,14 @@ class PerfumeEnricher:
             return step_results
         pool = self._get_pool() if len(tasks) >= 2 else None
         if pool is not None:
-            futs = {key: pool.submit(fn) for key, fn in tasks}
+            futs = {}
+            with self._pool_lock:
+                if self._pool is pool:
+                    for key, fn in tasks:
+                        try:
+                            futs[key] = pool.submit(fn)
+                        except RuntimeError:
+                            break
             for key, fut in futs.items():
                 try:
                     step_results[key] = fut.result()
@@ -898,6 +930,9 @@ class PerfumeEnricher:
                 network_errors.append(ph_step.network_error)
             self._commit_perfumehub_step(perfume, ph_step, sources=sources, fetched_now=fetched_now, outcome=outcome)
 
+        if self.http._is_cancelled():
+            return outcome
+
         # Faza 2: Scento korzysta ze zweryfikowanej marki/nazwy z Fazy 1 (oraz własnego scento_url)
         if run_scento:
             self._enrich_scento(
@@ -912,6 +947,9 @@ class PerfumeEnricher:
                 block_reasons=block_reasons,
                 network_errors=network_errors,
             )
+
+        if self.http._is_cancelled():
+            return outcome
 
         # Synergia: gdy Fragrantica wcześniej nie znalazła zapachu, a PerfumeHub ustalił markę -> szybki katalog marki (bez DDG/Bing)
         if (
@@ -937,6 +975,9 @@ class PerfumeEnricher:
             self._commit_fragrantica_step(
                 perfume, retry_step, sources=sources, fetched_now=fetched_now, outcome=outcome
             )
+
+        if self.http._is_cancelled():
+            return outcome
 
         self._maybe_download_image(
             perfume,

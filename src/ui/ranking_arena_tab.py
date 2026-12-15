@@ -776,18 +776,23 @@ class RankingArenaTab(QWidget):
         spot_preset = str(self._spot_combo.currentData() or "skin")
         spots = default_spot_labels(len(clean_ids), preset=spot_preset)
         self._editing_session_id = None
+        self._session_note_edit.clear()
         self._current_items = [
             RankingSessionItem(
                 perfume_id=pid,
                 slot_index=idx,
                 spot_label=spots[idx] if idx < len(spots) else f"Slot {idx + 1}",
-                reason="📌 Wybrany ręcznie",
+                selection_reason="📌 Wybrany ręcznie",
             )
             for idx, pid in enumerate(clean_ids)
         ]
-        self._pinned_ids = set(clean_ids)
+        self._render_current_cards()
+        for idx, card in enumerate(self._slot_cards):
+            card.set_pinned(idx < len(clean_ids))
+        self._session_status_lbl.setText(
+            f"⚔️ Grupa ręczna ({len(clean_ids)} zapachy) — przyznaj miejsca i zatwierdź wynik."
+        )
         self._subtabs.setCurrentIndex(0)
-        self._render_arena_slots()
         self.toastRequested.emit(f"⚔️ Załadowano {len(clean_ids)} wybranych zapachów na Arenę Testów")
 
     def _export_arena_share_png(self) -> None:

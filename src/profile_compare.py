@@ -353,6 +353,7 @@ def compare_profiles(
     taste_overlap_basis = ""
     shared_accords: list[str] = []
 
+    my_note_ov: dict[str, float] | None = None
     if acc_overlap is not None:
         taste_overlap_pct = round(acc_overlap * 100.0, 1)
         taste_overlap_basis = "accords"
@@ -374,11 +375,14 @@ def compare_profiles(
             taste_overlap_pct = round(note_overlap * 100.0, 1)
             taste_overlap_basis = "notes"
 
-    # 4. Rekomendacje „Co przetestować od [Profil B]” (używa już obliczonego my_acc_pref z fallbackiem dla Tier D)
+    # 4. Rekomendacje „Co przetestować od [Profil B]” (używa już obliczonego my_acc_pref i my_note_ov)
     my_acc_rec = my_acc_pref
-    my_note_pref, _ = build_note_vector(my_owned_list, weighted_by_preference=True)
-    if not my_note_pref:
-        my_note_pref, _ = build_note_vector(my_owned_list, weighted_by_preference=False)
+    if my_note_ov is not None:
+        my_note_pref = my_note_ov
+    else:
+        my_note_pref, _ = build_note_vector(my_owned_list, weighted_by_preference=True)
+        if not my_note_pref:
+            my_note_pref, _ = build_note_vector(my_owned_list, weighted_by_preference=False)
     my_acc_norm = vector_norm(my_acc_rec)
     max_my_acc = (max(my_acc_rec.values()) or 1.0) if my_acc_rec else 1.0
     max_my_note = (max(my_note_pref.values()) or 1.0) if my_note_pref else 1.0

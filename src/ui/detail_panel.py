@@ -276,7 +276,8 @@ class PerfumeDetailPanel(QWidget):
 
     def _build_section_jump_bar(self) -> None:
         bar_host = QWidget()
-        bar_host.setStyleSheet("background: transparent;")
+        bar_host.setObjectName("JumpBarHost")
+        bar_host.setStyleSheet("#JumpBarHost { background: transparent; }")
         bar = FlowLayout(bar_host, margin=2, h_spacing=6, v_spacing=4)
         lbl = QLabel("Skocz do:")
         lbl.setProperty("muted", True)
@@ -1348,12 +1349,12 @@ class PerfumeDetailPanel(QWidget):
         self._render_cross_shop_offers(perfume)
 
     def _on_show_price_history(self) -> None:
-        if not self._current or not self._last_price_history:
+        if not self._perfume or not self._last_price_history:
             return
         from src.ui.price_history_dialog import PriceHistoryDialog  # noqa: PLC0415
 
         dlg = PriceHistoryDialog(
-            self._current.display_title,
+            self._perfume.display_title,
             self._last_price_history,
             palette=self._palette,
             parent=self,

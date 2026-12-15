@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from src.deduplicator import PerfumeMatchIndex, candidate_names_for_perfume, compare_perfume_names
+from src.deduplicator import PerfumeMatchIndex, candidate_names_for_perfume
 from src.models import Perfume
 from src.scent_vectors import build_accord_vector, build_note_set, cosine_similarity, jaccard_similarity, vector_norm
 from src.text_utils import normalize_key
@@ -35,18 +35,20 @@ class CollectionSimilarityIndex:
 
     def __init__(self, owned_perfumes: Sequence[Perfume]) -> None:
         self._items: list[_IndexedOwnedPerfume] = []
+        self._by_id: dict[int, _IndexedOwnedPerfume] = {}
         self._own_name_index = PerfumeMatchIndex()
         self._reverse_similar_index = PerfumeMatchIndex()
         for idx, own in enumerate(owned_perfumes):
             acc = build_accord_vector(own, max_accords=8, default_pct=50.0)
-            self._items.append(
-                _IndexedOwnedPerfume(
-                    perfume=own,
-                    accord_vec=acc,
-                    accord_norm=vector_norm(acc),
-                    note_set=build_note_set(own),
-                )
+            entry = _IndexedOwnedPerfume(
+                perfume=own,
+                accord_vec=acc,
+                accord_norm=vector_norm(acc),
+                note_set=build_note_set(own),
             )
+            self._items.append(entry)
+            if own.id is not None:
+                self._by_id[int(own.id)] = entry
             own_names = candidate_names_for_perfume(own)
             if own_names:
                 self._own_name_index.add(own.display_title, own_names, perfume_id=idx)
@@ -65,9 +67,15 @@ class CollectionSimilarityIndex:
         if not self._items:
             return []
 
-        cand_acc = build_accord_vector(candidate, max_accords=8, default_pct=50.0)
-        cand_acc_norm = vector_norm(cand_acc)
-        cand_notes = build_note_set(candidate)
+        cached = self._by_id.get(int(candidate.id)) if candidate.id is not None else None
+        if cached is not None:
+            cand_acc = cached.accord_vec
+            cand_acc_norm = cached.accord_norm
+            cand_notes = cached.note_set
+        else:
+            cand_acc = build_accord_vector(candidate, max_accords=8, default_pct=50.0)
+            cand_acc_norm = vector_norm(cand_acc)
+            cand_notes = build_note_set(candidate)
         cand_sim_names = [s.strip() for s in candidate.similar_perfumes if s and len(s.strip()) >= 3]
         cand_own_names = candidate_names_for_perfume(candidate)
 
@@ -145,20 +153,6 @@ class CollectionSimilarityIndex:
             )
         )
         return hits[: max(1, int(top_k))]
-
-
-def _matches_any_similar(perfume_names: Sequence[str], similar_names: Sequence[str]) -> bool:
-    """Sprawdza semantyczne dopasowanie nazw między perfumem a listą 'similar_perfumes' (bez fałszywych podciągów)."""
-    if not perfume_names or not similar_names:
-        return False
-    for sim_name in similar_names:
-        if len(sim_name) < 3:
-            continue
-        for p_name in perfume_names:
-            is_dup, _sim, _reason = compare_perfume_names(p_name, sim_name, mode="smart")
-            if is_dup:
-                return True
-    return False
 
 
 def find_similar_in_collection(

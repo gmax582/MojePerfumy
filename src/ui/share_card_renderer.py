@@ -101,94 +101,128 @@ def render_collection_share_card(
     img.fill(QColor(palette.bg))
 
     p = QPainter(img)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    try:
+        from PySide6.QtCore import QSize  # noqa: PLC0415
+        from PySide6.QtGui import QImageReader  # noqa: PLC0415
 
-    # Ramka zewnętrzna
-    p.setPen(QPen(QColor(palette.border_strong), 2))
-    p.setBrush(QColor(palette.bg))
-    p.drawRoundedRect(QRect(8, 8, width - 16, height - 16), 16, 16)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-    # Nagłówek
-    title_font = QFont("Segoe UI", 22, QFont.Weight.Bold)
-    p.setFont(title_font)
-    p.setPen(QColor(palette.accent))
-    p.drawText(QRect(32, 24, width - 64, 40), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+        # Ramka zewnętrzna
+        p.setPen(QPen(QColor(palette.border_strong), 2))
+        p.setBrush(QColor(palette.bg))
+        p.drawRoundedRect(QRect(8, 8, width - 16, height - 16), 16, 16)
 
-    sub_font = QFont("Segoe UI", 11)
-    p.setFont(sub_font)
-    p.setPen(QColor(palette.text_muted))
-    sub_txt = subtitle or f"MojePerfumy · {len(items)} pozycji"
-    p.drawText(QRect(32, 64, width - 64, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sub_txt)
-
-    # Wiersze perfum
-    rank_font = QFont("Segoe UI", 18, QFont.Weight.Bold)
-    name_font = QFont("Segoe UI", 14, QFont.Weight.Bold)
-    meta_font = QFont("Segoe UI", 10)
-    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-
-    for idx, perf in enumerate(items, start=1):
-        y = header_h + (idx - 1) * row_h
-        card_rect = QRect(28, y, width - 56, row_h - 12)
-        p.setPen(QPen(QColor(palette.border), 1))
-        p.setBrush(QColor(palette.surface))
-        p.drawRoundedRect(card_rect, 12, 12)
-
-        # Numer / medal
-        p.setFont(rank_font)
+        # Nagłówek (z bezpiecznym skracaniem „…”)
+        title_font = QFont("Segoe UI", 22, QFont.Weight.Bold)
+        p.setFont(title_font)
         p.setPen(QColor(palette.accent))
-        badge_txt = medals.get(idx, f"#{idx}")
-        p.drawText(QRect(card_rect.left() + 12, card_rect.top(), 46, card_rect.height()), Qt.AlignmentFlag.AlignCenter, badge_txt)
+        elided_title = p.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, width - 64)
+        p.drawText(QRect(32, 24, width - 64, 40), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_title)
 
-        # Miniaturka flakonu (jeśli istnieje w lokalnym cache)
-        thumb_rect = QRect(card_rect.left() + 64, card_rect.top() + 10, 68, card_rect.height() - 20)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(palette.surface_alt))
-        p.drawRoundedRect(thumb_rect, 8, 8)
-        if perf.image_local_path and Path(perf.image_local_path).is_file():
-            b_img = QImage(perf.image_local_path)
-            if not b_img.isNull():
-                scaled = b_img.scaled(
-                    thumb_rect.width(),
-                    thumb_rect.height(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                dx = thumb_rect.left() + (thumb_rect.width() - scaled.width()) // 2
-                dy = thumb_rect.top() + (thumb_rect.height() - scaled.height()) // 2
-                p.drawImage(dx, dy, scaled)
+        sub_font = QFont("Segoe UI", 11)
+        p.setFont(sub_font)
+        p.setPen(QColor(palette.text_muted))
+        sub_txt = subtitle or f"MojePerfumy · {len(items)} pozycji"
+        elided_sub = p.fontMetrics().elidedText(sub_txt, Qt.TextElideMode.ElideRight, width - 64)
+        p.drawText(QRect(32, 64, width - 64, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_sub)
 
-        # Nazwa i szczegóły
-        text_left = thumb_rect.right() + 16
-        text_w = card_rect.right() - text_left - 16
-        p.setFont(name_font)
-        p.setPen(QColor(palette.text))
-        p.drawText(QRect(text_left, card_rect.top() + 12, text_w, 28), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, perf.display_title)
+        # Wiersze perfum
+        rank_font = QFont("Segoe UI", 18, QFont.Weight.Bold)
+        name_font = QFont("Segoe UI", 14, QFont.Weight.Bold)
+        meta_font = QFont("Segoe UI", 10)
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
 
+        for idx, perf in enumerate(items, start=1):
+            y = header_h + (idx - 1) * row_h
+            card_rect = QRect(28, y, width - 56, row_h - 12)
+            p.setPen(QPen(QColor(palette.border), 1))
+            p.setBrush(QColor(palette.surface))
+            p.drawRoundedRect(card_rect, 12, 12)
+
+            # Numer / medal
+            p.setFont(rank_font)
+            p.setPen(QColor(palette.accent))
+            badge_txt = medals.get(idx, f"#{idx}")
+            p.drawText(
+                QRect(card_rect.left() + 12, card_rect.top(), 46, card_rect.height()),
+                Qt.AlignmentFlag.AlignCenter,
+                badge_txt,
+            )
+
+            # Miniaturka flakonu (bezpieczny odczyt z EXIF auto-transform i ograniczonym rozmiarem w RAM)
+            thumb_rect = QRect(card_rect.left() + 64, card_rect.top() + 10, 68, card_rect.height() - 20)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(palette.surface_alt))
+            p.drawRoundedRect(thumb_rect, 8, 8)
+            img_path = perf.image_local_path
+            if img_path:
+                try:
+                    exists = Path(img_path).is_file()
+                except OSError:
+                    exists = False
+                if exists:
+                    reader = QImageReader(img_path)
+                    reader.setAutoTransform(True)
+                    orig_sz = reader.size()
+                    if orig_sz.isValid() and orig_sz.width() > 0 and orig_sz.height() > 0:
+                        target_sz = orig_sz.scaled(
+                            QSize(thumb_rect.width() * 2, thumb_rect.height() * 2),
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                        )
+                        reader.setScaledSize(target_sz)
+                    b_img = reader.read()
+                    if not b_img.isNull():
+                        scaled = b_img.scaled(
+                            thumb_rect.width(),
+                            thumb_rect.height(),
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                        dx = thumb_rect.left() + (thumb_rect.width() - scaled.width()) // 2
+                        dy = thumb_rect.top() + (thumb_rect.height() - scaled.height()) // 2
+                        p.drawImage(dx, dy, scaled)
+
+            # Nazwa i szczegóły (ze skracaniem „…”)
+            text_left = thumb_rect.right() + 16
+            text_w = max(40, card_rect.right() - text_left - 16)
+            p.setFont(name_font)
+            p.setPen(QColor(palette.text))
+            elided_name = p.fontMetrics().elidedText(perf.display_title, Qt.TextElideMode.ElideRight, text_w)
+            p.drawText(
+                QRect(text_left, card_rect.top() + 12, text_w, 28),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                elided_name,
+            )
+
+            p.setFont(meta_font)
+            p.setPen(QColor(palette.text_muted))
+            parts: list[str] = []
+            if perf.tier:
+                parts.append(f"Tier {perf.tier}")
+            if perf.user_rating > 0:
+                parts.append(f"★ {perf.user_rating:.1f}/10")
+            elif perf.metrics.fragrantica_rating is not None:
+                parts.append(f"Fragrantica {perf.metrics.fragrantica_rating:.2f}/5")
+            if perf.accords:
+                parts.append(" · ".join(a.name for a in perf.accords[:4]))
+            meta_txt = "  |  ".join(parts) if parts else (perf.brand or "Kolekcja")
+            elided_meta = p.fontMetrics().elidedText(meta_txt, Qt.TextElideMode.ElideRight, text_w)
+            p.drawText(
+                QRect(text_left, card_rect.top() + 46, text_w, 24),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                elided_meta,
+            )
+
+        # Stopka
         p.setFont(meta_font)
         p.setPen(QColor(palette.text_muted))
-        parts: list[str] = []
-        if perf.tier:
-            parts.append(f"Tier {perf.tier}")
-        if perf.user_rating > 0:
-            parts.append(f"★ {perf.user_rating:.1f}/10")
-        elif perf.metrics.fragrantica_rating is not None:
-            parts.append(f"Fragrantica {perf.metrics.fragrantica_rating:.2f}/5")
-        if perf.accords:
-            parts.append(" · ".join(a.name for a in perf.accords[:4]))
         p.drawText(
-            QRect(text_left, card_rect.top() + 46, text_w, 24),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "  |  ".join(parts) if parts else (perf.brand or "Kolekcja"),
+            QRect(32, height - footer_h + 6, width - 64, 24),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            "Wygenerowano w MojePerfumy",
         )
-
-    # Stopka
-    p.setFont(meta_font)
-    p.setPen(QColor(palette.text_muted))
-    p.drawText(
-        QRect(32, height - footer_h + 6, width - 64, 24),
-        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-        "Wygenerowano w MojePerfumy",
-    )
-    p.end()
+    finally:
+        if p.isActive():
+            p.end()
     return img

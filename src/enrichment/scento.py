@@ -134,14 +134,19 @@ def _fetch_scento_detail_by_slug(
     )
 
 
-def fetch_scento_by_url(http: HttpClient, page_url: str) -> ScentoData | None:
-    """Pobiera profil zapachu bezpośrednio z ręcznie wskazanego adresu scento.com."""
+def fetch_scento_by_url_ex(http: HttpClient, page_url: str) -> tuple[ScentoData | None, str, str]:
+    """Pobiera profil zapachu z adresu scento.com i zwraca (dane, blocked_reason, network_error)."""
     if not _is_scento_url(page_url):
-        return None
+        return None, "", ""
     slug = _extract_safe_slug(page_url)
     if not slug:
-        return None
-    data, _blocked, _err = _fetch_scento_detail_by_slug(http, slug, page_url)
+        return None, "", ""
+    return _fetch_scento_detail_by_slug(http, slug, page_url)
+
+
+def fetch_scento_by_url(http: HttpClient, page_url: str) -> ScentoData | None:
+    """Pobiera profil zapachu bezpośrednio z ręcznie wskazanego adresu scento.com."""
+    data, _blocked, _err = fetch_scento_by_url_ex(http, page_url)
     return data
 
 
@@ -149,18 +154,24 @@ def fetch_scento_ex(
     http: HttpClient, query: str, *, fallback_query: str = ""
 ) -> tuple[ScentoData | None, str, str]:
     """Pobiera profil zapachu z oficjalnego REST API Scento oraz zwraca (dane, blocked_reason, network_error)."""
-    # Najpierw pełne zapytania (query, fallback_query), dopiero potem warianty bez pierwszego słowa
+    # Najpierw pełne zapytania (query, fallback_query), dopiero potem warianty bez pierwszego słowa (deduplikacja case-insensitive)
     full_queries: list[str] = []
     short_queries: list[str] = []
+    seen_full: set[str] = set()
+    seen_short: set[str] = set()
     for candidate_q in (query.strip(), fallback_query.strip()):
-        if candidate_q and candidate_q not in full_queries:
+        ck = candidate_q.casefold()
+        if candidate_q and ck not in seen_full:
+            seen_full.add(ck)
             full_queries.append(candidate_q)
             parts = candidate_q.split()
             if len(parts) >= 2:
                 short_q = " ".join(parts[1:])
-                if short_q and short_q not in full_queries and short_q not in short_queries:
+                sk = short_q.casefold()
+                if short_q and sk not in seen_full and sk not in seen_short:
+                    seen_short.add(sk)
                     short_queries.append(short_q)
-    queries_to_try = full_queries + [q for q in short_queries if q not in full_queries]
+    queries_to_try = full_queries + [q for q in short_queries if q.casefold() not in seen_full]
 
     best_match = None
     best_score = 0.0

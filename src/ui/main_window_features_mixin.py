@@ -233,8 +233,8 @@ class MainWindowFeaturesMixin:
             elif payload == "cmd:declutter":
                 self._on_open_declutter()
             elif payload == "cmd:wear_log":
+                self._stats_tab.show_wear_log_subtab()
                 self._switch_page(4)
-                self._stats_tab._subtabs.setCurrentIndex(1)
             elif payload == "cmd:shops":
                 self._switch_page(5)
             elif payload == "cmd:stats":
@@ -399,7 +399,7 @@ class MainWindowFeaturesMixin:
                     continue
                 bought_ids.add(int(p.id))
                 if p.list_type == "wishlist":
-                    self.db.move_perfume_list(p.id, "owned")
+                    self.db.move_to_list(p.id, "owned")
                     moved += 1
                 else:
                     self.db.copy_perfume_to_list(p.id, "owned")
@@ -495,8 +495,7 @@ class MainWindowFeaturesMixin:
             parent=self,  # type: ignore[arg-type]
         )
         res = dlg.exec()
-        if tags_changed:
-            self._reload_all()  # type: ignore[attr-defined]
+        need_owned_reload = tags_changed
         if res == QDialog.DialogCode.Accepted and dlg.action_result is not None:
             action, pid = dlg.action_result
             if action == "tag_sell":
@@ -506,11 +505,16 @@ class MainWindowFeaturesMixin:
                     if "Do sprzedaży" not in tags:
                         tags.append("Do sprzedaży")
                         self.db.update_user_fields(pid, user_tags=tags)
-                        self._reload_all()  # type: ignore[attr-defined]
+                        need_owned_reload = True
                     self.show_toast(f"🏷️ Oznaczono „{fresh.display_title}” tagiem Do sprzedaży")
             elif action == "arena":
+                if need_owned_reload:
+                    self._reload_list("owned")  # type: ignore[attr-defined]
+                    need_owned_reload = False
                 self._switch_page(6)
                 self._ranking_tab.pin_perfume_and_generate(pid)
+        if need_owned_reload:
+            self._reload_list("owned")  # type: ignore[attr-defined]
 
     def _smart_views_setting_key(self) -> str:
         prof_id = getattr(self, "_current_profile", None)

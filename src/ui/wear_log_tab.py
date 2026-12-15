@@ -34,6 +34,7 @@ from src.models import (
     compute_note_timelines,
     parse_note_timestamp,
 )
+from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import EditNoteEntryDialog, WearCalendarHeatmap, plain_tooltip, set_plain_text_format, show_plain_message
 
 if TYPE_CHECKING:
@@ -51,11 +52,14 @@ class WearLogTab(QWidget):
         self,
         get_all_perfumes_cb: Callable[[], list[Perfume]],
         get_all_notes_cb: Callable[[], list[PerfumeNoteEntry]] | None = None,
+        *,
+        palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._get_all_perfumes = get_all_perfumes_cb
         self._get_all_notes = get_all_notes_cb
+        self._palette = palette
         self._db: PerfumeDatabase | None = None
         self._cached_notes: list[PerfumeNoteEntry] = []
         self._cached_titles: dict[int, str] = {}
@@ -84,9 +88,17 @@ class WearLogTab(QWidget):
         self._type_combo.setCurrentIndex(0)
         self._type_combo.blockSignals(False)
         self._selected_day = ""
+        self._day_filter_lbl.hide()
+        self._btn_clear_day.hide()
         self._calendar.clear_selected_date()
+        self._calendar.set_activity({})
+        self._summary_lbl.setText("")
         self.table.setRowCount(0)
         self._update_action_buttons()
+
+    def set_palette_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self._calendar.set_palette_theme(palette)
 
     def set_database(self, db: PerfumeDatabase | None) -> None:
         self._db = db
@@ -192,7 +204,7 @@ class WearLogTab(QWidget):
         self._btn_clear_day.hide()
         root.addLayout(self._day_filter_row)
 
-        self._calendar = WearCalendarHeatmap(parent=self)
+        self._calendar = WearCalendarHeatmap(palette=self._palette, parent=self)
         self._calendar.dateSelected.connect(self._on_calendar_date_selected)
         root.addWidget(self._calendar)
         root.addWidget(self.table, 1)
@@ -332,6 +344,9 @@ class WearLogTab(QWidget):
             el = self._cached_elapsed.get(entry.id or -1, "")
             rows.append((entry, title, el))
 
+        prev_scroll = self.table.verticalScrollBar().value()
+        prev_sel = self._selected_entry()
+        prev_entry_id = prev_sel[0].id if prev_sel is not None else None
         self._last_rows = rows
         if rows:
             starts_counter = Counter(title for entry, title, _el in rows if entry.entry_type == "start")
@@ -349,9 +364,6 @@ class WearLogTab(QWidget):
                 "Brak wpisów w wybranym zakresie — użyj „🧴 Start aplikacji” w panelu szczegółów lub Arenie Testów."
             )
 
-        prev_scroll = self.table.verticalScrollBar().value()
-        prev_sel = self._selected_entry()
-        prev_entry_id = prev_sel[0].id if prev_sel is not None else None
         self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(rows))

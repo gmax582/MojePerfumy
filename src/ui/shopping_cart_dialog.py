@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -23,9 +22,9 @@ from PySide6.QtWidgets import (
 )
 
 from src.models import Perfume
-from src.shopping_cart import auto_fill_cart_for_budget, build_cart_summary, format_order_text
+from src.shopping_cart import CartLine, CartSummary, auto_fill_cart_for_budget, build_cart_summary, format_order_text
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import set_plain_text_format
+from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format
 
 
 class ShoppingCartDialog(QDialog):
@@ -56,6 +55,17 @@ class ShoppingCartDialog(QDialog):
         self.purchased_perfumes: list[Perfume] = []
         self._updating_table = False
         self._visible_candidates: list[Perfume] = list(self._candidates)
+        # Prekomputuj CartLine (ceny + alerty podobieństwa i tańszego sklepu) raz przy otwarciu okna
+        pre_summary = build_cart_summary(
+            self._candidates,
+            owned_perfumes=self._owned,
+            all_shop_perfumes=self._all_shop,
+        )
+        self._line_by_obj: dict[int, CartLine] = {id(ln.perfume): ln for ln in pre_summary.lines}
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self._populate_table)
         self._build_ui()
         self._populate_table()
         self._recompute_summary()
@@ -119,7 +129,7 @@ class ShoppingCartDialog(QDialog):
         self._search_edit = QLineEdit()
         self._search_edit.setClearButtonEnabled(True)
         self._search_edit.setPlaceholderText("🔎 Szukaj w ofertach po nazwie lub sklepie...")
-        self._search_edit.textChanged.connect(self._populate_table)
+        self._search_edit.textChanged.connect(lambda _t: self._search_timer.start())
         flt_row.addWidget(self._source_combo)
         flt_row.addWidget(self._search_edit, 1)
         root.addLayout(flt_row)
@@ -177,14 +187,11 @@ class ShoppingCartDialog(QDialog):
         self._updating_table = True
         try:
             self._visible_candidates = self._filtered_candidates()
-            full_summary = build_cart_summary(
-                self._visible_candidates,
-                owned_perfumes=self._owned,
-                all_shop_perfumes=self._all_shop,
-            )
-            self._table.setRowCount(len(full_summary.lines))
-            for row, line in enumerate(full_summary.lines):
-                p = line.perfume
+            self._table.setRowCount(len(self._visible_candidates))
+            for row, p in enumerate(self._visible_candidates):
+                line = self._line_by_obj.get(id(p))
+                if line is None:
+                    line = CartLine(perfume=p, price_pln=None, volume_ml=None, per_100ml=None)
                 pid = int(p.id) if p.id is not None else -row - 1
                 chk = QTableWidgetItem("")
                 chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
@@ -242,11 +249,38 @@ class ShoppingCartDialog(QDialog):
     def _recompute_summary(self) -> None:
         budget = float(self._budget_spin.value())
         sel = self._selected_perfumes()
-        summary = build_cart_summary(
-            sel,
-            owned_perfumes=self._owned,
-            all_shop_perfumes=self._all_shop,
-            budget_pln=budget if budget > 0 else None,
+        sel_lines: list[CartLine] = []
+        total_pln = 0.0
+        total_ml = 0.0
+        paired_pln = 0.0
+        paired_ml = 0.0
+        priced_count = 0
+        unpriced_count = 0
+        for p in sel:
+            ln = self._line_by_obj.get(id(p)) or CartLine(perfume=p, price_pln=None, volume_ml=None, per_100ml=None)
+            sel_lines.append(ln)
+            if ln.price_pln is not None:
+                total_pln += ln.price_pln
+                priced_count += 1
+            else:
+                unpriced_count += 1
+            if ln.volume_ml is not None and ln.volume_ml > 0:
+                total_ml += ln.volume_ml
+            if ln.price_pln is not None and ln.volume_ml is not None and ln.volume_ml > 0:
+                paired_pln += ln.price_pln
+                paired_ml += ln.volume_ml
+        avg_per_100 = round((paired_pln / paired_ml) * 100.0, 2) if (paired_pln > 0 and paired_ml > 0) else None
+        b_opt = budget if budget > 0 else None
+        over_budget = max(0.0, round(total_pln - b_opt, 2)) if b_opt is not None else 0.0
+        summary = CartSummary(
+            lines=sel_lines,
+            total_pln=round(total_pln, 2),
+            total_ml=round(total_ml, 1),
+            priced_count=priced_count,
+            unpriced_count=unpriced_count,
+            avg_per_100ml=avg_per_100,
+            budget_pln=b_opt,
+            over_budget_pln=over_budget,
         )
         self._last_summary = summary
         ml_part = f" · {summary.total_ml:g} ml" if summary.total_ml > 0 else ""
@@ -300,9 +334,12 @@ class ShoppingCartDialog(QDialog):
 
     def _on_copy_order(self) -> None:
         txt = format_order_text(self._last_summary)
-        if txt and (cb := QApplication.clipboard()):
-            cb.setText(txt)
-            self._btn_copy.setText("✓ Skopiowano zamówienie")
+        copy_text_with_button_feedback(
+            self._btn_copy,
+            txt,
+            feedback_text="✓ Skopiowano zamówienie",
+            reset_text="📋 Kopiuj zamówienie",
+        )
 
     def _on_mark_purchased(self) -> None:
         self.purchased_perfumes = self._selected_perfumes()

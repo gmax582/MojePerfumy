@@ -139,25 +139,6 @@ class WishlistAndDedupeTab(QWidget):
 
         self._update_clean_buttons()
 
-    def _apply_kept_table_filter(self) -> None:
-        from src.models import parse_price_pln  # noqa: PLC0415
-
-        q = self._kept_search.text().strip().casefold() if hasattr(self, "_kept_search") else ""
-        visible_cnt = 0
-        total_pln = 0.0
-        for row, entry in enumerate(self._report.kept):
-            hay = f"{entry.clean_name} {entry.extracted_volume} {entry.extracted_price} {entry.raw_line}".casefold()
-            hide = bool(q and q not in hay)
-            self._kept_table.setRowHidden(row, hide)
-            if not hide:
-                visible_cnt += 1
-                pr = parse_price_pln(entry.extracted_price)
-                if pr is not None:
-                    total_pln += pr
-        price_part = f" · ~{total_pln:.0f} zł" if total_pln > 0 else ""
-        cnt_part = f"{visible_cnt}/{len(self._report.kept)}" if q else str(len(self._report.kept))
-        self._kept_hdr.setText(f"2. Czysta lista — NIE masz tych perfum ({cnt_part}{price_part})")
-
     def _build_dedupe_page(self) -> QWidget:
         dedupe_page = QWidget()
         dl = QVBoxLayout(dedupe_page)
@@ -456,6 +437,10 @@ class WishlistAndDedupeTab(QWidget):
         self._wl_search_edit.clear()
         self._wl_search_edit.blockSignals(False)
         self._wl_quick_add.clear()
+        if hasattr(self, "_kept_search"):
+            self._kept_search.blockSignals(True)
+            self._kept_search.clear()
+            self._kept_search.blockSignals(False)
         self._store_input.clear()
         self._report = DeduplicationReport()
         self._render_report()

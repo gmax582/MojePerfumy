@@ -545,11 +545,12 @@
                 return;
             }
 
-            const prefix = txt.split(
-                /(?:^|[\s(\[])(?:\d{1,3}(?:[.,\s\u00a0]\d{3})+|\d+)\s+(?:Ratings?|Bewertungen?|Ocen[ay]?|Głos(?:y|ów)?)\b|\b0\s+10\b/i
-            )[0];
+            const cleaned = txt.replace(
+                /(?:^|[\s(\[])(?:\d{1,3}(?:[.,\s\u00a0]\d{3})+|\d+)\s+(?:Ratings?|Bewertungen?|Ocen[ay]?|Głos(?:y|ów)?)\b|\b0\s+10\b/gi,
+                " "
+            );
             const mScore =
-                prefix.match(/\b(10(?:[.,]0)?|\d[.,]\d)\b/) || prefix.match(/\b(10|\d)\b/);
+                cleaned.match(/\b(10(?:[.,]0)?|\d[.,]\d)\b/) || cleaned.match(/\b(10|\d)\b/);
             if (mScore) {
                 const val = parseFloat(mScore[1].replace(",", "."));
                 if (val >= 0 && val <= 10) {
@@ -784,6 +785,7 @@
             stopped = true;
             api.hideControls();
             clearSyncHash();
+            clearSyncContext();
             api.setStatus("⏹ Zatrzymano Auto-Sync.", "warn");
             try {
                 await bridgePost("/api/parfumo/stop", { mp_token: syncCtx.token });
@@ -808,6 +810,7 @@
             if (!isSafeParfumoUrl(resp.next_url)) {
                 banner.hideControls();
                 clearSyncHash();
+                clearSyncContext();
                 banner.setStatus("⚠ Zablokowano niebezpieczny adres przekierowania z mostka.", "error");
                 return;
             }
@@ -832,6 +835,7 @@
         } else {
             banner.hideControls();
             clearSyncHash();
+            clearSyncContext();
             const summary = resp && resp.total ? ` (${resp.done}/${resp.total})` : "";
             banner.setStatus(`✓ Zakończono Auto-Sync${summary}! Możesz zamknąć tę kartę.`, "ok");
         }
@@ -852,7 +856,13 @@
                 await advanceAfterResponse(resp, banner);
             } catch (err) {
                 skipInFlight = false;
-                banner.setSkipEnabled(true);
+                if (String(err && err.message || "").includes("403")) {
+                    clearSyncHash();
+                    clearSyncContext();
+                    banner.hideControls();
+                } else {
+                    banner.setSkipEnabled(true);
+                }
                 if (typeof onStateChange === "function") onStateChange(false);
                 banner.setStatus(`⚠ Brak połączenia z MojePerfumy: ${err.message}`, "error");
             }
@@ -1044,7 +1054,13 @@
             await advanceAfterResponse(resp, banner);
         } catch (err) {
             console.error("[MojePerfumy Auto-Sync]", err);
-            banner.setSkipEnabled(true);
+            if (String(err && err.message || "").includes("403")) {
+                clearSyncHash();
+                clearSyncContext();
+                banner.hideControls();
+            } else {
+                banner.setSkipEnabled(true);
+            }
             banner.setStatus(
                 `⚠ Nie udało się połączyć z MojePerfumy (${err.message}). Upewnij się, że aplikacja jest otwarta.`,
                 "error"

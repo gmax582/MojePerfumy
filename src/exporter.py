@@ -208,13 +208,9 @@ def _format_sillage(p: Perfume) -> str:
 
 def _effective_price_per_100ml(p: Perfume) -> float | None:
     """Zwraca cenę za 100 ml wyłącznie z danych PerfumeHub.pl (nie miesza z własnym polem `price`)."""
-    if p.metrics.perfumehub_price_per_100ml is not None:
-        return p.metrics.perfumehub_price_per_100ml
-    ph_price = p.metrics.perfumehub_price_pln
-    ph_vol = p.metrics.perfumehub_volume_ml
-    if ph_price is not None and ph_vol is not None and ph_price > 0.0 and ph_vol > 0.0:
-        return round((ph_price / ph_vol) * 100.0, 2)
-    return None
+    from src.models import effective_perfumehub_price_per_100ml  # noqa: PLC0415
+
+    return effective_perfumehub_price_per_100ml(p.metrics)
 
 
 def _format_detailed_entry(idx: int, p: Perfume) -> list[str]:
@@ -607,17 +603,29 @@ def export_json(
         payload["profile"] = profile_name.strip()
     payload["count"] = len(items)
     payload["perfumes"] = entries
+    include_notes = "user_notes" in active_fields
+    include_ratings = "user_rating_tier" in active_fields
     if shops:
-        ser_shops = [{"name": s.name, "notes": s.notes} for s in shops if s.name.strip()]
+        ser_shops = [
+            {"name": s.name, "notes": s.notes if include_notes else ""}
+            for s in shops
+            if s.name.strip()
+        ]
         if ser_shops:
             payload["shops"] = ser_shops
     perfume_by_id = {int(p.id): p for p in items if p.id is not None}
     export_id_by_sid: dict[int, int] = {}
-    if ranking_sessions is not None:
+    if ranking_sessions is not None and include_ratings:
         ser_sessions, export_id_by_sid = _serialize_ranking_sessions(ranking_sessions, perfume_by_id)
+        if not include_notes:
+            for sess in ser_sessions:
+                sess["notes"] = ""
+                for it in sess.get("items") or []:
+                    if isinstance(it, dict):
+                        it["note"] = ""
         if ser_sessions:
             payload["ranking_sessions"] = ser_sessions
-    if perfume_notes is not None:
+    if perfume_notes is not None and include_notes:
         ser_notes = _serialize_perfume_notes(perfume_notes, perfume_by_id, export_id_by_sid)
         if ser_notes:
             payload["perfume_notes"] = ser_notes
@@ -982,15 +990,21 @@ def _read_json_source(source: str | Path) -> str:
         return _read_bounded_file(source)
     if isinstance(source, str):
         cleaned = source.lstrip("\ufeff")
-        if not cleaned.lstrip().startswith(("{", "[")):
-            if "\x00" in source or "\r" in source or "\n" in source or source.startswith(("\\\\", "//")):
-                raise ValueError("Nieprawidłowy plik lub składnia JSON.")
+        looks_like_path = (
+            len(source) <= 512
+            and "\x00" not in source
+            and "\r" not in source
+            and "\n" not in source
+            and not source.startswith(("\\\\", "//"))
+        )
+        if looks_like_path:
             try:
                 candidate_path = Path(source)
                 if candidate_path.is_file():
                     return _read_bounded_file(candidate_path)
-            except (OSError, ValueError) as exc:
-                raise ValueError("Nieprawidłowy plik lub składnia JSON.") from exc
+            except (OSError, ValueError):
+                pass
+        if not cleaned.lstrip().startswith(("{", "[")):
             raise ValueError("Nieprawidłowy plik lub składnia JSON.")
         if len(cleaned) > MAX_JSON_IMPORT_BYTES or (
             len(cleaned) * 4 > MAX_JSON_IMPORT_BYTES and len(cleaned.encode("utf-8")) > MAX_JSON_IMPORT_BYTES

@@ -279,7 +279,16 @@ class ParfumoAutoSyncDialog(QDialog):
 
         self.selected_items = items
         if not items:
-            self._summary_lbl.setText("✓ Wszystkie pozycje w tym zakresie mają już uzupełnione oceny Parfumo.")
+            if not self._perfumes:
+                empty_msg = "Brak pozycji w tym zakresie do zsynchronizowania."
+            elif not self._chk_include_search.isChecked():
+                empty_msg = (
+                    "Brak pozycji z zapisanym linkiem Parfumo w tym trybie — "
+                    "zaznacz „Uwzględnij też pozycje bez linku Parfumo”, aby wyszukać brakujące."
+                )
+            else:
+                empty_msg = "✓ Wszystkie pozycje w tym zakresie mają już uzupełnione oceny Parfumo."
+            self._summary_lbl.setText(empty_msg)
             self._btn_start.setText("⚡ Rozpocznij Auto-Sync (0)")
             self._btn_start.setEnabled(False)
         else:

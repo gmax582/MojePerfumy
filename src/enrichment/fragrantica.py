@@ -235,14 +235,24 @@ def _extract_alternate_urls(soup: BeautifulSoup, url: str) -> FragranticaData:
         alt = soup.find("link", rel="alternate", hreflang="en")
         if alt and alt.get("href"):
             abs_alt = urljoin(url, str(alt["href"]))
-            if is_safe_http_url(abs_alt):
+            alt_host = safe_urlparse(abs_alt).hostname or ""
+            if (
+                is_safe_http_url(abs_alt)
+                and host_matches_domain(alt_host, "fragrantica.com")
+                and FRAGRANTICA_PERFUME_URL_RE.search(abs_alt)
+            ):
                 data["fragrantica_en_url"] = abs_alt
     else:
         data["fragrantica_en_url"] = url
         alt = soup.find("link", rel="alternate", hreflang="pl")
         if alt and alt.get("href"):
             abs_alt = urljoin(url, str(alt["href"]))
-            if is_safe_http_url(abs_alt):
+            alt_host = safe_urlparse(abs_alt).hostname or ""
+            if (
+                is_safe_http_url(abs_alt)
+                and host_matches_domain(alt_host, "fragrantica.pl")
+                and FRAGRANTICA_PERFUME_URL_RE.search(abs_alt)
+            ):
                 data["fragrantica_url"] = abs_alt
     return data
 
@@ -647,16 +657,19 @@ def _get_catalog_cache(http: HttpClient) -> OrderedDict[str, list[tuple[str, str
     return per_http
 
 
-def _fetch_brand_catalog(http: HttpClient, slug: str) -> list[tuple[str, str]]:
+def _fetch_brand_catalog_ex(http: HttpClient, slug: str) -> tuple[list[tuple[str, str]], bool, bool]:
+    """Zwraca (entries, host_failed, cancelled) dla katalogu marki na Fragrantica.pl."""
     cache_key = slug.lower()
     with _BRAND_CACHE_LOCK:
         per_http = _get_catalog_cache(http)
         if cache_key in per_http:
             per_http.move_to_end(cache_key)
-            return per_http[cache_key]
+            return per_http[cache_key], False, False
 
     url = f"https://www.fragrantica.pl/marki/{slug}.html"
     res = http.get(url, headers=DEFAULT_HEADERS, max_bytes=_BRAND_CATALOG_MAX_BYTES)
+    if res.cancelled:
+        return [], False, True
     entries = parse_fragrantica_brand_catalog_html(res.text) if (res.ok and len(res.text) > 1000) else []
 
     # Cache'uj wyłącznie pewne wyniki: niepusty katalog lub jednoznaczne HTTP 404 (nigdy przejściowe 403/429/timeout/soft-block)
@@ -669,6 +682,12 @@ def _fetch_brand_catalog(http: HttpClient, slug: str) -> list[tuple[str, str]]:
             per_http.move_to_end(cache_key)
             while len(per_http) > _BRAND_CATALOG_MAX_ENTRIES:
                 per_http.popitem(last=False)
+    host_failed = bool(res.blocked_reason or res.error or soft_blocked or (res.status_code >= 500))
+    return entries, host_failed, False
+
+
+def _fetch_brand_catalog(http: HttpClient, slug: str) -> list[tuple[str, str]]:
+    entries, _host_failed, _cancelled = _fetch_brand_catalog_ex(http, slug)
     return entries
 
 
@@ -721,10 +740,10 @@ def _search_fragrantica_brand_catalog(
     brand_hint: str = "",
     parfumo_url: str = "",
     out: dict[str, CandidateLink],
-) -> None:
+) -> bool:
     slugs = _candidate_brand_slugs(query, brand_hint=brand_hint, parfumo_url=parfumo_url)
     if not slugs:
-        return
+        return False
 
     # Najpierw sprawdź już pobrane (niepuste) katalogi marek z pamięci podręcznej — zero zbędnych zapytań 404
     with _BRAND_CACHE_LOCK:
@@ -738,9 +757,16 @@ def _search_fragrantica_brand_catalog(
     if pf_q and pf_q.casefold() != query.casefold():
         alt_queries.append(pf_q)
 
+    is_cancelled_fn = getattr(http, "_is_cancelled", None)
     for slug in ordered_slugs:
-        entries = _fetch_brand_catalog(http, slug)
+        if callable(is_cancelled_fn) and is_cancelled_fn():
+            return True
+        entries, host_failed, cancelled = _fetch_brand_catalog_ex(http, slug)
+        if cancelled:
+            return True
         if not entries:
+            if host_failed:
+                break
             continue
         haystacks = _get_catalog_haystacks(entries)
         distinct_fast, single_tokens = _build_prefilter_tokens(alt_queries, slug)
@@ -778,6 +804,7 @@ def _search_fragrantica_brand_catalog(
 
         if out and max(c.score for c in out.values()) >= 0.60:
             break
+    return False
 
 
 def _collect_search_candidates(
@@ -823,14 +850,14 @@ def search_fragrantica_candidates(
     """Wyszukuje kandydatów Fragrantica: najpierw bezpośredni katalog marki /marki/<Marka>.html, potem DDG/Bing fallback."""
     candidates: dict[str, CandidateLink] = {}
 
-    _search_fragrantica_brand_catalog(
+    was_cancelled = _search_fragrantica_brand_catalog(
         http,
         query,
         brand_hint=brand_hint,
         parfumo_url=parfumo_url,
         out=candidates,
     )
-    if catalog_only or max((c.score for c in candidates.values()), default=0.0) >= 0.50:
+    if was_cancelled or catalog_only or max((c.score for c in candidates.values()), default=0.0) >= 0.50:
         return sorted(candidates.values(), key=lambda c: c.score, reverse=True)
 
     steps = (

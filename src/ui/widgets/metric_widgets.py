@@ -49,6 +49,7 @@ class LabeledProgressBar(QWidget):
         super().__init__(parent)
         self._clickable = clickable
         self.setObjectName("LabeledBarRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         if clickable:
             self.setProperty("clickableBar", True)
             self.setCursor(Qt.CursorShape.PointingHandCursor)

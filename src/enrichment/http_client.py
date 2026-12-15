@@ -212,30 +212,33 @@ class _HostRateLimiter:
         raw_host = (safe_urlparse(url).hostname or "").lower()
         domain_key = HostCircuitBreaker._to_host(raw_host)
         with self._map_lock:
-            if len(self._host_locks) > 256 and domain_key not in self._host_locks:
-                # Usuń najstarsze nieużywane wpisy hostów (zostaw domeny z dedykowanym interwałem)
-                stale_hosts = sorted(
-                    (h for h in self._host_locks if h not in self._host_intervals),
-                    key=lambda h: self._last_request.get(h, 0.0),
-                )
-                for h in stale_hosts[:64]:
-                    lk = self._host_locks.get(h)
-                    if lk is not None and not lk.locked():
-                        self._host_locks.pop(h, None)
-                        self._last_request.pop(h, None)
-            lock = self._host_locks[domain_key]
-        with lock:
             now = time.monotonic()
             last = self._last_request.get(domain_key)
             interval = self._host_intervals.get(domain_key, self._min_interval)
-            delay = (interval - (now - last)) if last is not None else 0.0
-            if delay > 0:
-                if stop_event is not None:
-                    if stop_event.wait(delay):
-                        return False
-                else:
-                    time.sleep(delay)
-            self._last_request[domain_key] = time.monotonic()
+            slot = max(now, last + interval) if last is not None else now
+            self._last_request[domain_key] = slot
+            if len(self._last_request) > 256:
+                stale_hosts = sorted(
+                    (h for h in self._last_request if h not in self._host_intervals and h != domain_key),
+                    key=lambda h: self._last_request.get(h, 0.0),
+                )
+                for h in stale_hosts[:64]:
+                    self._last_request.pop(h, None)
+                    self._host_locks.pop(h, None)
+
+        delay = slot - now
+        if delay > 0:
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    with self._map_lock:
+                        if self._last_request.get(domain_key) == slot:
+                            if last is not None:
+                                self._last_request[domain_key] = last
+                            else:
+                                self._last_request.pop(domain_key, None)
+                    return False
+            else:
+                time.sleep(delay)
         return True
 
 
@@ -489,8 +492,15 @@ class HttpClient:
                 sess.mount("http://", adapter)
                 sess.mount("https://", adapter)
             self._thread_local.session = sess
+            close_immediately = False
             with self._close_lock:
-                self._sessions.append(sess)
+                if self._closed and self._session_closed:
+                    close_immediately = True
+                else:
+                    self._sessions.append(sess)
+            if close_immediately:
+                with contextlib.suppress(Exception):
+                    sess.close()
         return sess
 
     @session.setter
@@ -733,26 +743,138 @@ class HttpClient:
                     content_type=ctype,
                 )
 
-            hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            blocked = _detect_block_reason(resp.status_code, resp.url or url, hdrs, text)
-            if blocked:
-                cooldown = 900.0 if resp.status_code == 403 else (120.0 if resp.status_code == 202 else 180.0)
-                self.breaker.trip(resp.url or url, blocked, cooldown_sec=cooldown, status_code=resp.status_code)
-            elif 500 <= resp.status_code < 600:
-                if respect_breaker:
-                    self.breaker.record_transient_failure(
-                        resp.url or url,
-                        f"HTTP {resp.status_code} (błąd serwera)",
-                        status_code=resp.status_code,
-                    )
-                _log.info("HTTP %d dla %s", resp.status_code, url)
-            else:
-                _log.info("HTTP %d dla %s", resp.status_code, url)
+            blocked = self._record_non_200_response(
+                resp,
+                url,
+                text,
+                respect_breaker=respect_breaker,
+                error_label="błąd serwera",
+            )
             return HttpResult(ok=False, status_code=resp.status_code, blocked_reason=blocked)
         finally:
             if resp is not None:
                 resp.close()
             self._end_request()
+
+    def post_json(
+        self,
+        url: str,
+        payload: dict[str, object],
+        *,
+        headers: dict[str, str] | None = None,
+        respect_breaker: bool = True,
+        max_bytes: int = MAX_RESPONSE_BYTES,
+    ) -> HttpResult:
+        """Wysyła bezpieczne żądanie POST JSON (SSRF, DNS, limiter, CircuitBreaker, limit rozmiaru)."""
+        if not self._begin_request():
+            return HttpResult(ok=False, error="Anulowano żądanie", cancelled=True)
+        resp: requests.Response | None = None
+        try:
+            current_url = url.strip()
+            if self._is_cancelled():
+                return HttpResult(ok=False, error="Anulowano żądanie", cancelled=True)
+            if not is_safe_http_url(current_url):
+                return HttpResult(ok=False, error="Nieprawidłowy lub prywatny adres URL")
+            if respect_breaker:
+                is_open, b_reason, b_code = self.breaker.status(current_url)
+                if is_open:
+                    return HttpResult(ok=False, status_code=b_code or 403, blocked_reason=b_reason)
+            if not self.limiter.wait(current_url, self._active_stop_event()) or self._is_cancelled():
+                return HttpResult(ok=False, error="Anulowano żądanie", cancelled=True)
+
+            sess = self.session
+            has_proxy = _has_active_proxy(sess, current_url)
+            if self._custom_session is not None or has_proxy:
+                err = self._validate_target_url(current_url, has_proxy=has_proxy)
+                if err:
+                    return HttpResult(ok=False, error=err)
+
+            req_timeout = (min(5.0, float(self.timeout)), float(self.timeout))
+            try:
+                resp = sess.post(
+                    current_url,
+                    json=payload,
+                    headers=headers or DEFAULT_HEADERS,
+                    timeout=req_timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+            except requests.RequestException as exc:
+                if not self._closed:
+                    _log.warning("Błąd HTTP POST %s: %s", current_url, exc)
+                    if respect_breaker:
+                        self.breaker.record_transient_failure(
+                            current_url,
+                            f"Błąd sieci / timeout ({type(exc).__name__})",
+                        )
+                return HttpResult(ok=False, error=f"Błąd połączenia sieciowego ({type(exc).__name__})")
+
+            if self._verify_dns and not has_proxy:
+                peer_ip = _extract_peer_ip(resp)
+                if peer_ip and not is_public_ip(peer_ip):
+                    return HttpResult(ok=False, error="Host rozwiązał się na adres prywatny lub niezweryfikowany")
+
+            limit = max_bytes if (max_bytes is not None and max_bytes > 0) else MAX_RESPONSE_BYTES
+            try:
+                raw, exceeded, aborted = _read_bounded_bytes(resp, limit, stop_event=self._active_stop_event())
+            except requests.RequestException as exc:
+                if not self._closed:
+                    _log.warning("Błąd strumienia HTTP POST %s: %s", current_url, exc)
+                return HttpResult(ok=False, status_code=resp.status_code, error=str(exc))
+            if aborted or self._is_cancelled():
+                return HttpResult(ok=False, error="Anulowano żądanie", cancelled=True)
+            if exceeded:
+                return HttpResult(ok=False, status_code=resp.status_code, error="Odpowiedź przekracza limit rozmiaru")
+            text = raw.decode("utf-8", errors="replace")
+            if resp.status_code == 200:
+                self.breaker.record_success(current_url)
+                return HttpResult(
+                    ok=True,
+                    status_code=200,
+                    text=text,
+                    content=raw,
+                    content_type=resp.headers.get("Content-Type", ""),
+                )
+            blocked = self._record_non_200_response(
+                resp,
+                current_url,
+                text,
+                respect_breaker=respect_breaker,
+                error_label="błąd serwera",
+            )
+            return HttpResult(ok=False, status_code=resp.status_code, blocked_reason=blocked)
+        finally:
+            if resp is not None:
+                resp.close()
+            self._end_request()
+
+    def _record_non_200_response(
+        self,
+        resp: requests.Response,
+        fallback_url: str,
+        snippet_text: str = "",
+        *,
+        respect_breaker: bool = True,
+        error_label: str = "błąd serwera",
+    ) -> str:
+        """Wspólna obsługa odpowiedzi != 200: detekcja blokad, cooldown Circuit Breakera i logowanie."""
+        target = resp.url or fallback_url
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        blocked = _detect_block_reason(resp.status_code, target, hdrs, snippet_text)
+        if blocked:
+            cooldown = 900.0 if resp.status_code == 403 else (120.0 if resp.status_code == 202 else 180.0)
+            self.breaker.trip(target, blocked, cooldown_sec=cooldown, status_code=resp.status_code)
+        elif 500 <= resp.status_code < 600:
+            if respect_breaker:
+                self.breaker.record_transient_failure(
+                    target,
+                    f"HTTP {resp.status_code} ({error_label})",
+                    status_code=resp.status_code,
+                )
+            _log.info("HTTP %d dla %s", resp.status_code, fallback_url)
+        else:
+            _log.info("HTTP %d dla %s", resp.status_code, fallback_url)
+        return blocked
 
     def download_bottle_image(self, image_url: str, images_dir: Path) -> str:
         """Pobiera miniaturę flakonu do lokalnego cache z walidacją URL, magic bytes, limitu 5 MB i atomowym zapisem."""
@@ -802,22 +924,7 @@ class HttpClient:
             if resp is None:
                 return b""
             if resp.status_code != 200:
-                hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                blocked = _detect_block_reason(resp.status_code, resp.url or image_url, hdrs, "")
-                if blocked:
-                    cooldown = 900.0 if resp.status_code == 403 else (120.0 if resp.status_code == 202 else 180.0)
-                    self.breaker.trip(
-                        resp.url or image_url,
-                        blocked,
-                        cooldown_sec=cooldown,
-                        status_code=resp.status_code,
-                    )
-                elif 500 <= resp.status_code < 600:
-                    self.breaker.record_transient_failure(
-                        resp.url or image_url,
-                        f"HTTP {resp.status_code} (obraz)",
-                        status_code=resp.status_code,
-                    )
+                self._record_non_200_response(resp, image_url, "", respect_breaker=True, error_label="obraz")
                 return b""
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if ctype and not ctype.startswith("image/"):

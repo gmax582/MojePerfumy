@@ -65,6 +65,17 @@ def _validate_and_stage_restore_db(src: Path) -> sqlite3.Connection:
                 f"Tabela 'perfumes' w wybranym pliku nie zawiera wymaganych kolumn: {', '.join(sorted(missing))}."
             )
 
+        # Ochrona przed OOM przy kopiowaniu do :memory: (limit 256 MB)
+        max_restore_bytes = 256 * 1024 * 1024
+        try:
+            file_size = src.stat().st_size
+        except OSError as exc:
+            raise ValueError(f"Nie można odczytać rozmiaru pliku bazy: {exc}") from exc
+        if file_size > max_restore_bytes:
+            raise ValueError(
+                f"Plik bazy SQLite jest zbyt duży ({file_size // (1024 * 1024)} MB; limit: {max_restore_bytes // (1024 * 1024)} MB)."
+            )
+
         # Kopiuj do bazy staging :memory: i uruchom pełną migrację + PRAGMA foreign_key_check zanim dotkniemy żywej bazy!
         src_conn.backup(staging)
     except sqlite3.DatabaseError as exc:
@@ -146,6 +157,14 @@ class BackupDatabaseMixin:
                     tmp.unlink(missing_ok=True)
             raise
 
+    def _apply_connection_pragmas(self) -> None:
+        if str(self.db_path) != ":memory:":
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA cache_size=-16000")
+            self._conn.execute("PRAGMA busy_timeout=10000")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+
     def restore_database(self, src_path: Path | str) -> Path | None:
         """Waliduje plik SQLite (.db/.bak) na kopii staging, zapisuje kopię bezpieczeństwa, przywraca dane z rollbackiem."""
         src = Path(src_path)
@@ -161,38 +180,20 @@ class BackupDatabaseMixin:
         prev_pin_failures = dict(self._pin_failures)
         safety_bak: Path | None = None
         try:
+            if self._conn.in_transaction:
+                self._conn.rollback()
             if str(self.db_path) != ":memory:" and self.db_path.exists():
                 stamp = datetime.now(tz=UTC).astimezone().strftime("%Y%m%d_%H%M%S")
                 bak_path = self.db_path.with_name(f"{self.db_path.name}.pre_restore_{stamp}.bak")
                 safety_bak = self.backup_database(bak_path)
-                # Rotuj stare kopie .pre_restore_*.bak (zostaw max 5 najnowszych)
-                pre_baks = sorted(
-                    self.db_path.parent.glob(f"{self.db_path.name}.pre_restore_*.bak"),
-                    key=lambda p: p.name,
-                    reverse=True,
-                )
-                for old_bak in pre_baks[_MAX_PRE_RESTORE_BACKUPS:]:
-                    with contextlib.suppress(OSError):
-                        old_bak.unlink(missing_ok=True)
 
-            staging.backup(self._conn)
-        except sqlite3.DatabaseError as exc:
-            raise ValueError(f"Nieprawidłowy lub uszkodzony plik bazy SQLite: {exc}") from exc
-        finally:
-            with contextlib.suppress(sqlite3.Error):
-                staging.close()
+            try:
+                staging.backup(self._conn)
+            except sqlite3.DatabaseError as exc:
+                raise ValueError(f"Nieprawidłowy lub uszkodzony plik bazy SQLite: {exc}") from exc
 
-        try:
-            if str(self.db_path) != ":memory:":
-                self._conn.execute("PRAGMA journal_mode=WAL")
-                self._conn.execute("PRAGMA synchronous=NORMAL")
-                self._conn.execute("PRAGMA cache_size=-16000")
-                self._conn.execute("PRAGMA busy_timeout=10000")
-            self._conn.execute("PRAGMA foreign_keys=ON")
-            self._init_schema()
-            self._migrate_schema()
+            self._apply_connection_pragmas()
             self._ensure_default_profile()
-            self._migrate_orphan_shop_perfumes()
 
             self._pin_failures.clear()
             self._load_persisted_pin_lockouts()
@@ -213,20 +214,36 @@ class BackupDatabaseMixin:
                     self._active_profile_id = int(target_profile.id)
                 else:
                     self.set_active_profile(int(target_profile.id))
+
+            # Rotuj stare kopie .pre_restore_*.bak dopiero po udanym przywróceniu
+            if safety_bak is not None and str(self.db_path) != ":memory:":
+                pre_baks = sorted(
+                    self.db_path.parent.glob(f"{self.db_path.name}.pre_restore_*.bak"),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+                for old_bak in pre_baks[_MAX_PRE_RESTORE_BACKUPS:]:
+                    with contextlib.suppress(OSError):
+                        old_bak.unlink(missing_ok=True)
             return safety_bak
         except Exception:
             if safety_bak is not None and safety_bak.exists():
                 with contextlib.suppress(sqlite3.Error):
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
                     bak_conn = sqlite3.connect(str(safety_bak))
                     try:
                         bak_conn.backup(self._conn)
                     finally:
                         bak_conn.close()
-                    self._conn.execute("PRAGMA foreign_keys=ON")
+                    self._apply_connection_pragmas()
             self._active_profile_id = prev_active_profile_id
             self._pin_failures.clear()
             self._pin_failures.update(prev_pin_failures)
             raise
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                staging.close()
 
     def ensure_daily_backup(self, *, max_backups: int = 7) -> Path | None:
         """Tworzy codzienną kopię zapasową w `data/backups/` z bezpieczną rotacją wyłącznie dziennych kopii YYYY-MM-DD."""

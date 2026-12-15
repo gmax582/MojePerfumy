@@ -471,22 +471,36 @@ def _brand_present_in_title(brand: str, title: str) -> bool:
     return b_tokens <= t_tokens
 
 
+def _qualify_with_concentration(title: str, concentration: str) -> str:
+    """Dopisuje wyodrębnioną koncentrację do tytułu, jeśli tytuł nie zawiera jeszcze jawnego tokenu koncentracji."""
+    clean_t = title.strip()
+    clean_c = (concentration or "").strip()
+    if not clean_t or not clean_c:
+        return clean_t
+    if _extract_signature_cached(clean_t)[1]:
+        return clean_t
+    return f"{clean_t} {clean_c}"
+
+
 def candidate_names_for_perfume(perfume: Perfume) -> list[str]:
-    """Zbiera bezpieczne (kwalifikowane marką) warianty nazwy perfuma, chroniąc przed kolizją gołych nazw typu 'Homme'."""
+    """Zbiera bezpieczne (kwalifikowane marką i koncentracją) warianty nazwy perfuma."""
     brand = (perfume.brand or "").strip()
     name = (perfume.name or "").strip()
     official = (perfume.official_name or "").strip()
+    conc = (perfume.concentration or "").strip()
 
     names: list[str] = []
     if name:
-        names.append(name)
-        if brand and not _brand_present_in_title(brand, name):
-            names.append(f"{brand} {name}".strip())
+        q_name = _qualify_with_concentration(name, conc)
+        names.append(q_name)
+        if brand and not _brand_present_in_title(brand, q_name):
+            names.append(f"{brand} {q_name}".strip())
     if official:
-        if brand and not _brand_present_in_title(brand, official):
-            names.append(f"{brand} {official}".strip())
+        q_off = _qualify_with_concentration(official, conc)
+        if brand and not _brand_present_in_title(brand, q_off):
+            names.append(f"{brand} {q_off}".strip())
         else:
-            names.append(official)
+            names.append(q_off)
 
     seen: set[str] = set()
     out: list[str] = []
@@ -670,9 +684,10 @@ def deduplicate_store_list(
 
     for entry in entries:
         matched: DuplicateMatch | None = None
+        lookup_name = _qualify_with_concentration(entry.clean_name, entry.extracted_concentration)
 
         # 1. Sprawdź przeciwko MOJEJ KOLEKCJI
-        hit = owned_idx.find_match(entry.clean_name, mode=mode)
+        hit = owned_idx.find_match(lookup_name, mode=mode)
         if hit is not None:
             display_name, sim, reason = hit
             matched = DuplicateMatch(
@@ -685,7 +700,7 @@ def deduplicate_store_list(
 
         # 2. Sprawdź przeciwko istniejącej LIŚCIE ŻYCZEŃ
         if matched is None and wishlist_idx is not None:
-            hit_w = wishlist_idx.find_match(entry.clean_name, mode=mode)
+            hit_w = wishlist_idx.find_match(lookup_name, mode=mode)
             if hit_w is not None:
                 display_name, sim, reason = hit_w
                 matched = DuplicateMatch(
@@ -698,7 +713,7 @@ def deduplicate_store_list(
 
         # 3. Sprawdź przeciwko już istniejącym pozycjom w docelowym SKLEPIE (tryb dopisywania)
         if matched is None and shop_idx is not None:
-            hit_s = shop_idx.find_match(entry.clean_name, mode=mode)
+            hit_s = shop_idx.find_match(lookup_name, mode=mode)
             if hit_s is not None:
                 display_name, sim, reason = hit_s
                 matched = DuplicateMatch(
@@ -711,7 +726,7 @@ def deduplicate_store_list(
 
         # 4. Sprawdź duplikaty WEWNĄTRZ wklejonej listy (przyrostowy indeks O(1) exact + fuzzy z numerem linii)
         if matched is None and remove_internal_duplicates:
-            hit_int = internal_index.find_match_with_id(entry.clean_name, mode=mode)
+            hit_int = internal_index.find_match_with_id(lookup_name, mode=mode)
             if hit_int is not None:
                 prev_line_no, prev_name, sim, reason = hit_int
                 matched = DuplicateMatch(
@@ -728,7 +743,7 @@ def deduplicate_store_list(
         else:
             kept_entries.append(entry)
             if remove_internal_duplicates:
-                internal_index.add(entry.clean_name, perfume_id=entry.source_line_no or None)
+                internal_index.add(entry.clean_name, [lookup_name], perfume_id=entry.source_line_no or None)
 
     report.kept = kept_entries
     return report

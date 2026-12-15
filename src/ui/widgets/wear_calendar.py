@@ -112,7 +112,14 @@ class WearCalendarHeatmap(QWidget):
         hit = self._hit_test(event.position().toPoint())
         if hit is not None:
             d, cnt = hit
-            QToolTip.showText(event.globalPosition().toPoint(), f"{d.strftime('%d.%m.%Y')}: {cnt} wpisów", self)
+            iso = d.isoformat()
+            if getattr(self, "_last_hover_date", "") != iso:
+                self._last_hover_date = iso
+                QToolTip.showText(event.globalPosition().toPoint(), f"{d.strftime('%d.%m.%Y')}: {cnt} wpisów", self)
+        else:
+            if getattr(self, "_last_hover_date", ""):
+                self._last_hover_date = ""
+                QToolTip.hideText()
         super().mouseMoveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:

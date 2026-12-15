@@ -92,6 +92,10 @@ class ExportTab(QWidget):
         self._preview_timer.stop()
         self._last_full_text = ""
         self._shops_snapshot = []
+        self._shop_scope_combo.blockSignals(True)
+        self._shop_scope_combo.clear()
+        self._shop_scope_combo.blockSignals(False)
+        self._preview_edit.clear()
         self._dirty = True
 
     def _build_ui(self) -> None:
@@ -637,6 +641,10 @@ class ExportTab(QWidget):
         self._btn_save.setEnabled(bool(items))
 
     def _on_save(self) -> None:
+        if self._preview_timer.isActive() or self._dirty:
+            self.refresh_preview()
+        elif self._get_shops is not None:
+            self._shops_snapshot = list(self._get_shops())
         items = self._current_perfumes()
         if not items:
             return

@@ -66,8 +66,12 @@ def analyze_collection_declutter(
 
     worn_map = last_worn_at or {}
     arena_map = arena_stats_by_id or {}
-    now_ref = now_dt.replace(tzinfo=None) if now_dt is not None else datetime.now(tz=UTC).astimezone().replace(tzinfo=None)
-    sim_idx = CollectionSimilarityIndex(owned_perfumes)
+    if now_dt is not None:
+        now_ref = now_dt.astimezone().replace(tzinfo=None) if now_dt.tzinfo is not None else now_dt
+    else:
+        now_ref = datetime.now(tz=UTC).astimezone().replace(tzinfo=None)
+    active_owned = [p for p in owned_perfumes if p.remaining_pct != 0]
+    sim_idx = CollectionSimilarityIndex(active_owned)
 
     redundant: list[DeclutterCandidate] = []
     forgotten: list[DeclutterCandidate] = []
@@ -80,18 +84,18 @@ def analyze_collection_declutter(
         if st is not None and st.sessions_count > 0:
             return float(st.display_score)
         if p.user_rating > 0:
-            return 1000.0 + p.user_rating * 100.0
-        tier_val = {"S": 1800.0, "A": 1650.0, "B": 1500.0, "C": 1350.0, "D": 1200.0}.get(p.tier, 1450.0)
+            return 1150.0 + p.user_rating * 55.0
+        tier_val = {"S": 1680.0, "A": 1580.0, "B": 1480.0, "C": 1380.0, "D": 1260.0}.get(p.tier, 1450.0)
         return tier_val - p.rank_position * 0.5
 
-    for p in owned_perfumes:
-        if p.id is None or p.remaining_pct == 0:
+    for p in active_owned:
+        if p.id is None:
             continue
         pid = int(p.id)
         rec_pln = _estimate_recovery(p)
 
         # 1. Zdublowane DNA (wysokie podobieństwo >= 78% do wyżej ocenianego perfuma z kolekcji)
-        hits = sim_idx.find_similar(p, min_score_pct=78, top_k=2)
+        hits = sim_idx.find_similar(p, min_score_pct=78, top_k=5)
         my_q = _quality_key(p)
         for h in hits:
             if _quality_key(h.owned_perfume) > my_q + 20.0:
@@ -151,11 +155,17 @@ def analyze_collection_declutter(
             if rec_pln is not None:
                 unique_recovery[pid] = rec_pln
         elif p.tier == "D" or (0.0 < p.user_rating <= 4.5):
+            if p.tier == "D" and p.user_rating > 0:
+                reason_txt = f"Tier D · ocena {p.user_rating:.1f}/10"
+            elif p.tier == "D":
+                reason_txt = "Oznaczony jako Tier D"
+            else:
+                reason_txt = f"Niska własna ocena: {p.user_rating:.1f}/10"
             low_arena.append(
                 DeclutterCandidate(
                     perfume=p,
                     category="low_arena",
-                    reason=(f"Tier D · ocena {p.user_rating:.1f}/10" if p.user_rating > 0 else "Oznaczony jako Tier D"),
+                    reason=reason_txt,
                     estimated_recovery_pln=rec_pln,
                     severity=100.0,
                 )

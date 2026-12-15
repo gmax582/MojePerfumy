@@ -73,6 +73,7 @@ class EnrichmentWorker(QThread):
         self._item_revision: dict[int, int] = {}
         self._active_id: int | None = None
         self._active_generation: int | None = None
+        self._active_cancel_event: threading.Event | None = None
         self._lock = threading.Lock()
         self._enricher_lock = threading.Lock()
         self._enricher: PerfumeEnricher | None = None
@@ -132,7 +133,9 @@ class EnrichmentWorker(QThread):
             if pid is not None and not is_manual and (self._pending_counts[pid] > 0 or active_same):
                 return False
             gen = self._generation
-            gen_ev = self._gen_event
+            if active_same and is_manual and self._active_cancel_event is not None:
+                # Natychmiast przerwij wypierany aktywny job HTTP dla tego samego perfuma
+                self._active_cancel_event.set()
             rev = 0
             if pid is not None:
                 self._pending_counts[pid] += 1
@@ -149,7 +152,7 @@ class EnrichmentWorker(QThread):
                 generation=gen,
                 revision=rev,
                 initial_urls=urls_snap,
-                cancel_event=gen_ev,
+                cancel_event=threading.Event(),
             )
             # queue.put wewnątrz self._lock eliminuje wyścig z self._queue.empty() i przedwczesnym queue_idle
             self._queue.put(job)
@@ -216,6 +219,9 @@ class EnrichmentWorker(QThread):
             self._generation += 1
             self._gen_event.set()
             self._gen_event = threading.Event()
+            if self._active_cancel_event is not None:
+                self._active_cancel_event.set()
+                self._active_cancel_event = None
             if self._active_id is not None:
                 _add_cancelled(self._active_id)
                 self._active_id = None
@@ -285,6 +291,7 @@ class EnrichmentWorker(QThread):
                         continue
                     self._active_id = pid
                     self._active_generation = job.generation
+                    self._active_cancel_event = job.cancel_event
                     done = self._done_batch
                     total = max(self._total_batch, done + 1)
 
@@ -356,11 +363,16 @@ class EnrichmentWorker(QThread):
                     enricher.http.set_cancel_event(None)
                     self._queue.task_done()
                     with self._lock:
+                        was_superseded = not self._is_job_still_current(job, pid)
                         if self._active_id == pid and self._active_generation == job.generation:
                             self._active_id = None
                             self._active_generation = None
+                            self._active_cancel_event = None
                         if job.generation == self._generation and not self._stop_event.is_set():
-                            self._done_batch += 1
+                            if was_superseded:
+                                self._total_batch = max(self._done_batch, self._total_batch - 1)
+                            else:
+                                self._done_batch += 1
                             finished_all = self._queue.empty() and not self._pending_counts
                             if finished_all:
                                 self._total_batch = 0

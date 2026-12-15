@@ -320,6 +320,7 @@ class BulkImportTab(QWidget):
         self._input_edit.setPlainText(content)
 
     def refresh_preview(self) -> None:
+        self._preview_timer.stop()
         self._sync_shop_picker(prefer_active=False)
         raw = self._input_edit.toPlainText()
         entries = parse_perfume_list(raw)

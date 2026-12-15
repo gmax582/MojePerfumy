@@ -264,7 +264,7 @@ def _parse_variant_tiles(soup: BeautifulSoup) -> tuple[list[PerfumeHubVariant], 
         if not label:
             label = _OD_SPLIT_RE.split(raw_text, maxsplit=1)[0].strip()
 
-        vol_ml = parse_volume_ml(label or raw_text)
+        vol_ml = parse_volume_ml(label) or parse_volume_ml(raw_text)
         price = parse_price_pln(raw_text)
         per_100 = calc_price_per_100ml(price, vol_ml)
         if vol_ml is None or price is None or per_100 is None:
@@ -277,7 +277,7 @@ def _parse_variant_tiles(soup: BeautifulSoup) -> tuple[list[PerfumeHubVariant], 
 
         classes = tile.get("class") or []
         is_active = any(str(c).lower() == "active" for c in classes)
-        kind = _classify_variant_kind((label or raw_text).lower())
+        kind = _classify_variant_kind(f"{label} {raw_text}".lower())
         clean_label = label or f"{vol_ml:g} ml"
 
         key = (clean_label.lower(), price)
@@ -469,13 +469,11 @@ def search_perfumehub_candidates(
             if res.error or res.blocked_reason:
                 break
             continue
-        found = parse_perfumehub_search_html(res.text, q_try)
-        # Oceń też względem oryginalnego zapytania, aby zachować priorytet stężenia (EDP/EDT)
+        # Zawsze oceniaj kandydatów względem oryginalnego `query` (zachowuje kary za złą koncentrację/flankera i `img[alt]`)
+        found = parse_perfumehub_search_html(res.text, query)
         for cand in found:
-            sc_orig = _score_candidate(query, cand.title, cand.url)
-            final_score = max(cand.score, sc_orig)
-            if cand.url not in best_by_url or final_score > best_by_url[cand.url].score:
-                best_by_url[cand.url] = CandidateLink(url=cand.url, title=cand.title, score=final_score)
+            if cand.url not in best_by_url or cand.score > best_by_url[cand.url].score:
+                best_by_url[cand.url] = cand
         if best_by_url and max(c.score for c in best_by_url.values()) >= 0.78:
             break
 

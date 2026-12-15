@@ -85,6 +85,7 @@ def setup_logging(log_dir: Path | None = None, *, force: bool = False) -> loggin
             if not logger.handlers:
                 logger.addHandler(logging.NullHandler())
             _ACTIVE_LOG_FILE = None
+            _CONFIGURED = False
 
         return logger
 

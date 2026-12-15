@@ -209,25 +209,40 @@ def is_valid_parfumo_page(parsed: ParfumoData, html: str) -> bool:
     )
 
 
+def _collect_clean_parfumo_text(root) -> str:
+    """Zbiera tekst z drzewa DOM Parfumo w jednym przejściu top-down, pomijając recenzje, komentarze i komentarze HTML."""
+    from bs4 import Comment, Doctype, NavigableString, ProcessingInstruction, Tag  # noqa: PLC0415
+
+    ignored_tags = frozenset({"script", "style", "noscript"})
+    ignored_cls_tokens = ("review", "comment", "statement")
+    parts: list[str] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (Comment, Doctype, ProcessingInstruction)):
+            continue
+        if isinstance(node, NavigableString):
+            txt = str(node).strip()
+            if txt:
+                parts.append(txt)
+            continue
+        if isinstance(node, Tag):
+            if (node.name or "").lower() in ignored_tags:
+                continue
+            cls_list = node.get("class") or ()
+            if any(any(tok in str(c).lower() for tok in ignored_cls_tokens) for c in cls_list):
+                continue
+            children = list(node.children)
+            stack.extend(reversed(children))
+    return " ".join(parts)
+
+
 def parse_parfumo_html(html: str, url: str) -> ParfumoData:
     """Parsuje stronę zapachu z Parfumo (.com / .de / .net): oceny 0-10, Audience & Style, koncentracja, nos."""
     soup = make_soup(html)
     # Do ekstrakcji procentów (Audience & Style) odfiltruj recenzje, komentarze oraz <script>/<style>
     style_root = soup.select_one("main, #main, .p_details_holder") or soup
-    ignored_sel = ".review, .reviews, .comment, .comments, .statement, .statements, script, style, noscript"
-    clean_parts: list[str] = []
-    for node in style_root.descendants:
-        if isinstance(node, str) and node.strip():
-            parent = node.parent
-            if parent is not None and (parent.name in ("script", "style", "noscript") or parent.find_parent(
-                class_=lambda c: bool(
-                    c and any(k in str(c).lower() for k in ("review", "comment", "statement"))
-                )
-            )):
-                continue
-            clean_parts.append(node.strip())
-    page_text = " ".join(clean_parts) if clean_parts else soup.get_text(" ", strip=True)
-    _ = ignored_sel
+    page_text = _collect_clean_parfumo_text(style_root) or soup.get_text(" ", strip=True)
 
     data: ParfumoData = {"parfumo_url": url}
     data.update(_parse_parfumo_ratings(soup, page_text))
@@ -282,31 +297,39 @@ def _get_style_patterns(labels_regex: str) -> tuple[re.Pattern[str], re.Pattern[
     return pair
 
 
+_VOTES_WORD_PREFIX_RE = re.compile(r"^\s*(?:Ratings?|Bewertung(?:en)?|Ocen[ay]?|głos(?:ów|y)?)\b", re.IGNORECASE)
+
+
 def _extract_pct_for_labels(text: str, labels_regex: str) -> float | None:
     """Wyciąga wartość procentową (0..100) stojącą tuż po lub tuż przed etykietą bez odwracania par DE/PL/EN."""
     re_after, re_before = _get_style_patterns(labels_regex)
-    m_after = re_after.search(text)
-    m_before = re_before.search(text)
 
+    m_after = None
     after_val: float | None = None
     after_has_colon = False
-    if m_after:
-        tail = text[m_after.end() : m_after.end() + 48]
-        if not _NEXT_STYLE_LABEL_RE.match(tail):
-            v = float(m_after.group(1))
-            if 0.0 <= v <= 100.0:
-                after_val = v
-                after_has_colon = ":" in m_after.group(0)
+    for cand in re_after.finditer(text):
+        tail = text[cand.end() : cand.end() + 48]
+        if _NEXT_STYLE_LABEL_RE.match(tail):
+            continue
+        v = float(cand.group(1))
+        if 0.0 <= v <= 100.0:
+            m_after = cand
+            after_val = v
+            after_has_colon = ":" in cand.group(0)
+            break
 
+    m_before = None
     before_val: float | None = None
     before_belongs_to_prev = False
-    if m_before:
-        v = float(m_before.group(1))
+    for cand in re_before.finditer(text):
+        v = float(cand.group(1))
         if 0.0 <= v <= 100.0:
+            m_before = cand
             before_val = v
-            head_start = max(0, m_before.start() - 32)
-            head = text[head_start : m_before.start() + (1 if m_before.group(0)[:1].isspace() else 0)]
+            head_start = max(0, cand.start() - 32)
+            head = text[head_start : cand.start() + (1 if cand.group(0)[:1].isspace() else 0)]
             before_belongs_to_prev = bool(_PREV_STYLE_LABEL_RE.search(head))
+            break
 
     if after_val is not None and before_val is not None and m_before is not None and m_after is not None:
         # Gdy obie formy nakładają się na tę samą etykietę (np. „85% Maskulin 15% ...” lub „Classic 20% Modern 80%”),
@@ -401,9 +424,10 @@ def parse_parfumo_text(raw_text: str) -> ParfumoData:
         if parsed_html:
             return parsed_html
 
-    # Łączy rozdzielone białymi znakami ułamki (np. "7\n.8" -> "7.8")
+    # Łączy rozdzielone białymi znakami ułamki (np. "7\n.8" -> "7.8") i usuwa etykietę skali "0 10"
     text = _SPLIT_DEC_1_RE.sub(r"\1.\3", text)
     text = _SPLIT_DEC_2_RE.sub(r"\1.\3", text)
+    ratings_text = _HTML_SCALE_RE.sub(" ", text)
 
     data: ParfumoData = {}
 
@@ -411,13 +435,13 @@ def parse_parfumo_text(raw_text: str) -> ParfumoData:
         best_score: float | None = None
         best_is_decimal = False
         best_votes: int | None = None
-        for m in pat.finditer(text):
+        for m in pat.finditer(ratings_text):
             raw_num = m.group(1)
-            tail = text[m.end() : m.end() + 80]
-            # Ochrona przed dopasowaniem etykiety skali „0 10” lub liczby głosów „10 Ratings” zamiast realnej oceny
+            tail = ratings_text[m.end() : m.end() + 80]
+            # Ochrona przed dopasowaniem etykiety skali „0 10” lub liczby głosów „10 Ratings” / „1 Bewertung”
             if raw_num == "0" and _SCALE_ZERO_TEN_PAT.match(tail):
                 continue
-            if re.match(r"^\s*(?:Ratings?|Bewertungen|Ocen[ay]?|głos(?:ów|y)?)\b", tail, re.IGNORECASE):
+            if _VOTES_WORD_PREFIX_RE.match(tail):
                 continue
             val = float(raw_num.replace(",", "."))
             if not (0.0 <= val <= 10.0):

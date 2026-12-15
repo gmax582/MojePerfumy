@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from src.models import Perfume, parse_price_pln, parse_volume_ml
+from src.models import Perfume, effective_perfumehub_price_per_100ml, parse_price_pln, parse_volume_ml
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,7 @@ class PriceSummaryView:
 def build_price_summary(perfume: Perfume) -> PriceSummaryView:
     """Buduje tekst główny sekcji cen (PerfumeHub + własna oferta/okazja) oraz opis wariantów."""
     m = perfume.metrics
-    ph_per100 = m.perfumehub_price_per_100ml
+    ph_per100 = effective_perfumehub_price_per_100ml(m)
     ph_best = m.perfumehub_best_per_100ml
 
     if ph_per100 is not None and m.perfumehub_price_pln is not None and m.perfumehub_volume_ml:

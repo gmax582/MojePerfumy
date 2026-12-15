@@ -189,9 +189,25 @@ class SotdDialog(QDialog):
             excluded_ids=self._dismissed_ids,
         )
         if not recs:
-            empty = QLabel("Dodaj co najmniej jeden perfum do Kolekcji, aby otrzymać propozycje.")
+            if not self._perfumes:
+                msg = "Dodaj co najmniej jeden perfum do Kolekcji, aby otrzymać propozycje."
+            elif self._dismissed_ids:
+                msg = (
+                    f"Pominięto wszystkie pasujące propozycje ({len(self._dismissed_ids)}). "
+                    "Zresetuj pominięte lub zmień filtry powyżej."
+                )
+            else:
+                msg = "Brak zapachów spełniających bieżące kryteria — zmień tag, porę roku lub próg dni."
+            empty = QLabel(msg)
             empty.setProperty("muted", True)
+            empty.setWordWrap(True)
             self._results_layout.addWidget(empty)
+            if self._dismissed_ids:
+                btn_reset_d = QPushButton(f"↺ Resetuj pominięte ({len(self._dismissed_ids)})")
+                btn_reset_d.setProperty("variant", "chip")
+                btn_reset_d.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_reset_d.clicked.connect(self._on_reset_dismissed)
+                self._results_layout.addWidget(btn_reset_d, 0, Qt.AlignmentFlag.AlignLeft)
             return
 
         medals = ("🥇", "🥈", "🥉")
@@ -280,6 +296,10 @@ class SotdDialog(QDialog):
 
     def _on_dismiss(self, perfume_id: int) -> None:
         self._dismissed_ids.add(perfume_id)
+        self._refresh_recommendations()
+
+    def _on_reset_dismissed(self) -> None:
+        self._dismissed_ids.clear()
         self._refresh_recommendations()
 
     def _on_layering_for(self, perfume: Perfume) -> None:

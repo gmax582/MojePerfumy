@@ -37,6 +37,7 @@ from src.backup_merge import apply_backup_plan, merge_worker_result, plan_backup
 from src.collection_filter import normalize_search_text
 from src.database import DeletedPerfumeSnapshot, PerfumeDatabase
 from src.deduplicator import PerfumeMatchIndex
+from src.discovery import DiscoveryResult, build_perfume_from_discovery
 from src.enrichment import open_external_url
 from src.logging_config import get_logger
 from src.models import (
@@ -59,6 +60,7 @@ from src.ui.bulk_import_tab import BulkImportTab
 from src.ui.collection_tab import CollectionTab
 from src.ui.detail_panel import QUICK_TAGS, PerfumeDetailPanel
 from src.ui.diagnostics_dialog import DiagnosticsDialog
+from src.ui.discovery_tab import DiscoveryTab
 from src.ui.export_tab import ExportTab
 from src.ui.link_dialog import ManageLinksDialog, cleanup_detached_search_threads
 from src.ui.main_window_features_mixin import MainWindowFeaturesMixin
@@ -371,6 +373,23 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         self._ranking_tab.notesChanged.connect(self._on_arena_notes_changed)
         self._pages.addWidget(self._ranking_tab)
 
+        # Indeks 7 w QStackedWidget: Odkrywca Perfum (Fragrantica + odlewki PerfumeHub)
+        discovery_cache_path = (
+            self.db.db_path.parent / "discovery_cache.db"
+            if str(self.db.db_path) != ":memory:"
+            else ":memory:"
+        )
+        self._discovery_tab = DiscoveryTab(
+            get_match_index_cb=self._get_match_index,
+            get_shared_http_controls_cb=self.worker.shared_http_controls,
+            catalog_cache=self._brand_catalog_cache,
+            cache_path=discovery_cache_path,
+            palette=self._palette,
+        )
+        self._discovery_tab.addResultsRequested.connect(self._on_add_discovery_results)
+        self._discovery_tab.toastRequested.connect(self.show_toast)
+        self._pages.addWidget(self._discovery_tab)
+
         for panel in self._all_detail_panels():
             panel.set_notes_db(self.db)
             panel.set_owned_perfumes_provider(lambda: self._owned_cache)
@@ -413,6 +432,7 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
             ("📋  Wklej i Dodaj", 1, "Masowe dodawanie wklejonych list nazw do Kolekcji lub Listy Życzeń"),
             ("✨  Chcę mieć & Filtr", 2, "Lista Życzeń oraz filtr ofert sklepów usuwający duplikaty z Twoją kolekcją"),
             ("🛒  Sklepy (0)", 5, "Zapisane oferty sprzedawców/odlewek, porównywarka cen i radar gustu"),
+            ("🧭  Odkrywca", 7, "Automatyczne wyszukiwanie perfum na Fragrantica.pl z odlewkami na PerfumeHub.pl"),
             ("📤  Eksport / Backup", 3, "Eksport JSON/CSV/XLSX/MD, import JSON oraz kopia i przywracanie bazy (.db)"),
             ("📊  Statystyki", 4, "Analiza kolekcji, akordy, budżet oraz globalny Dziennik noszenia"),
         ]
@@ -706,6 +726,7 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         self._shop_tab.set_palette_theme(self._palette)
         self._stats_tab.set_palette_theme(self._palette)
         self._ranking_tab.set_palette_theme(self._palette)
+        self._discovery_tab.set_palette_theme(self._palette)
         self._btn_theme.setText("🌙 Motyw ciemny" if self._theme_mode == "light" else "☀ Motyw jasny")
 
     # ------------------------------------------------------------------
@@ -909,6 +930,7 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         self._undo_stack.clear()
         self._last_deleted_snapshot = None
         self._clear_all_filters()
+        self._collection_tab.set_saved_views([])
         self._quick_add_edit.clear()
         self._bulk_tab.reset_for_profile_switch()
         self._wishlist_tab.reset_for_profile_switch()
@@ -916,6 +938,7 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         self._export_tab.reset_for_profile_switch()
         self._stats_tab.reset_for_profile_switch()
         self._ranking_tab.reset_for_profile_switch()
+        self._discovery_tab.reset_for_profile_switch()
 
     def _activate_loaded_profile(self, profile_id: int) -> None:
         self._logged_out = False
@@ -925,6 +948,7 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         self._palette = get_palette(self._theme_mode)
         self._apply_theme()
         self._update_window_title()
+        self._load_saved_smart_views()
         self._switch_page(0)
         self._reload_all()
 
@@ -1394,8 +1418,7 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         ids = [int(p.id) for p in selected if p.id is not None]
         if not ids:
             return
-        for pid in ids:
-            self.db.update_user_fields(pid, remaining_pct=pct, update_remaining_pct=True)
+        self.db.bulk_update_user_fields(ids, remaining_pct=pct, update_remaining_pct=True)
         self._reload_list(list_type)
         lbl = f"{pct}%" if pct is not None else "wyczyszczony"
         self.show_toast(f"💧 Ustawiono poziom flakonu ({lbl}) dla {len(ids)} pozycji")
@@ -1740,7 +1763,7 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         if perfume.id is None:
             return
         self.db.update_user_fields(int(perfume.id), remaining_pct=pct, update_remaining_pct=True)
-        self._reload_all()
+        self._reload_list("owned")
         lbl = f"{pct}%" if pct is not None else "nieśledzony"
         self.show_toast(f"💧 Ustawiono poziom flakonu „{perfume.display_title}”: {lbl}")
 
@@ -1958,6 +1981,16 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         self.show_toast(f"✓ Dodano {len(created)} pozycji do Listy Życzeń")
         if auto_enrich and created:
             self._start_enrich(created)
+
+    def _on_add_discovery_results(self, results: list[DiscoveryResult], list_type: str) -> None:
+        if not results:
+            return
+        target = "owned" if list_type == "owned" else "wishlist"
+        models = [build_perfume_from_discovery(res, list_type=target) for res in results]
+        created = self.db.add_perfumes_bulk(models)
+        self._reload_list(target, keep_selected_id=created[0].id if created else None)
+        label = _LIST_GENITIVE_LABELS.get(target, target)
+        self.show_toast(f"✓ Dodano {len(created)} pozycji z Odkrywcy do {label}")
 
     @staticmethod
     def _has_rich_perfume_data(p: Perfume) -> bool:
@@ -2875,6 +2908,8 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         self._progress_bar.setValue(min(done, max(1, total)))
 
     def _on_parfumo_sync_finished(self, saved: int, total: int, was_stopped: bool) -> None:
+        if self.parfumo_bridge.is_sync_active:
+            return
         if not self._worker_busy:
             self._progress_card.hide()
         if total <= 0:
@@ -3068,6 +3103,8 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
             self._mark_secondary_tabs_dirty()
 
     def _on_worker_idle(self) -> None:
+        if self.worker.is_busy():
+            return
         self._worker_busy = False
         self._current_job_header = ""
         if self._secondary_dirty_timer.isActive():
@@ -3104,6 +3141,8 @@ class MainWindow(MainWindowFeaturesMixin, QMainWindow):
         for panel in self._all_detail_panels():
             panel.stop_timers()
         self._ranking_tab.stop_timers()
+        self._discovery_tab.stop_worker(wait_ms=1500)
+        self._discovery_tab.close_cache()
         self._stop_reminder_timer()
         if not self._skip_save_state_on_close:
             self._save_window_state()

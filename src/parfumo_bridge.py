@@ -340,6 +340,7 @@ class ParfumoBridgeServer(QObject):
         self._saved: int = 0
         self._skipped: int = 0
         self._delay_ms: int = DEFAULT_SYNC_DELAY_MS
+        self._session_id: int = 0
 
     @property
     def is_running(self) -> bool:
@@ -446,6 +447,7 @@ class ParfumoBridgeServer(QObject):
         safe_delay = max(1200, min(15000, int(delay_ms)))
         token = secrets.token_urlsafe(16)
         with self._lock:
+            self._session_id += 1
             self._queue = list(items)
             self._processed_ids = set()
             self._cursor = 0
@@ -539,6 +541,7 @@ class ParfumoBridgeServer(QObject):
         emit_finished: tuple[int, int, bool] | None = None
 
         with self._lock:
+            req_session_id = self._session_id
             if mp_token:
                 if not self._token_matches_unlocked(mp_token):
                     return HTTPStatus.FORBIDDEN, {
@@ -587,22 +590,29 @@ class ParfumoBridgeServer(QObject):
                     "next_name": "",
                 }
 
-        # Emituj sygnały Qt poza blokadą, żeby uniknąć zakleszczeń z głównym wątkiem
+        # Emituj sygnały Qt poza blokadą, żeby uniknąć zakleszczeń z głównym wątkiem (z ochroną sesji)
         if emit_data:
             with contextlib.suppress(RuntimeError):
                 self.parfumoDataReceived.emit(emit_pid, emit_profile_id, parsed)
         if emit_progress is not None:
-            with contextlib.suppress(RuntimeError):
-                self.syncProgressChanged.emit(*emit_progress)
+            with self._lock:
+                still_same = self._active and (self._session_id == req_session_id)
+            if still_same:
+                with contextlib.suppress(RuntimeError):
+                    self.syncProgressChanged.emit(*emit_progress)
         if emit_finished is not None:
-            with contextlib.suppress(RuntimeError):
-                self.syncFinished.emit(*emit_finished)
+            with self._lock:
+                no_newer_session = self._session_id == req_session_id
+            if no_newer_session:
+                with contextlib.suppress(RuntimeError):
+                    self.syncFinished.emit(*emit_finished)
         return HTTPStatus.OK, resp
 
     def _handle_skip(self, *, mp_id: int, mp_token: str) -> tuple[bool, dict[str, Any]]:
         emit_progress: tuple[int, int, str] | None = None
         emit_finished: tuple[int, int, bool] | None = None
         with self._lock:
+            req_session_id = self._session_id
             if not self._token_matches_unlocked(mp_token):
                 return False, {"ok": False, "error": "Nieaktywna sesja lub nieprawidłowy token"}
             target: ParfumoSyncItem | None = None
@@ -622,15 +632,22 @@ class ParfumoBridgeServer(QObject):
             resp["skipped"] = True
             resp["has_metrics"] = False
         if emit_progress is not None:
-            with contextlib.suppress(RuntimeError):
-                self.syncProgressChanged.emit(*emit_progress)
+            with self._lock:
+                still_same = self._active and (self._session_id == req_session_id)
+            if still_same:
+                with contextlib.suppress(RuntimeError):
+                    self.syncProgressChanged.emit(*emit_progress)
         if emit_finished is not None:
-            with contextlib.suppress(RuntimeError):
-                self.syncFinished.emit(*emit_finished)
+            with self._lock:
+                no_newer = self._session_id == req_session_id
+            if no_newer:
+                with contextlib.suppress(RuntimeError):
+                    self.syncFinished.emit(*emit_finished)
         return True, resp
 
     def _handle_stop(self, *, mp_token: str) -> tuple[bool, dict[str, Any]]:
         with self._lock:
+            req_session_id = self._session_id
             if not self._token_matches_unlocked(mp_token):
                 return False, {"ok": False, "error": "Nieaktywna sesja lub nieprawidłowy token"}
             self._active = False
@@ -642,6 +659,9 @@ class ParfumoBridgeServer(QObject):
             self._cursor = 0
             self._saved = 0
             self._skipped = 0
-        with contextlib.suppress(RuntimeError):
-            self.syncFinished.emit(saved, total, True)
+        with self._lock:
+            no_newer = self._session_id == req_session_id
+        if no_newer:
+            with contextlib.suppress(RuntimeError):
+                self.syncFinished.emit(saved, total, True)
         return True, {"ok": True, "sync_active": False, "saved": saved, "total": total}

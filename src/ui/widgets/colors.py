@@ -258,3 +258,41 @@ def populate_other_profiles_menu(
         act_wl.triggered.connect(lambda _=False, t_id=pid: on_copy_profile(t_id, "wishlist"))
         act_shop = sub.addAction(shop_label)
         act_shop.triggered.connect(lambda _=False, t_id=pid: on_copy_profile(t_id, "shop"))
+
+
+def copy_text_with_button_feedback(
+    button: QWidget,
+    text: str,
+    *,
+    feedback_text: str = "✓ Skopiowano",
+    reset_text: str | None = None,
+    duration_ms: int = 2000,
+) -> bool:
+    """Kopiuje tekst do schowka i tymczasowo podmienia napis na przycisku, wracając po `duration_ms`."""
+    if not text:
+        return False
+    from PySide6.QtCore import QTimer  # noqa: PLC0415
+    from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+    cb = QApplication.clipboard()
+    if cb is None:
+        return False
+    cb.setText(text)
+
+    orig_text = reset_text if reset_text is not None else getattr(button, "_copy_orig_text", None)
+    if orig_text is None:
+        orig_text = button.text() if hasattr(button, "text") else ""
+    button._copy_orig_text = orig_text  # type: ignore[attr-defined]
+    if hasattr(button, "setText"):
+        button.setText(feedback_text)
+
+    timer = getattr(button, "_copy_reset_timer", None)
+    if timer is None:
+        timer = QTimer(button)
+        timer.setSingleShot(True)
+        timer.timeout.connect(
+            lambda b=button: b.setText(getattr(b, "_copy_orig_text", "")) if hasattr(b, "setText") else None
+        )
+        button._copy_reset_timer = timer  # type: ignore[attr-defined]
+    timer.start(max(300, int(duration_ms)))
+    return True
