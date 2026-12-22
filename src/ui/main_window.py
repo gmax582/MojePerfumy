@@ -160,6 +160,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         self._wishlist_index_cache: PerfumeMatchIndex | None = None
         self._shop_index_cache: PerfumeMatchIndex | None = None
         self._shop_offers_index: tuple[dict[str, list[Perfume]], dict[str, list[Perfume]]] | None = None
+        self._arena_stats_cache_key: object | None = None
         self._undo = UndoController()
         self._undo_stack = self._undo.stack
         self._skip_save_state_on_close = False
@@ -444,6 +445,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         self._ranking_tab.activeSessionsCountChanged.connect(self._update_arena_nav_badge)
         self._ranking_tab.reminderRequested.connect(self._schedule_reminder)
         self._ranking_tab.notesChanged.connect(self._on_arena_notes_changed)
+        self._ranking_tab.rankingsChanged.connect(self._on_arena_rankings_changed)
         self._pages.addWidget(self._ranking_tab)
 
         # Indeks 7 w QStackedWidget: Odkrywca Perfum (Fragrantica + odlewki PerfumeHub)
@@ -1383,6 +1385,40 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             if panel.current_perfume_id() is not None:
                 panel.notes_timeline.reload()
 
+    def _on_arena_rankings_changed(self) -> None:
+        self._arena_stats_cache_key = None
+        self._refresh_collection_arena_stats()
+
+    def _refresh_collection_arena_stats(self) -> None:
+        """Przelicza punkty BT z Areny dla pełnej domyślnej puli i aktualizuje pigułki na kartach Kolekcji."""
+        sessions = self.db.list_ranking_sessions(status="completed")
+        if not sessions:
+            if self._arena_stats_cache_key != ():
+                self._arena_stats_cache_key = ()
+                self._collection_tab.set_arena_stats({})
+            return
+        completed_sig = tuple(
+            (s.id, s.completed_at, tuple((it.perfume_id, it.rank_place) for it in s.items))
+            for s in sessions
+        )
+        tested_ids = {int(it.perfume_id) for s in sessions for it in s.items}
+        all_cached = (*self._owned_cache, *self._wishlist_cache, *self._shop_cache)
+        universe = [
+            p for p in all_cached if p.id is not None and (p.list_type == "owned" or int(p.id) in tested_ids)
+        ]
+        if not universe:
+            universe = list(self._owned_cache)
+        universe_sig = tuple(int(p.id) for p in universe if p.id is not None)
+        cache_key = (completed_sig, universe_sig)
+        if cache_key == self._arena_stats_cache_key:
+            return
+        from src.ranking_engine import compute_rankings  # noqa: PLC0415
+
+        stats, _ = compute_rankings(universe, sessions, compute_last_delta=False)
+        stats_map = {st.perfume_id: st for st in stats if st.sessions_count > 0}
+        self._arena_stats_cache_key = cache_key
+        self._collection_tab.set_arena_stats(stats_map)
+
     def _replace_in_cache(self, perfume: Perfume, *, invalidate_match_index: bool = True) -> None:
         target = (
             self._owned_cache
@@ -1480,6 +1516,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             self._shop_tab.invalidate_taste_cache()
         if list_type == "owned":
             self._owned_cache = self.db.list_perfumes("owned")
+            self._refresh_collection_arena_stats()
             sel_owned = keep_selected_id if keep_selected_id is not None else self._detail_panel.current_perfume_id()
             self._collection_tab.load_collection(
                 self._owned_cache,
@@ -1553,6 +1590,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             keep_selected_id=sel_owned,
             emit_if_same_id=True,
         )
+        self._refresh_collection_arena_stats()
         self._wishlist_tab.load_wishlist(self._wishlist_cache, keep_selected_id=sel_wl)
         self._shop_tab.load_shop(
             self._active_shop_perfumes(),

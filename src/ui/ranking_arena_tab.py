@@ -72,6 +72,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
     activeSessionsCountChanged = Signal(int)
     reminderRequested = Signal(int, str)  # minutes, message
     notesChanged = Signal()
+    rankingsChanged = Signal()
 
     def __init__(
         self,
@@ -107,6 +108,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._last_suggested_ids: set[int] = set()
         self._last_group_size: int = 4
         self._ranking_cache_key: object | None = None
+        self._last_completed_sig: object | None = None
         self._last_emitted_active_count: int = -1
 
         self._active_timer = QTimer(self)
@@ -547,6 +549,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._overview = RankingOverview()
         self._excluded_ids = set()
         self._ranking_cache_key = None
+        self._last_completed_sig = None
         self._clear_editing_session_meta()
         self._pending_round_mode = ""
         if self._auto_enabled_ties:
@@ -627,6 +630,9 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             self._stats, self._overview = compute_rankings(ranking_universe, self._sessions)
             self._stats_by_id = {st.perfume_id: st for st in self._stats}
             self._ranking_cache_key = cache_key
+        if self._last_completed_sig is not None and completed_sig != self._last_completed_sig:
+            self.rankingsChanged.emit()
+        self._last_completed_sig = completed_sig
 
         self._render_active_sessions_banner(by_id=by_id)
         self._render_ranking_table(by_id=by_id)

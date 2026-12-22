@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Iterable
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from PySide6.QtCore import QItemSelectionModel, QMimeData, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -34,6 +34,9 @@ from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets.colors import ensure_contrast_text_color, make_font, parse_css_color
 from src.ui.widgets.pixmap_cache import PixmapCache
 
+if TYPE_CHECKING:
+    from src.ranking_engine import PerfumeRatingStats
+
 PERFUME_DATA_ROLE = Qt.ItemDataRole.UserRole + 10
 RANK_INDEX_ROLE = Qt.ItemDataRole.UserRole + 11
 
@@ -52,6 +55,7 @@ class PerfumeCardDelegate(QStyledItemDelegate):
         self._palette = palette
         self.show_rank_badges = True
         self.show_shop_badges = False
+        self.arena_stats_by_id: dict[int, PerfumeRatingStats] = {}
         self._repaint_pending = False
 
         self._rank_font = make_font(10.0, QFont.Weight.Bold)
@@ -329,6 +333,17 @@ class PerfumeCardDelegate(QStyledItemDelegate):
 
         tier_text = f"Tier {perfume.tier}" if perfume.tier else ""
         vol_text = perfume.volume.strip()
+        arena_stat = (
+            self.arena_stats_by_id.get(int(perfume.id))
+            if perfume.id is not None
+            else None
+        )
+        arena_text = (
+            f"⚔ {arena_stat.display_score}"
+            if (arena_stat is not None and arena_stat.sessions_count > 0)
+            else ""
+        )
+        arena_badge_w = (self._fm_badge.horizontalAdvance(arena_text) + 14) if arena_text else 0
         shop_text = (
             perfume.shop_name.strip()
             if (self.show_shop_badges and perfume.list_type == "shop" and perfume.shop_name.strip())
@@ -338,6 +353,7 @@ class PerfumeCardDelegate(QStyledItemDelegate):
         extra_badges_w = (
             (54 if tier_text else 0)
             + (min(70, self._fm_title.horizontalAdvance(vol_text) + 18) if vol_text else 0)
+            + (arena_badge_w + 6 if arena_badge_w else 0)
             + (shop_badge_w + 6 if shop_badge_w else 0)
         )
 
@@ -373,6 +389,17 @@ class PerfumeCardDelegate(QStyledItemDelegate):
                 painter.setPen(self._c_text_muted)
                 painter.drawText(vr, Qt.AlignmentFlag.AlignCenter, vol_text)
                 bx += vw + 6
+        if arena_text and bx + arena_badge_w <= max_right:
+            ar = QRectF(bx, title_y + 2, arena_badge_w, 18)
+            ap = QPainterPath()
+            ap.addRoundedRect(ar, 5, 5)
+            fg_c, bg_c = self._ind_colors.get(self._palette.blue) or (self._c_accent, self._c_surface_alt)
+            painter.fillPath(ap, bg_c)
+            painter.setPen(QPen(fg_c, 0.8))
+            painter.drawPath(ap)
+            painter.setPen(fg_c)
+            painter.drawText(ar, Qt.AlignmentFlag.AlignCenter, arena_text)
+            bx += arena_badge_w + 6
         if shop_text and shop_badge_w and bx + 28 <= max_right:
             actual_sw = min(shop_badge_w, max_right - bx)
             sr = QRectF(bx, title_y + 2, actual_sw, 18)
@@ -534,6 +561,7 @@ class DraggablePerfumeList(QListWidget):
         self._empty_title_font = make_font(12.0, QFont.Weight.Bold)
         self._empty_sub_font = make_font(9.5)
         self._row_by_id: dict[int, int] = {}
+        self._arena_stats_by_id: dict[int, PerfumeRatingStats] = {}
 
         self._delegate = PerfumeCardDelegate(palette=palette, parent=self)
         self.setItemDelegate(self._delegate)
@@ -578,6 +606,48 @@ class DraggablePerfumeList(QListWidget):
 
     def set_show_shop_badges(self, show: bool) -> None:
         self._delegate.show_shop_badges = show
+        self.viewport().update()
+
+    def _build_item_tooltip(self, perfume: Perfume) -> str:
+        tip_parts = [perfume.display_title]
+        meta_tip = " · ".join(
+            x for x in (perfume.brand, perfume.release_year, perfume.concentration, perfume.volume, perfume.item_kind) if x
+        )
+        if meta_tip:
+            tip_parts.append(meta_tip)
+        st = self._arena_stats_by_id.get(int(perfume.id)) if perfume.id is not None else None
+        if st is not None and st.sessions_count > 0:
+            arena_bits = [
+                f"#{st.rank_index}" if st.rank_index > 0 else "",
+                f"{st.display_score} pkt",
+                f"pewność {st.confidence_pct}%",
+                f"winrate {st.winrate_pct:.0f}%",
+                f"{st.sessions_count} test.",
+            ]
+            arena_line = "⚔ Arena BT: " + " · ".join(b for b in arena_bits if b)
+            if st.inconsistency_flag:
+                arena_line += " · ⚠ niespójność"
+            tip_parts.append(arena_line)
+        if perfume.enrichment_error:
+            tip_parts.append(f"⚠ {perfume.enrichment_error}")
+        return "\n".join(tip_parts)
+
+    def set_arena_stats(self, stats_by_id: dict[int, PerfumeRatingStats] | None) -> None:
+        """Ustawia statystyki z Areny BT dla kart kolekcji (wyświetlane tylko dla przetestowanych)."""
+        cleaned = {
+            int(pid): st
+            for pid, st in (stats_by_id or {}).items()
+            if st is not None and st.sessions_count > 0
+        }
+        self._arena_stats_by_id = cleaned
+        self._delegate.arena_stats_by_id = cleaned
+        for idx in range(self.count()):
+            item = self.item(idx)
+            if item is None:
+                continue
+            p: Perfume | None = item.data(PERFUME_DATA_ROLE)
+            if p is not None:
+                item.setToolTip(self._build_item_tooltip(p))
         self.viewport().update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
@@ -634,13 +704,7 @@ class DraggablePerfumeList(QListWidget):
                 item = QListWidgetItem(p.display_title)
                 item.setData(PERFUME_DATA_ROLE, p)
                 item.setData(RANK_INDEX_ROLE, p.rank_position + 1 if not self.dragEnabled() else idx + 1)
-                tip_parts = [p.display_title]
-                meta_tip = " · ".join(x for x in (p.brand, p.release_year, p.concentration, p.volume, p.item_kind) if x)
-                if meta_tip:
-                    tip_parts.append(meta_tip)
-                if p.enrichment_error:
-                    tip_parts.append(f"⚠ {p.enrichment_error}")
-                item.setToolTip("\n".join(tip_parts))
+                item.setToolTip(self._build_item_tooltip(p))
                 item.setSizeHint(QSize(0, PerfumeCardDelegate.CARD_HEIGHT))
                 self.addItem(item)
                 if p.id is not None:
@@ -722,6 +786,7 @@ class DraggablePerfumeList(QListWidget):
         if item is None:
             return
         item.setData(PERFUME_DATA_ROLE, perfume)
+        item.setToolTip(self._build_item_tooltip(perfume))
         idx = self.indexFromItem(item)
         if idx.isValid():
             self.update(idx)
@@ -743,6 +808,7 @@ class DraggablePerfumeList(QListWidget):
                 item = self.item(row)
                 if item is not None:
                     item.setData(PERFUME_DATA_ROLE, perfume)
+                    item.setToolTip(self._build_item_tooltip(perfume))
                     updated += 1
         finally:
             self.setUpdatesEnabled(True)

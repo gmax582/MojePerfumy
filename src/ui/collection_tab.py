@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
@@ -37,6 +39,9 @@ from src.ui.widgets import (
     escape_qt_mnemonic,
     set_plain_text_format,
 )
+
+if TYPE_CHECKING:
+    from src.ranking_engine import PerfumeRatingStats
 
 
 class CollectionTab(QWidget):
@@ -391,6 +396,9 @@ class CollectionTab(QWidget):
     def set_available_shops(self, shops: list[Shop]) -> None:
         self.detail_panel.set_available_shops(shops)
         self.batch_bar.set_available_shops(shops)
+
+    def set_arena_stats(self, stats_by_id: dict[int, PerfumeRatingStats] | None) -> None:
+        self.collection_list.set_arena_stats(stats_by_id)
 
     def set_undo_sort_visible(self, visible: bool) -> None:
         self.btn_undo_sort.setVisible(visible)
