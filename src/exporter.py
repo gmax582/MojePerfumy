@@ -105,6 +105,7 @@ PUBLIC_JSON_EXPORT_FIELDS: frozenset[str] = DEFAULT_JSON_EXPORT_FIELDS - {
     "user_rating_tier",
     "user_notes",
     "raw_input",
+    "bottle_info",
 }
 
 
@@ -143,7 +144,17 @@ def _is_safe_hyperlink(url: str) -> bool:
 
 
 def _escape_md_url(url: str) -> str:
-    return url.strip().replace(" ", "%20").replace("(", "%28").replace(")", "%29").replace("|", "%7C")
+    return (
+        url.strip()
+        .replace("\\", "%5C")
+        .replace(" ", "%20")
+        .replace("(", "%28")
+        .replace(")", "%29")
+        .replace("|", "%7C")
+        .replace('"', "%22")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+    )
 
 
 def _fmt_csv_float(val: float | None, decimals: int, *, decimal_comma: bool = True) -> str:
@@ -183,11 +194,22 @@ def _atomic_write_text(out_path: Path, content: str, *, encoding: str = "utf-8",
 
 
 def _escape_md_cell(text: str) -> str:
-    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+    return (
+        text.replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .strip()
+    )
 
 
 def _escape_md_link_label(text: str) -> str:
-    return _escape_md_cell(text).replace("[", "\\[").replace("]", "\\]")
+    return _escape_md_cell(text)
 
 
 def _format_longevity(p: Perfume) -> str:
@@ -248,6 +270,7 @@ def _format_detailed_entry(idx: int, p: Perfume) -> list[str]:
         ("Fragrantica EN", p.fragrantica_en_url),
         ("Parfumo", p.parfumo_url),
         ("PerfumeHub", p.perfumehub_url),
+        ("Scento", p.scento_url),
     ):
         if link:
             lines.append(f"{lbl}: {link}")
@@ -582,6 +605,7 @@ def export_json(
                 "fragrantica_url": p.fragrantica_url or p.fragrantica_en_url,
                 "parfumo_url": p.parfumo_url,
                 "perfumehub_url": p.perfumehub_url,
+                "scento_url": p.scento_url,
                 "user_notes": p.user_notes,
             }
             for idx, p in zip(ranks, items, strict=True)
@@ -675,6 +699,7 @@ def export_csv(perfumes: Iterable[Perfume], *, decimal_comma: bool = False) -> s
             "Sklep",
             "Cena",
             "Pozostało (%)",
+            "Scento URL",
         ]
     )
     for idx, p in zip(ranks, items, strict=True):
@@ -717,6 +742,7 @@ def export_csv(perfumes: Iterable[Perfume], *, decimal_comma: bool = False) -> s
             p.shop_name if p.list_type == "shop" else "",
             p.price,
             f"{p.remaining_pct}%" if p.remaining_pct is not None else "",
+            p.scento_url,
         ]
         writer.writerow([_sanitize_csv_cell(v) for v in raw_row])
     return buf.getvalue()
@@ -728,13 +754,35 @@ def export_markdown(perfumes: Iterable[Perfume], *, profile_name: str = "") -> s
     ranks = _effective_export_ranks(items)
     clean_prof = _escape_md_cell(profile_name) if profile_name.strip() else ""
     heading = f"# Moje Perfumy — Ranking i Kolekcja ({clean_prof})" if clean_prof else "# Moje Perfumy — Ranking i Kolekcja"
+    has_any_list = any(p.list_type != "owned" or (p.list_type == "shop" and p.shop_name.strip()) for p in items)
+    has_any_tier = any(bool(p.tier.strip()) for p in items)
+    has_any_vol = any(bool(p.volume.strip()) for p in items)
     has_any_price = any(bool(p.price.strip()) for p in items)
+    has_any_ph100 = any(_effective_price_per_100ml(p) is not None for p in items)
+
+    headers: list[str] = ["#", "Nazwa", "Marka"]
+    aligns: list[str] = ["---:", "---", "---"]
+    if has_any_list:
+        headers.append("Lista")
+        aligns.append("---")
+    if has_any_tier:
+        headers.append("Tier")
+        aligns.append("---")
+    if has_any_vol:
+        headers.append("Pojemność")
+        aligns.append("---")
+    headers.append("Płeć")
+    aligns.append("---")
     if has_any_price:
-        header_row = "| # | Nazwa | Marka | Płeć | Cena | Ocena | Fragrantica | Główne akordy | Notatki |"
-        sep_row = "|---:|---|---|---|---|---:|---|---|---|"
-    else:
-        header_row = "| # | Nazwa | Marka | Płeć | Ocena | Fragrantica | Główne akordy | Notatki |"
-        sep_row = "|---:|---|---|---|---:|---|---|---|"
+        headers.append("Cena")
+        aligns.append("---")
+    if has_any_ph100:
+        headers.append("PH / 100 ml")
+        aligns.append("---:")
+    headers.extend(["Ocena", "Fragrantica", "Główne akordy", "Notatki"])
+    aligns.extend(["---:", "---", "---", "---"])
+    header_row = "| " + " | ".join(headers) + " |"
+    sep_row = "|" + "|".join(aligns) + "|"
     lines = [
         heading,
         "",
@@ -758,15 +806,66 @@ def export_markdown(perfumes: Iterable[Perfume], *, profile_name: str = "") -> s
         if len(raw_note) > 80:
             raw_note = raw_note[:77] + "..."
         note_cell = _escape_md_cell(raw_note)
+        row_cells: list[str] = [str(idx), title_cell, brand_cell]
+        if has_any_list:
+            if p.list_type == "shop" and p.shop_name.strip():
+                list_lbl = f"Sklep: {p.shop_name.strip()}"
+            else:
+                list_lbl = LIST_TYPE_LABELS.get(p.list_type, "Kolekcja")
+            row_cells.append(_escape_md_cell(list_lbl))
+        if has_any_tier:
+            row_cells.append(_escape_md_cell(p.tier) or "—")
+        if has_any_vol:
+            row_cells.append(_escape_md_cell(p.volume) or "—")
+        row_cells.append(gender_cell)
         if has_any_price:
-            lines.append(
-                f"| {idx} | {title_cell} | {brand_cell} | {gender_cell} | {price_cell} | {rating_cell} | {frag_cell} | {acc_cell} | {note_cell or '—'} |"
-            )
-        else:
-            lines.append(
-                f"| {idx} | {title_cell} | {brand_cell} | {gender_cell} | {rating_cell} | {frag_cell} | {acc_cell} | {note_cell or '—'} |"
-            )
+            row_cells.append(price_cell)
+        if has_any_ph100:
+            per100 = _effective_price_per_100ml(p)
+            row_cells.append(f"{per100:.0f} zł" if per100 is not None else "—")
+        row_cells.extend([rating_cell, frag_cell, acc_cell, note_cell or "—"])
+        lines.append("| " + " | ".join(row_cells) + " |")
     return "\n".join(lines)
+
+
+XLSX_COLUMNS: tuple[tuple[str, int], ...] = (
+    ("Ranking", 9),
+    ("Nazwa", 28),
+    ("Marka", 18),
+    ("Lista", 15),
+    ("Tier", 7),
+    ("Pojemność", 11),
+    ("Typ", 11),
+    ("Moja ocena", 12),
+    ("Fragrantica (/5)", 14),
+    ("Trwałość (/10)", 15),
+    ("Projekcja (/10)", 15),
+    ("Cena/Jakość (/10)", 15),
+    ("Masculine %", 12),
+    ("Modern %", 11),
+    ("Rok", 8),
+    ("Płeć", 18),
+    ("Główne akordy", 30),
+    ("Nuty głowy", 26),
+    ("Nuty serca", 26),
+    ("Nuty bazy", 26),
+    ("Moje notatki", 36),
+    ("Link Fragrantica", 36),
+    ("Link Parfumo", 32),
+    ("Nuty ogólne", 26),
+    ("Koncentracja", 16),
+    ("Perfumiarz", 22),
+    ("Rodzina", 18),
+    ("Tagi", 22),
+    ("Parfumo Zapach (/10)", 18),
+    ("Cena PerfumeHub (zł)", 21),
+    ("Cena / 100 ml (zł)", 18),
+    ("Link PerfumeHub", 36),
+    ("Sklep", 18),
+    ("Cena", 14),
+    ("Pozostało (%)", 13),
+    ("Link Scento", 36),
+)
 
 
 def export_xlsx(perfumes: Iterable[Perfume], filepath: str | Path) -> Path:
@@ -777,43 +876,7 @@ def export_xlsx(perfumes: Iterable[Perfume], filepath: str | Path) -> Path:
     ws = wb.active
     ws.title = "Moje Perfumy"
 
-    xlsx_columns: list[tuple[str, int]] = [
-        ("Ranking", 9),
-        ("Nazwa", 28),
-        ("Marka", 18),
-        ("Lista", 15),
-        ("Tier", 7),
-        ("Pojemność", 11),
-        ("Typ", 11),
-        ("Moja ocena", 12),
-        ("Fragrantica (/5)", 14),
-        ("Trwałość (/10)", 15),
-        ("Projekcja (/10)", 15),
-        ("Cena/Jakość (/10)", 15),
-        ("Masculine %", 12),
-        ("Modern %", 11),
-        ("Rok", 8),
-        ("Płeć", 18),
-        ("Główne akordy", 30),
-        ("Nuty głowy", 26),
-        ("Nuty serca", 26),
-        ("Nuty bazy", 26),
-        ("Moje notatki", 36),
-        ("Link Fragrantica", 36),
-        ("Link Parfumo", 32),
-        ("Nuty ogólne", 26),
-        ("Koncentracja", 16),
-        ("Perfumiarz", 22),
-        ("Rodzina", 18),
-        ("Tagi", 22),
-        ("Parfumo Zapach (/10)", 18),
-        ("Cena PerfumeHub (zł)", 13),
-        ("Cena / 100 ml (zł)", 18),
-        ("Link PerfumeHub", 36),
-        ("Sklep", 18),
-        ("Cena", 14),
-        ("Pozostało (%)", 13),
-    ]
+    xlsx_columns = XLSX_COLUMNS
     headers = [h for h, _w in xlsx_columns]
     ws.append(headers)
 
@@ -830,6 +893,7 @@ def export_xlsx(perfumes: Iterable[Perfume], filepath: str | Path) -> Path:
     frag_col = headers.index("Link Fragrantica") + 1
     parf_col = headers.index("Link Parfumo") + 1
     ph_col = headers.index("Link PerfumeHub") + 1
+    scento_col = headers.index("Link Scento") + 1
 
     for row_offset, (rank_num, p) in enumerate(zip(ranks, items, strict=True), 1):
         frag_link = p.fragrantica_url or p.fragrantica_en_url
@@ -878,6 +942,7 @@ def export_xlsx(perfumes: Iterable[Perfume], filepath: str | Path) -> Path:
             p.shop_name if p.list_type == "shop" else "",
             p.price,
             p.remaining_pct,
+            p.scento_url,
         ]
         row_num = row_offset + 1
         for col_idx, val in enumerate(row, 1):
@@ -903,6 +968,10 @@ def export_xlsx(perfumes: Iterable[Perfume], filepath: str | Path) -> Path:
             c3 = ws.cell(row=row_num, column=ph_col)
             c3.hyperlink = _sanitize_xlsx_str(p.perfumehub_url)
             c3.font = link_font
+        if _is_safe_hyperlink(p.scento_url):
+            c4 = ws.cell(row=row_num, column=scento_col)
+            c4.hyperlink = _sanitize_xlsx_str(p.scento_url)
+            c4.font = link_font
 
     ws.freeze_panes = "A2"
     for col_idx, (_h, w) in enumerate(xlsx_columns, 1):
@@ -1019,7 +1088,12 @@ def import_from_json_archive(
 ) -> tuple[list[Perfume], str, list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
     """Importuje pełny backup JSON: (perfumy, nazwa_profilu, raw_ranking_sessions, raw_perfume_notes, raw_shops)."""
     raw_text = _read_json_source(source)
-    data = json.loads(raw_text)
+    try:
+        data = json.loads(raw_text)
+    except RecursionError as exc:
+        raise ValueError("Plik JSON ma zbyt głębokie zagnieżdżenie.") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Nieprawidłowa składnia pliku JSON (linia {exc.lineno}, kolumna {exc.colno}).") from exc
     perfumes: list[Perfume] = []
 
     if isinstance(data, dict) and isinstance(data.get("perfumes"), list):

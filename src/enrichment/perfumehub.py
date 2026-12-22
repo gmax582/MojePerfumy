@@ -220,7 +220,8 @@ def _apply_product_jsonld(data: PerfumeHubData, prod: dict[str, Any]) -> None:
 
     offers = prod.get("offers")
     if isinstance(offers, dict):
-        low = _to_float(str(offers.get("lowPrice") or offers.get("price") or ""))
+        currency = str(offers.get("priceCurrency") or "PLN").strip().upper()
+        low = _to_float(str(offers.get("lowPrice") or offers.get("price") or "")) if currency == "PLN" else None
         if low is not None:
             data.price_pln = round(low, 2)
         try:
@@ -234,6 +235,9 @@ def _apply_product_jsonld(data: PerfumeHubData, prod: dict[str, Any]) -> None:
         valid_offers = 0
         for item in offers:
             if not isinstance(item, dict):
+                continue
+            currency = str(item.get("priceCurrency") or "PLN").strip().upper()
+            if currency != "PLN":
                 continue
             p_val = _to_float(str(item.get("lowPrice") or item.get("price") or ""))
             if p_val is not None:
@@ -301,11 +305,11 @@ def _parse_variant_tiles(soup: BeautifulSoup) -> tuple[list[PerfumeHubVariant], 
     return variants, active_variant
 
 
-def parse_perfumehub_html(html: str, url: str = "") -> PerfumeHubData:
-    """Parsuje stronę produktu PerfumeHub.pl (JSON-LD + kafelki wariantów) i wylicza ceny za 100 ml."""
+def parse_perfumehub_html_with_variants(html: str, url: str = "") -> tuple[PerfumeHubData, list[PerfumeHubVariant]]:
+    """Parsuje stronę produktu PerfumeHub.pl w jednym przebiegu BeautifulSoup i zwraca (dane, pełna_lista_wariantów)."""
     data = PerfumeHubData(url=url)
     if not html or not html.strip():
-        return data
+        return data, []
 
     soup = make_soup(html)
     if prod := _extract_product_jsonld(soup):
@@ -354,6 +358,12 @@ def parse_perfumehub_html(html: str, url: str = "") -> PerfumeHubData:
     elif data.price_per_100ml is not None:
         data.best_per_100ml = data.price_per_100ml
 
+    return data, variants
+
+
+def parse_perfumehub_html(html: str, url: str = "") -> PerfumeHubData:
+    """Parsuje stronę produktu PerfumeHub.pl (JSON-LD + kafelki wariantów) i wylicza ceny za 100 ml."""
+    data, _variants = parse_perfumehub_html_with_variants(html, url)
     return data
 
 

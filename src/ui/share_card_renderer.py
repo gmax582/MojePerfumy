@@ -153,7 +153,7 @@ def render_collection_share_card(
             # Miniaturka flakonu (bezpieczny odczyt z EXIF auto-transform i ograniczonym rozmiarem w RAM)
             thumb_rect = QRect(card_rect.left() + 64, card_rect.top() + 10, 68, card_rect.height() - 20)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(palette.surface_alt))
+            p.setBrush(QColor("#FFFFFF"))
             p.drawRoundedRect(thumb_rect, 8, 8)
             img_path = perf.image_local_path
             if img_path:
@@ -162,16 +162,20 @@ def render_collection_share_card(
                 except OSError:
                     exists = False
                 if exists:
-                    reader = QImageReader(img_path)
-                    reader.setAutoTransform(True)
-                    orig_sz = reader.size()
-                    if orig_sz.isValid() and orig_sz.width() > 0 and orig_sz.height() > 0:
-                        target_sz = orig_sz.scaled(
-                            QSize(thumb_rect.width() * 2, thumb_rect.height() * 2),
-                            Qt.AspectRatioMode.KeepAspectRatio,
-                        )
-                        reader.setScaledSize(target_sz)
-                    b_img = reader.read()
+                    try:
+                        reader = QImageReader(img_path)
+                        reader.setAutoTransform(True)
+                        reader.setAllocationLimit(64)
+                        orig_sz = reader.size()
+                        if orig_sz.isValid() and orig_sz.width() > 0 and orig_sz.height() > 0:
+                            target_sz = orig_sz.scaled(
+                                QSize(thumb_rect.width() * 2, thumb_rect.height() * 2),
+                                Qt.AspectRatioMode.KeepAspectRatio,
+                            )
+                            reader.setScaledSize(target_sz)
+                        b_img = reader.read()
+                    except OSError:
+                        b_img = QImage()
                     if not b_img.isNull():
                         scaled = b_img.scaled(
                             thumb_rect.width(),
@@ -202,7 +206,7 @@ def render_collection_share_card(
                 parts.append(f"Tier {perf.tier}")
             if perf.user_rating > 0:
                 parts.append(f"★ {perf.user_rating:.1f}/10")
-            elif perf.metrics.fragrantica_rating is not None:
+            elif perf.metrics.fragrantica_rating:
                 parts.append(f"Fragrantica {perf.metrics.fragrantica_rating:.2f}/5")
             if perf.accords:
                 parts.append(" · ".join(a.name for a in perf.accords[:4]))

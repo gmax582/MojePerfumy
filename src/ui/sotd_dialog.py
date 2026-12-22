@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -30,8 +34,24 @@ from src.ui.filter_options import (
     TIME_OF_DAY_FILTER_OPTIONS,
     populate_combo_options,
 )
+from src.ui.layering_dialog import is_full_bottle_candidate
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import PixmapCache, clear_layout_widgets, set_plain_text_format
+from src.ui.widgets import PixmapCache, clear_layout_widgets, escape_qt_mnemonic, set_plain_text_format, show_plain_message
+
+
+class _WeatherFetchThread(QThread):
+    """Nieblokujący wątek pobierający pogodę z Open-Meteo dla miasta."""
+
+    weatherLoaded = Signal(object)
+
+    def __init__(self, city: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._city = city
+
+    def run(self) -> None:
+        from src.weather_service import fetch_weather_for_city  # noqa: PLC0415
+
+        self.weatherLoaded.emit(fetch_weather_for_city(self._city))
 
 
 class SotdDialog(QDialog):
@@ -43,21 +63,28 @@ class SotdDialog(QDialog):
         owned_perfumes: Sequence[Perfume],
         *,
         arena_stats_by_id: dict[int, PerfumeRatingStats] | None = None,
+        on_jump_perfume: Callable[[int], None] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("✨ Co dziś nałożyć? — Doradca Dnia (SOTD)")
-        self.resize(680, 520)
+        self.resize(700, 560)
         self._db = db
         self._perfumes = list(owned_perfumes)
         self._arena_stats = arena_stats_by_id or {}
+        self._on_jump_perfume = on_jump_perfume
         self._palette = palette
         self._wear_summary = db.get_wear_analytics()
         self.selected_worn_id: int | None = None
         self.jump_to_perfume_id: int | None = None
         self.layering_perfume: Perfume | None = None
-        self._dismissed_ids: set[int] = set()
+        self._dismissed_ids: set[int] = self._load_today_dismissed_ids()
+        self._dismissed_stack: list[int] = []
+        self._reroll_avoid_ids: set[int] = set()
+        self._last_shown_ids: list[int] = []
+        self._current_weather: object | None = None
+        self._weather_thread: _WeatherFetchThread | None = None
 
         self._tag_debounce = QTimer(self)
         self._tag_debounce.setSingleShot(True)
@@ -69,7 +96,50 @@ class SotdDialog(QDialog):
 
     def done(self, result: int) -> None:
         self._tag_debounce.stop()
+        if self._weather_thread is not None and self._weather_thread.isRunning():
+            self._weather_thread.wait(2500)
         super().done(result)
+
+    def _skip_days_setting_key(self) -> str:
+        pid = self._db.active_profile_id
+        return f"sotd_skip_days_p{int(pid)}" if pid is not None else "sotd_skip_days"
+
+    def _full_bottles_setting_key(self) -> str:
+        pid = self._db.active_profile_id
+        return f"sotd_full_bottles_p{int(pid)}" if pid is not None else "sotd_full_bottles"
+
+    def _dismissed_setting_key(self) -> str:
+        pid = self._db.active_profile_id
+        return f"sotd_dismissed_p{int(pid)}" if pid is not None else "sotd_dismissed"
+
+    def _load_today_dismissed_ids(self) -> set[int]:
+        import json  # noqa: PLC0415
+
+        today_iso = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
+        raw = self._db.get_setting(self._dismissed_setting_key(), "").strip()
+        if not raw:
+            return set()
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("date") == today_iso and isinstance(data.get("ids"), list):
+                return {int(x) for x in data["ids"] if isinstance(x, int)}
+        except (ValueError, TypeError):
+            pass
+        return set()
+
+    def _save_today_dismissed_ids(self) -> None:
+        import json  # noqa: PLC0415
+
+        today_iso = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(
+                self._dismissed_setting_key(),
+                json.dumps({"date": today_iso, "ids": sorted(self._dismissed_ids)}),
+            )
+
+    def _on_reroll_clicked(self) -> None:
+        self._reroll_avoid_ids.update(self._last_shown_ids)
+        self._refresh_recommendations(from_reroll=True)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -86,6 +156,20 @@ class SotdDialog(QDialog):
         sub.setWordWrap(True)
         root.addWidget(hdr)
         root.addWidget(sub)
+
+        today_iso = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
+        worn_today = [
+            p.display_title
+            for p in self._perfumes
+            if p.id is not None and (self._wear_summary.last_worn_at.get(int(p.id), "") or "")[:10] == today_iso
+        ]
+        if worn_today:
+            today_banner = set_plain_text_format(QLabel(f"🧴 Dziś już zalogowano: {', '.join(worn_today[:4])}"))
+            today_banner.setWordWrap(True)
+            today_banner.setStyleSheet(
+                f"font-size: 11.5px; font-weight: 600; color: {self._palette.success}; background: transparent;"
+            )
+            root.addWidget(today_banner)
 
         # Panel filtrów SOTD
         flt_card = QFrame()
@@ -121,21 +205,62 @@ class SotdDialog(QDialog):
         skip_lbl.setProperty("muted", True)
         self._skip_spin = QSpinBox()
         self._skip_spin.setRange(0, 60)
-        saved_skip = self._db.get_setting("sotd_skip_days", "5")
-        self._skip_spin.setValue(int(saved_skip) if saved_skip.isdigit() else 5)
+        saved_skip = self._db.get_setting(self._skip_days_setting_key(), "").strip()
+        if not saved_skip:
+            saved_skip = self._db.get_setting("sotd_skip_days", "5").strip()
+        self._skip_spin.setValue(int(saved_skip) if (saved_skip.isascii() and saved_skip.isdigit()) else 5)
         self._skip_spin.setSuffix(" dni")
         self._skip_spin.valueChanged.connect(self._on_skip_changed)
 
+        self._chk_full_bottles = QCheckBox("Tylko pełne flakony")
+        self._chk_full_bottles.setToolTip("Pomija odlewki, próbki, miniatury i małe objętości (≤ 10 ml) w propozycjach na dziś")
+        saved_fb = self._db.get_setting(self._full_bottles_setting_key(), "").strip()
+        self._chk_full_bottles.setChecked(saved_fb == "1")
+        self._chk_full_bottles.toggled.connect(self._on_full_bottles_changed)
+
+        self._top_k_combo = QComboBox()
+        for k in (3, 5, 10):
+            self._top_k_combo.addItem(f"Top {k}", k)
+        self._top_k_combo.currentIndexChanged.connect(self._refresh_recommendations)
+
         btn_reroll = QPushButton("🎲 Losuj")
-        btn_reroll.clicked.connect(self._refresh_recommendations)
+        btn_reroll.clicked.connect(self._on_reroll_clicked)
 
         fl.addWidget(self._season_combo)
         fl.addWidget(self._time_combo)
         fl.addWidget(self._tag_edit, 1)
+        fl.addWidget(self._chk_full_bottles)
+        fl.addWidget(self._top_k_combo)
         fl.addWidget(skip_lbl)
         fl.addWidget(self._skip_spin)
         fl.addWidget(btn_reroll)
         root.addWidget(flt_card)
+
+        # Opcjonalny kontekst pogodowy Open-Meteo (domyślnie wyłączony — pobierany tylko na kliknięcie)
+        w_row = QHBoxLayout()
+        w_row.setSpacing(6)
+        pid_w = self._db.active_profile_id
+        self._weather_city_key = f"weather_city_p{int(pid_w)}" if pid_w is not None else "weather_city"
+        self._weather_city_edit = QLineEdit(self._db.get_setting(self._weather_city_key, ""))
+        self._weather_city_edit.setClearButtonEnabled(True)
+        self._weather_city_edit.setPlaceholderText("Miasto dla Open-Meteo (np. Warszawa)...")
+        self._weather_city_edit.setMaximumWidth(230)
+        self._weather_city_edit.returnPressed.connect(self._on_fetch_weather_async)
+        self._btn_weather = QPushButton("🌦 Pobierz pogodę")
+        self._btn_weather.setToolTip("Opcjonalnie pobiera bieżącą pogodę z Open-Meteo w tle i dostosowuje porę roku")
+        self._btn_weather.clicked.connect(self._on_fetch_weather_async)
+        self._weather_lbl = set_plain_text_format(QLabel(""))
+        self._weather_lbl.setWordWrap(True)
+        self._weather_lbl.setProperty("muted", True)
+        w_row.addWidget(self._weather_city_edit)
+        w_row.addWidget(self._btn_weather)
+        w_row.addWidget(self._weather_lbl, 1)
+        root.addLayout(w_row)
+
+        self._wear_note_edit = QLineEdit()
+        self._wear_note_edit.setClearButtonEnabled(True)
+        self._wear_note_edit.setPlaceholderText("Opcjonalna notatka przy „Zakładam dziś!” (np. 3 psiknięcia, biuro)...")
+        root.addWidget(self._wear_note_edit)
 
         # Klikalne chipy najpopularniejszych tagów z kolekcji użytkownika
         tag_counts: Counter[str] = Counter()
@@ -147,11 +272,11 @@ class SotdDialog(QDialog):
             chip_row = QHBoxLayout()
             chip_row.setSpacing(6)
             for tag_name, _cnt in tag_counts.most_common(6):
-                chip = QPushButton(f"#{tag_name}")
+                chip = QPushButton(f"#{escape_qt_mnemonic(tag_name)}")
                 chip.setProperty("variant", "chip")
                 chip.setCursor(Qt.CursorShape.PointingHandCursor)
                 chip.setStyleSheet("padding: 2px 8px; font-size: 11px;")
-                chip.clicked.connect(lambda _=False, tn=tag_name: self._tag_edit.setText(tn))
+                chip.clicked.connect(lambda _=False, tn=tag_name: self._on_tag_chip_clicked(tn))
                 chip_row.addWidget(chip)
             chip_row.addStretch()
             root.addLayout(chip_row)
@@ -169,28 +294,78 @@ class SotdDialog(QDialog):
         root.addWidget(scroll, 1)
 
         btns = QHBoxLayout()
-        btns.addStretch()
+        self._btn_undo_dismiss = QPushButton("↩ Cofnij odrzucenie")
+        self._btn_undo_dismiss.setProperty("variant", "chip")
+        self._btn_undo_dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_undo_dismiss.clicked.connect(self._on_undo_dismiss)
+        self._btn_undo_dismiss.hide()
+        self._btn_reset_dismissed = QPushButton("↺ Resetuj pominięte")
+        self._btn_reset_dismissed.setProperty("variant", "chip")
+        self._btn_reset_dismissed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_reset_dismissed.clicked.connect(self._on_reset_dismissed)
+        self._btn_reset_dismissed.hide()
+        self._pool_status_lbl = set_plain_text_format(QLabel(""))
+        self._pool_status_lbl.setProperty("muted", True)
+        btns.addWidget(self._btn_undo_dismiss)
+        btns.addWidget(self._btn_reset_dismissed)
+        btns.addWidget(self._pool_status_lbl, 1)
         btn_close = QPushButton("Zamknij")
         btn_close.clicked.connect(self.reject)
         btns.addWidget(btn_close)
         root.addLayout(btns)
 
-    def _refresh_recommendations(self) -> None:
+    def _refresh_recommendations(self, *, from_reroll: bool = False) -> None:
+        self._tag_debounce.stop()
         clear_layout_widgets(self._results_layout)
+        if not from_reroll:
+            self._reroll_avoid_ids.clear()
+        if hasattr(self, "_btn_reset_dismissed"):
+            if self._dismissed_ids:
+                self._btn_reset_dismissed.setText(f"↺ Resetuj pominięte ({len(self._dismissed_ids)})")
+                self._btn_reset_dismissed.show()
+            else:
+                self._btn_reset_dismissed.hide()
+        if hasattr(self, "_btn_undo_dismiss"):
+            self._btn_undo_dismiss.setVisible(bool(self._dismissed_stack))
+        if hasattr(self, "_pool_status_lbl"):
+            self._pool_status_lbl.setText("")
+        pool = self._perfumes
+        if hasattr(self, "_chk_full_bottles") and self._chk_full_bottles.isChecked():
+            pool = [p for p in pool if is_full_bottle_candidate(p)]
+        excluded = set(self._dismissed_ids) | set(self._reroll_avoid_ids)
+        top_k = int(self._top_k_combo.currentData() or 3) if hasattr(self, "_top_k_combo") else 3
         recs = recommend_sotd(
-            self._perfumes,
+            pool,
             season=str(self._season_combo.currentData() or ""),
             time_of_day=str(self._time_combo.currentData() or ""),
             tag=self._tag_edit.text().strip(),
             skip_recent_days=self._skip_spin.value(),
             last_worn_at=self._wear_summary.last_worn_at,
             arena_stats_by_id=self._arena_stats,
-            top_k=3,
-            excluded_ids=self._dismissed_ids,
+            top_k=top_k,
+            excluded_ids=excluded,
+            weather=self._current_weather,
         )
+        if not recs and self._reroll_avoid_ids:
+            self._reroll_avoid_ids.clear()
+            recs = recommend_sotd(
+                pool,
+                season=str(self._season_combo.currentData() or ""),
+                time_of_day=str(self._time_combo.currentData() or ""),
+                tag=self._tag_edit.text().strip(),
+                skip_recent_days=self._skip_spin.value(),
+                last_worn_at=self._wear_summary.last_worn_at,
+                arena_stats_by_id=self._arena_stats,
+                top_k=top_k,
+                excluded_ids=self._dismissed_ids,
+                weather=self._current_weather,
+            )
+            if recs and hasattr(self, "_pool_status_lbl"):
+                self._pool_status_lbl.setText("↻ Przejrzano całą pasującą pulę — zaczynam od nowa.")
+        self._last_shown_ids = [int(r.perfume.id) for r in recs if r.perfume.id is not None]
         if not recs:
             if not self._perfumes:
-                msg = "Dodaj co najmniej jeden perfum do Kolekcji, aby otrzymać propozycje."
+                msg = "Dodaj co najmniej jeden zapach do Kolekcji, aby otrzymać propozycje."
             elif self._dismissed_ids:
                 msg = (
                     f"Pominięto wszystkie pasujące propozycje ({len(self._dismissed_ids)}). "
@@ -249,7 +424,9 @@ class SotdDialog(QDialog):
                 f"font-size: 11.5px; font-weight: 600; color: {self._palette.accent}; background: transparent;"
             )
             accords_txt = ", ".join(a.name for a in p.accords[:4])
-            meta_lbl = set_plain_text_format(QLabel(accords_txt or p.brand or ""))
+            bottle_bits = [x for x in (p.item_kind, p.volume, f"{p.remaining_pct}%" if p.remaining_pct is not None else "") if x]
+            meta_parts = [x for x in (" · ".join(bottle_bits), accords_txt or p.brand) if x]
+            meta_lbl = set_plain_text_format(QLabel("  |  ".join(meta_parts)))
             meta_lbl.setWordWrap(True)
             meta_lbl.setProperty("muted", True)
             meta_lbl.setStyleSheet("font-size: 11px; background: transparent;")
@@ -265,7 +442,7 @@ class SotdDialog(QDialog):
             btn_wear.setProperty("variant", "primary")
             btn_wear.setEnabled(p.id is not None)
             if p.id is not None:
-                btn_wear.clicked.connect(lambda _=False, pid=int(p.id): self._on_wear_today(pid))
+                btn_wear.clicked.connect(lambda _=False, pid=int(p.id): self._on_wear_today(pid, confirm_duplicate=True))
             btn_show = QPushButton("👁 Pokaż")
             btn_show.setEnabled(p.id is not None)
             if p.id is not None:
@@ -291,26 +468,128 @@ class SotdDialog(QDialog):
         self._results_layout.addStretch()
 
     def _on_skip_changed(self, value: int) -> None:
-        self._db.set_setting("sotd_skip_days", str(int(value)))
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._skip_days_setting_key(), str(int(value)))
         self._refresh_recommendations()
 
+    def _on_full_bottles_changed(self, checked: bool) -> None:
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._full_bottles_setting_key(), "1" if checked else "0")
+        self._refresh_recommendations()
+
+    def _on_tag_chip_clicked(self, tag_name: str) -> None:
+        if self._tag_edit.text().strip().casefold() == tag_name.strip().casefold():
+            self._tag_edit.clear()
+        else:
+            self._tag_edit.setText(tag_name)
+
     def _on_dismiss(self, perfume_id: int) -> None:
-        self._dismissed_ids.add(perfume_id)
+        if perfume_id not in self._dismissed_ids:
+            self._dismissed_ids.add(perfume_id)
+            self._dismissed_stack.append(perfume_id)
+            self._save_today_dismissed_ids()
+        self._refresh_recommendations()
+
+    def _on_undo_dismiss(self) -> None:
+        if not self._dismissed_stack:
+            return
+        last_id = self._dismissed_stack.pop()
+        self._dismissed_ids.discard(last_id)
+        self._save_today_dismissed_ids()
         self._refresh_recommendations()
 
     def _on_reset_dismissed(self) -> None:
         self._dismissed_ids.clear()
+        self._dismissed_stack.clear()
+        self._save_today_dismissed_ids()
         self._refresh_recommendations()
 
     def _on_layering_for(self, perfume: Perfume) -> None:
         self.layering_perfume = perfume
         self.accept()
 
-    def _on_wear_today(self, perfume_id: int) -> None:
-        self._db.add_perfume_note(perfume_id, "Aplikacja — wybór dnia (SOTD)", entry_type="start")
+    def _apply_weather_result(self, weather: object | None) -> None:
+        if hasattr(self, "_btn_weather"):
+            self._btn_weather.setEnabled(True)
+            self._btn_weather.setText("🌦 Pobierz pogodę")
+        if weather is None:
+            self._weather_lbl.setText("Nie udało się pobrać pogody (brak sieci lub nieznane miasto).")
+            return
+        self._current_weather = weather
+        summary = weather.summary_text()  # type: ignore[attr-defined]
+        advice = weather.advisory_text() if hasattr(weather, "advisory_text") else ""
+        self._weather_lbl.setText(f"{summary}  |  {advice}" if advice else summary)
+        s_idx = self._season_combo.findData(weather.suggested_season())  # type: ignore[attr-defined]
+        if s_idx >= 0 and self._season_combo.currentIndex() != s_idx:
+            self._season_combo.setCurrentIndex(s_idx)
+        else:
+            self._refresh_recommendations()
+
+    def _on_fetch_weather_async(self) -> None:
+        city = self._weather_city_edit.text().strip()
+        if not city:
+            self._weather_lbl.setText("Wpisz nazwę miasta.")
+            return
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._weather_city_key, city)
+        if self._weather_thread is not None and self._weather_thread.isRunning():
+            return
+        self._btn_weather.setEnabled(False)
+        self._btn_weather.setText("Pobieram...")
+        self._weather_lbl.setText("Łączę z Open-Meteo...")
+        t = _WeatherFetchThread(city, self)
+        t.weatherLoaded.connect(self._apply_weather_result)
+        self._weather_thread = t
+        t.start()
+
+    def _on_fetch_weather(self) -> None:
+        from src.weather_service import fetch_weather_for_city  # noqa: PLC0415
+
+        city = self._weather_city_edit.text().strip()
+        if not city:
+            self._weather_lbl.setText("Wpisz nazwę miasta.")
+            return
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._weather_city_key, city)
+        self._apply_weather_result(fetch_weather_for_city(city))
+
+    def _on_wear_today(self, perfume_id: int, *, confirm_duplicate: bool = False) -> None:
+        today_iso = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
+        last_dt = (self._wear_summary.last_worn_at.get(perfume_id, "") or "")[:10]
+        if confirm_duplicate and last_dt == today_iso:
+            reply = show_plain_message(
+                self,
+                "Już zalogowano dzisiaj",
+                "Ten zapach był już dzisiaj zalogowany w Dzienniku. Zapisać kolejną aplikację?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        custom_note = self._wear_note_edit.text().strip() if hasattr(self, "_wear_note_edit") else ""
+        note_text = custom_note or "Aplikacja — wybór dnia (SOTD)"
+        try:
+            entry = self._db.add_perfume_note(perfume_id, note_text, entry_type="start")
+            if self._current_weather is not None and entry.id is not None:
+                w = self._current_weather
+                self._db.record_wear_weather(
+                    int(entry.id),
+                    float(w.temp_c),  # type: ignore[attr-defined]
+                    humidity_pct=w.humidity_pct,  # type: ignore[attr-defined]
+                    condition=w.condition,  # type: ignore[attr-defined]
+                    location_name=w.location_name,  # type: ignore[attr-defined]
+                )
+        except (sqlite3.Error, ValueError, RuntimeError, OSError) as exc:
+            show_plain_message(self, "Błąd zapisu", f"Nie udało się zapisać wpisu aplikacji:\n{exc}")
+            return
         self.selected_worn_id = perfume_id
         self.accept()
 
     def _on_jump_to(self, perfume_id: int) -> None:
+        if self._on_jump_perfume is not None:
+            self._on_jump_perfume(perfume_id)
+            self.accept()
+            return
         self.jump_to_perfume_id = perfume_id
         self.accept()

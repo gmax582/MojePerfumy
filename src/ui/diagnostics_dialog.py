@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication,
     QCheckBox,
     QDialog,
     QHBoxLayout,
@@ -20,12 +20,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.db_backup_mixin import cleanup_orphan_images_from_file, vacuum_database_file
 from src.logging_config import get_log_file_path
 from src.models import UserProfile
+from src.text_utils import pl_plural
+from src.ui.async_tasks import run_in_thread_pool
 from src.ui.widgets import set_plain_text_format
 
 if TYPE_CHECKING:
     from src.database import PerfumeDatabase
+
+_LOG_HDR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\[([A-Z]+)\]")
 
 
 def _fmt_size(num_bytes: int) -> str:
@@ -70,11 +75,20 @@ class DiagnosticsDialog(QDialog):
         shops_count: int = 0,
         db: PerfumeDatabase | None = None,
         reset_circuit_blocks_cb: Callable[[], int] | None = None,
+        get_circuit_blocks_cb: Callable[[], dict[str, tuple[float, str]]] | None = None,
+        protected_images_cb: Callable[[], set[str]] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._db = db
+        self._db_path = db_path
+        self._protected_images_cb = protected_images_cb
+        self._closed = False
+        self._maintenance_busy = False
+        self._maintenance_note = ""
         self._reset_circuit_cb = reset_circuit_blocks_cb
+        self._get_circuit_blocks_cb = get_circuit_blocks_cb
+        self._circuit_blocks = dict(circuit_blocks)
         self.setWindowTitle("Logi i diagnostyka — MojePerfumy")
         self.resize(780, 540)
 
@@ -120,7 +134,7 @@ class DiagnosticsDialog(QDialog):
         self._chk_warn_only.toggled.connect(self._reload_log_view)
         btn_refresh_log = QPushButton("🔄 Odśwież log")
         btn_refresh_log.setAutoDefault(False)
-        btn_refresh_log.clicked.connect(self._reload_log_view)
+        btn_refresh_log.clicked.connect(self._refresh_all)
         self._btn_copy_diag = QPushButton("📋 Kopiuj raport")
         self._btn_copy_diag.setAutoDefault(False)
         self._btn_copy_diag.clicked.connect(self._copy_diagnostic_report)
@@ -129,6 +143,14 @@ class DiagnosticsDialog(QDialog):
         log_bar.addWidget(btn_refresh_log)
         log_bar.addWidget(self._btn_copy_diag)
         vl.addLayout(log_bar)
+
+        if self._db is not None:
+            self._chk_confirm_delete = QCheckBox("Potwierdzaj usuwanie pojedynczego perfuma (klawisz Delete / przycisk Usuń)")
+            self._chk_confirm_delete.setChecked(self._db.get_setting("confirm_single_delete", "0") == "1")
+            self._chk_confirm_delete.toggled.connect(
+                lambda checked: self._db is not None and self._db.set_setting("confirm_single_delete", "1" if checked else "0")
+            )
+            vl.addWidget(self._chk_confirm_delete)
 
         self._viewer = QPlainTextEdit()
         self._viewer.setReadOnly(True)
@@ -139,7 +161,9 @@ class DiagnosticsDialog(QDialog):
         btns = QHBoxLayout()
         btn_folder = QPushButton("📂 Folder danych")
         btn_folder.setAutoDefault(False)
-        btn_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path.parent))))
+        btn_folder.clicked.connect(
+            lambda: log_path.parent.is_dir() and QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path.parent)))
+        )
         btns.addWidget(btn_folder)
 
         if self._reset_circuit_cb is not None:
@@ -175,18 +199,37 @@ class DiagnosticsDialog(QDialog):
         btns.addWidget(btn_close)
         vl.addLayout(btns)
 
-    def _reload_log_view(self) -> None:
-        import re  # noqa: PLC0415
+    def done(self, result: int) -> None:
+        self._closed = True
+        super().done(result)
 
+    def _format_circuit_blocks(self, blocks: dict[str, tuple[float, str]]) -> str:
+        if not blocks:
+            return "brak aktywnych blokad"
+        return "; ".join(f"{host}: {reason} (~{int(rem)}s)" for host, (rem, reason) in blocks.items())
+
+    def _refresh_circuit_label(self) -> None:
+        if self._get_circuit_blocks_cb is not None:
+            self._circuit_blocks = dict(self._get_circuit_blocks_cb())
+        self._info_lbl.setText(f"{self._info_base} | Circuit Breaker: {self._format_circuit_blocks(self._circuit_blocks)}")
+        if hasattr(self, "_btn_reset_cb"):
+            self._btn_reset_cb.setEnabled(bool(self._circuit_blocks))
+
+    def _refresh_all(self) -> None:
+        self._reload_log_view()
+        self._refresh_storage_label(self._maintenance_note if self._maintenance_busy else "")
+        self._refresh_circuit_label()
+
+    def _reload_log_view(self) -> None:
         raw = read_log_tail(self._log_path)
         if self._chk_warn_only.isChecked():
-            rec_hdr_re = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\[")
             kept: list[str] = []
             keep_current = False
             for ln in raw.splitlines():
-                if rec_hdr_re.match(ln):
-                    keep_current = any(lvl in ln for lvl in ("[WARNING]", "[ERROR]", "[CRITICAL]"))
-                elif not kept and any(lvl in ln for lvl in ("WARNING", "ERROR", "CRITICAL")):
+                m_hdr = _LOG_HDR_RE.match(ln)
+                if m_hdr is not None:
+                    keep_current = m_hdr.group(1) in ("WARNING", "ERROR", "CRITICAL")
+                elif not kept and any(lvl in ln for lvl in ("[WARNING]", "[ERROR]", "[CRITICAL]")):
                     keep_current = True
                 if keep_current:
                     kept.append(ln)
@@ -212,6 +255,7 @@ class DiagnosticsDialog(QDialog):
         if self._reset_circuit_cb is None:
             return
         cleared = self._reset_circuit_cb()
+        self._circuit_blocks = {}
         self._info_lbl.setText(f"{self._info_base} | Circuit Breaker: zresetowano ({cleared})")
         if hasattr(self, "_btn_reset_cb"):
             self._btn_reset_cb.setEnabled(False)
@@ -220,43 +264,102 @@ class DiagnosticsDialog(QDialog):
         if self._db is None:
             self._storage_lbl.hide()
             return
-        db_b, img_cnt, img_b = self._db.storage_stats()
-        txt = f"Dysk: baza {_fmt_size(db_b)} · miniatury flakonów: {img_cnt} szt. ({_fmt_size(img_b)})"
+        try:
+            db_b, img_cnt, img_b = self._db.storage_stats()
+            txt = f"Dysk: baza {_fmt_size(db_b)} · miniatury flakonów: {img_cnt} szt. ({_fmt_size(img_b)})"
+        except Exception as exc:  # noqa: BLE001 — bezpieczna granica slotu UI
+            txt = f"Dysk: błąd odczytu statystyk ({exc})"
         if note:
             txt += f"  —  {note}"
         self._storage_lbl.setText(txt)
         self._storage_lbl.show()
 
-    def _set_maintenance_busy(self, busy: bool) -> None:
+    def _set_maintenance_busy(self, busy: bool, note: str = "") -> None:
+        self._maintenance_busy = busy
+        self._maintenance_note = note if busy else ""
         if self._btn_clean_imgs is not None:
             self._btn_clean_imgs.setEnabled(not busy)
         if self._btn_vacuum is not None:
             self._btn_vacuum.setEnabled(not busy)
 
     def _on_cleanup_images(self) -> None:
-        if self._db is None:
+        if self._db is None or self._closed:
             return
-        self._set_maintenance_busy(True)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            removed = self._db.cleanup_orphan_images(min_age_seconds=60)
-            self._refresh_storage_label(f"✓ usunięto {removed} osieroconych zdjęć")
-        except Exception as exc:  # noqa: BLE001 — bezpieczna granica slotu UI
-            self._refresh_storage_label(f"⚠ Błąd czyszczenia zdjęć: {exc}")
-        finally:
-            QApplication.restoreOverrideCursor()
+        db_path = self._db.db_path
+        images_dir = self._db.images_dir
+        busy_note = "⏳ trwa wyszukiwanie osieroconych zdjęć…"
+        self._set_maintenance_busy(True, busy_note)
+        self._refresh_storage_label(busy_note)
+        protected = set(self._protected_images_cb()) if self._protected_images_cb is not None else set()
+        if str(db_path) == ":memory:":
+            try:
+                removed = self._db.cleanup_orphan_images(protected_names=protected, min_age_seconds=3600)
+                word = pl_plural(removed, "osierocone zdjęcie", "osierocone zdjęcia", "osieroconych zdjęć")
+                self._refresh_storage_label(f"✓ usunięto {removed} {word}")
+            except Exception as exc:  # noqa: BLE001 — bezpieczna granica slotu UI
+                self._refresh_storage_label(f"⚠ Błąd czyszczenia zdjęć: {exc}")
+            finally:
+                self._set_maintenance_busy(False)
+            return
+
+        def _on_ok(removed: object) -> None:
+            if self._closed:
+                return
+            cnt = int(removed)
+            word = pl_plural(cnt, "osierocone zdjęcie", "osierocone zdjęcia", "osieroconych zdjęć")
             self._set_maintenance_busy(False)
+            self._refresh_storage_label(f"✓ usunięto {cnt} {word}")
+
+        def _on_err(msg: str) -> None:
+            if self._closed:
+                return
+            self._set_maintenance_busy(False)
+            self._refresh_storage_label(f"⚠ Błąd czyszczenia zdjęć: {msg}")
+
+        run_in_thread_pool(
+            lambda: cleanup_orphan_images_from_file(
+                db_path,
+                images_dir,
+                protected_names=protected,
+                min_age_seconds=3600,
+            ),
+            on_success=_on_ok,
+            on_error=_on_err,
+            parent=self,
+        )
 
     def _on_vacuum_db(self) -> None:
-        if self._db is None:
+        if self._db is None or self._closed:
             return
-        self._set_maintenance_busy(True)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            self._db.vacuum_database()
-            self._refresh_storage_label("✓ zoptymalizowano bazę (VACUUM)")
-        except Exception as exc:  # noqa: BLE001
-            self._refresh_storage_label(f"⚠ błąd VACUUM: {exc}")
-        finally:
-            QApplication.restoreOverrideCursor()
+        db_path = self._db.db_path
+        busy_note = "⏳ trwa optymalizacja bazy (VACUUM)…"
+        self._set_maintenance_busy(True, busy_note)
+        self._refresh_storage_label(busy_note)
+        if str(db_path) == ":memory:":
+            try:
+                self._db.vacuum_database()
+                self._refresh_storage_label("✓ zoptymalizowano bazę (VACUUM)")
+            except Exception as exc:  # noqa: BLE001
+                self._refresh_storage_label(f"⚠ błąd VACUUM: {exc}")
+            finally:
+                self._set_maintenance_busy(False)
+            return
+
+        def _on_ok(_res: object) -> None:
+            if self._closed:
+                return
             self._set_maintenance_busy(False)
+            self._refresh_storage_label("✓ zoptymalizowano bazę (VACUUM)")
+
+        def _on_err(msg: str) -> None:
+            if self._closed:
+                return
+            self._set_maintenance_busy(False)
+            self._refresh_storage_label(f"⚠ błąd VACUUM: {msg}")
+
+        run_in_thread_pool(
+            lambda: vacuum_database_file(db_path),
+            on_success=_on_ok,
+            on_error=_on_err,
+            parent=self,
+        )

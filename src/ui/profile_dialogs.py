@@ -501,6 +501,15 @@ class ProfileEditorDialog(QDialog):
             self._new_pin_edit.setVisible(mode == "change")
             self._confirm_pin_edit.setVisible(mode == "change")
             self._hint_edit.setVisible(mode in ("keep", "change"))
+            if mode == "change":
+                self._hint_edit.setPlaceholderText("Nowa podpowiedź do nowego PIN-u (zostaw puste, by usunąć starą)...")
+                if self._profile and self._hint_edit.text() == (self._profile.pin_hint or ""):
+                    self._saved_pin_hint = self._hint_edit.text()
+                    self._hint_edit.clear()
+            else:
+                self._hint_edit.setPlaceholderText("Podpowiedź do PIN-u (opcjonalnie)...")
+                if mode == "keep" and hasattr(self, "_saved_pin_hint") and not self._hint_edit.text():
+                    self._hint_edit.setText(self._saved_pin_hint)
             self._chk_show_pin.setVisible(show_any_pin)
         else:
             enabled = self._chk_pin.isChecked()
@@ -516,6 +525,34 @@ class ProfileEditorDialog(QDialog):
     def _show_error(self, msg: str) -> None:
         self._err_lbl.setText(msg)
         self._err_lbl.show()
+
+    def _start_lockout_countdown(self, pid: int, rem: float) -> None:
+        from PySide6.QtCore import QTimer  # noqa: PLC0415
+
+        self._lockout_pid = pid
+        if not hasattr(self, "_lockout_timer"):
+            self._lockout_timer = QTimer(self)
+            self._lockout_timer.setInterval(500)
+            self._lockout_timer.timeout.connect(self._tick_lockout_countdown)
+        self._show_error(f"Zbyt wiele nieudanych prób PIN — odczekaj {max(1, math.ceil(rem))} s.")
+        self._lockout_timer.start()
+
+    def _tick_lockout_countdown(self) -> None:
+        pid = getattr(self, "_lockout_pid", None)
+        if pid is None:
+            self._lockout_timer.stop()
+            return
+        rem = self._db.pin_lockout_remaining(pid)
+        if rem <= 0.0:
+            self._lockout_timer.stop()
+            self._clear_error()
+            return
+        self._show_error(f"Zbyt wiele nieudanych prób PIN — odczekaj {max(1, math.ceil(rem))} s.")
+
+    def done(self, result: int) -> None:
+        if hasattr(self, "_lockout_timer") and self._lockout_timer.isActive():
+            self._lockout_timer.stop()
+        super().done(result)
 
     def _validate_new_pin_pair(self, empty_msg: str, mismatch_msg: str) -> str | None:
         cand = self._new_pin_edit.text()
@@ -543,12 +580,12 @@ class ProfileEditorDialog(QDialog):
                 return True, None, False, self._hint_edit.text()
             rem = self._db.pin_lockout_remaining(pid)
             if rem > 0.0:
-                self._show_error(f"Zbyt wiele nieudanych prób PIN — odczekaj {max(1, math.ceil(rem))} s.")
+                self._start_lockout_countdown(pid, rem)
                 return False, None, False, None
             if not self._db.verify_profile_pin(pid, self._current_pin_edit.text()):
                 rem_after = self._db.pin_lockout_remaining(pid)
                 if rem_after > 0.0:
-                    self._show_error(f"Nieprawidłowy obecny PIN — odczekaj {max(1, math.ceil(rem_after))} s.")
+                    self._start_lockout_countdown(pid, rem_after)
                 else:
                     self._show_error("Obecny PIN / hasło jest nieprawidłowe.")
                 return False, None, False, None
@@ -796,7 +833,17 @@ class ProfilePickerDialog(QDialog):
         super().resizeEvent(event)
         cols = self._calc_cols()
         if cols != self._last_cols and hasattr(self, "_grid_layout"):
-            self._reload_tiles()
+            self._relayout_tiles(cols)
+
+    def _relayout_tiles(self, cols: int) -> None:
+        tiles = getattr(self, "_tile_widgets", None)
+        if not tiles:
+            return
+        self._last_cols = cols
+        while self._grid_layout.count():
+            self._grid_layout.takeAt(0)
+        for idx, widget in enumerate(tiles):
+            self._grid_layout.addWidget(widget, idx // cols, idx % cols)
 
     def _reload_tiles(self) -> None:
         clear_layout_widgets(self._grid_layout)
@@ -805,6 +852,7 @@ class ProfilePickerDialog(QDialog):
         cols = self._calc_cols()
         self._last_cols = cols
 
+        self._tile_widgets: list[QWidget] = []
         idx = 0
         first_tile: ProfileTileCard | None = None
         for prof in profiles:
@@ -818,6 +866,7 @@ class ProfilePickerDialog(QDialog):
             tile.editRequested.connect(self._on_edit_profile)
             tile.deleteRequested.connect(self._on_delete_profile)
             self._grid_layout.addWidget(tile, idx // cols, idx % cols)
+            self._tile_widgets.append(tile)
             if first_tile is None:
                 first_tile = tile
             idx += 1
@@ -825,6 +874,7 @@ class ProfilePickerDialog(QDialog):
         add_tile = AddProfileTileCard(palette=self._palette)
         add_tile.clicked.connect(self._on_add_profile)
         self._grid_layout.addWidget(add_tile, idx // cols, idx % cols)
+        self._tile_widgets.append(add_tile)
         if first_tile is not None:
             first_tile.setFocus()
 

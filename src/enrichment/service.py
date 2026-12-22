@@ -7,7 +7,7 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -251,8 +251,11 @@ class PerfumeEnricher:
         res_step = _FragranticaStepResult()
         if manual_source == "fragrantica":
             res_step.frag_url = normalized_manual
+            if not is_same_fn(res_step.frag_url):
+                res_step.should_clear_after_valid_fetch = True
         elif not force_search and (existing_frag_url or existing_frag_en_url):
-            res_step.frag_url = existing_frag_url or existing_frag_en_url
+            pl_open = bool(existing_frag_url) and self.http.breaker.is_open("fragrantica.pl")[0]
+            res_step.frag_url = (existing_frag_en_url or existing_frag_url) if pl_open else (existing_frag_url or existing_frag_en_url)
         else:
             notify(f"Szukam w Fragrantica: {query}...")
             frag_cands = self.search_fragrantica_candidates(
@@ -296,6 +299,21 @@ class PerfumeEnricher:
 
         if _is_fragrantica_pl(res_step.frag_url):
             fdata, reason, blocked_reason, net_err = _try_fetch(res_step.frag_url)
+            if fdata is None and not self.http.is_cancelled:
+                from src.enrichment.fragrantica import to_fragrantica_com_url  # noqa: PLC0415
+
+                en_fallback = existing_frag_en_url or to_fragrantica_com_url(res_step.frag_url)
+                if en_fallback and not self.http.breaker.is_open("fragrantica.com")[0]:
+                    en_data, en_reason, en_blocked, en_err = _try_fetch(en_fallback)
+                    if en_data is not None:
+                        fdata = en_data
+                        actual_url = en_fallback
+                        reason = ""
+                        blocked_reason = ""
+                        net_err = ""
+                        fdata.setdefault("fragrantica_url", res_step.frag_url)
+                    elif not reason:
+                        reason, blocked_reason, net_err = en_reason, en_blocked, en_err
         else:
             pl_candidate = to_fragrantica_pl_url(res_step.frag_url)
             pl_breaker_open, _pl_reason = self.http.breaker.is_open("fragrantica.pl")
@@ -336,14 +354,32 @@ class PerfumeEnricher:
         sources: list[str],
         fetched_now: list[str],
         outcome: EnrichmentOutcome,
+        preserve_parfumo: bool = False,
+        preserve_perfumehub: bool = False,
     ) -> None:
         if not step.frag_url:
             return
         if step.data is not None:
             if step.should_clear_after_valid_fetch:
+                custom_cover = perfume.image_local_path if is_custom_cover_path(perfume.image_local_path) else ""
                 perfume.clear_fragrantica_fields()
+                if custom_cover:
+                    perfume.image_local_path = custom_cover
                 perfume.concentration = ""
+                reset_other: list[str] = []
+                if not preserve_parfumo and (perfume.parfumo_url or perfume.metrics.has_parfumo_metrics()):
+                    perfume.clear_parfumo_fields()
+                    sources[:] = [s for s in sources if s != "Parfumo"]
+                    reset_other.append("Parfumo")
+                if not preserve_perfumehub and (perfume.perfumehub_url or perfume.metrics.perfumehub_price_pln is not None or perfume.metrics.perfumehub_price_per_100ml is not None):
+                    perfume.clear_perfumehub_fields()
+                    sources[:] = [s for s in sources if s != "PerfumeHub"]
+                    reset_other.append("PerfumeHub")
                 sources[:] = [s for s in sources if not s.startswith("Fragrantica") and s != "Scento API"]
+                if reset_other:
+                    outcome.warnings.append(
+                        f"Zmieniono zapach Fragrantica — zresetowano powiązane dane: {', '.join(reset_other)} (pobierz je ponownie dla nowego zapachu)."
+                    )
             self._apply_fragrantica_data(perfume, step.data)
             is_pl_result = _is_fragrantica_pl(step.actual_url)
             src_lbl = "Fragrantica.pl" if is_pl_result else "Fragrantica.com"
@@ -413,11 +449,12 @@ class PerfumeEnricher:
             if is_valid_parfumo_page(pdata, pres.text):
                 step.data = pdata
                 return step
-            self.http.breaker.record_transient_failure(
-                step.parfumo_url,
-                "strona blokady / brak danych oceny",
-                status_code=200,
-            )
+            if not step.explicit:
+                self.http.breaker.record_transient_failure(
+                    step.parfumo_url,
+                    "strona blokady / brak danych oceny",
+                    status_code=200,
+                )
             step.block_msg = "strona blokady / brak danych oceny"
             step.blocked_reason = step.block_msg
         else:
@@ -467,6 +504,7 @@ class PerfumeEnricher:
         notify: Callable[[str], None],
         block_reasons: list[str] | None = None,
         network_errors: list[str] | None = None,
+        prefer_verified_only: bool = False,
     ) -> None:
         notify("Uzupełniam rodzinę i charakter z Scento API...")
         sdata: ScentoData | None = None
@@ -490,7 +528,7 @@ class PerfumeEnricher:
                         block_reasons.append(sc_blocked)
                     if sc_err and network_errors is not None:
                         network_errors.append(sc_err)
-            if sdata is None and not url_failed and query and not self.http._is_cancelled():
+            if sdata is None and not url_failed and query and not self.http.is_cancelled:
                 verified_query = ""
                 if perfume.brand and perfume.official_name:
                     verified_query = (
@@ -498,7 +536,13 @@ class PerfumeEnricher:
                         if perfume.brand.lower() in perfume.official_name.lower()
                         else f"{perfume.brand} {perfume.official_name}"
                     )
-                sdata, sc_blocked, sc_err = fetch_scento_ex(self.http, query, fallback_query=verified_query)
+                if verified_query:
+                    primary_q = verified_query
+                    fb_q = "" if prefer_verified_only else (query if query.casefold() != verified_query.casefold() else "")
+                else:
+                    primary_q = query
+                    fb_q = ""
+                sdata, sc_blocked, sc_err = fetch_scento_ex(self.http, primary_q, fallback_query=fb_q)
                 if sc_blocked and block_reasons is not None:
                     block_reasons.append(sc_blocked)
                 if sc_err and network_errors is not None:
@@ -548,6 +592,8 @@ class PerfumeEnricher:
 
         notify("Pobieram ceny z PerfumeHub.pl...")
         res = self.http.get(step.ph_url, headers=DEFAULT_HEADERS, respect_breaker=not step.explicit)
+        if res.cancelled:
+            return step
         if res.ok and len(res.text) > 500:
             ph_data = parse_perfumehub_html(res.text, step.ph_url)
             if is_valid_perfumehub_page(ph_data):
@@ -609,10 +655,16 @@ class PerfumeEnricher:
         normalized_perfumehub_extra: str,
         force_search: bool,
         perfumehub_only: bool,
+        only_source: str | None = None,
         skip_existing_sources: bool,
     ) -> tuple[bool, bool, bool, bool]:
-        if perfumehub_only:
+        effective_only = "perfumehub" if perfumehub_only else (only_source or "").strip().lower()
+        if effective_only == "perfumehub":
             return False, False, False, True
+        if effective_only == "fragrantica":
+            return True, False, False, False
+        if effective_only == "parfumo":
+            return False, True, False, False
 
         run_fragrantica = manual_source not in ("parfumo", "scento", "perfumehub")
         run_parfumo = manual_source in (None, "parfumo") or bool(normalized_parfumo_extra)
@@ -622,7 +674,7 @@ class PerfumeEnricher:
             if (
                 run_fragrantica
                 and (perfume.fragrantica_url or perfume.fragrantica_en_url)
-                and any(s.startswith("Fragrantica") for s in sources)
+                and any(s.casefold().startswith("fragrantica") for s in sources)
             ):
                 run_fragrantica = False
             if (
@@ -652,16 +704,31 @@ class PerfumeEnricher:
         sources: list[str],
         fetched_now: list[str],
         perfumehub_only: bool,
+        only_source: str | None = None,
         skip_existing_sources: bool,
         attempted_any: bool,
         block_reasons: list[str],
         network_errors: list[str],
     ) -> EnrichmentOutcome:
         perfume.enrichment_sources = sources
-        if perfumehub_only:
-            if "PerfumeHub" in fetched_now:
+        effective_only = "perfumehub" if perfumehub_only else (only_source or "").strip().lower()
+        if effective_only in ("perfumehub", "fragrantica", "parfumo"):
+            if effective_only == "perfumehub":
+                got_source = "PerfumeHub" in fetched_now
+                portal_label = "PerfumeHub.pl"
+                not_found_msg = "Nie znaleziono cen na PerfumeHub.pl"
+            elif effective_only == "fragrantica":
+                got_source = any(s.startswith("Fragrantica") for s in fetched_now)
+                portal_label = "Fragrantica"
+                not_found_msg = "Nie znaleziono zapachu na Fragrantica"
+            else:
+                got_source = "Parfumo" in fetched_now
+                portal_label = "Parfumo"
+                not_found_msg = "Nie znaleziono zapachu na Parfumo"
+
+            if got_source:
                 if perfume.enrichment_status in ("", "pending", "fetching", "not_found", "error"):
-                    perfume.enrichment_status = "done"
+                    perfume.enrichment_status = "done" if sources else "partial"
                 perfume.enrichment_error = "; ".join(outcome.warnings)
                 outcome.success = True
             else:
@@ -672,11 +739,11 @@ class PerfumeEnricher:
                 if outcome.warnings:
                     perfume.enrichment_error = "; ".join(outcome.warnings)
                 elif block_reasons:
-                    perfume.enrichment_error = f"PerfumeHub zablokował zapytanie: {block_reasons[0]}"
+                    perfume.enrichment_error = f"{portal_label} zablokował zapytanie: {block_reasons[0]}"
                 elif network_errors:
-                    perfume.enrichment_error = f"Błąd połączenia z PerfumeHub.pl: {network_errors[0]}"
+                    perfume.enrichment_error = f"Błąd połączenia z {portal_label}: {network_errors[0]}"
                 else:
-                    perfume.enrichment_error = "Nie znaleziono cen na PerfumeHub.pl"
+                    perfume.enrichment_error = not_found_msg
                 outcome.success = False
         elif sources:
             perfume.enrichment_status = "done"
@@ -734,6 +801,8 @@ class PerfumeEnricher:
             for key, fut in futs.items():
                 try:
                     step_results[key] = fut.result()
+                except CancelledError:
+                    continue
                 except Exception as exc:  # noqa: BLE001 — izolacja pojedynczego źródła
                     _log.warning("Błąd kroku wzbogacania '%s': %s", key, exc)
                     network_errors.append(str(exc))
@@ -781,6 +850,7 @@ class PerfumeEnricher:
         manual_perfumehub_url: str | None = None,
         force_search: bool = False,
         perfumehub_only: bool = False,
+        only_source: str | None = None,
         skip_existing_sources: bool = False,
         progress_cb: Callable[[str], None] | None = None,
     ) -> EnrichmentOutcome:
@@ -830,16 +900,12 @@ class PerfumeEnricher:
             normalized_perfumehub_extra=normalized_perfumehub_extra,
             force_search=force_search,
             perfumehub_only=perfumehub_only,
+            only_source=only_source,
             skip_existing_sources=skip_existing_sources,
         )
 
-        # Gdy użytkownik jawnie wskazał INNY zapach Fragrantica, wyczyść poprzednie pola zanim ruszy pobieranie
-        if run_fragrantica and manual_source == "fragrantica" and not self._is_same_fragrantica_perfume(
-            perfume, normalized_manual
-        ):
-            perfume.clear_fragrantica_fields()
-            perfume.concentration = ""
-            sources[:] = [s for s in sources if not s.startswith("Fragrantica") and s != "Scento API"]
+        # Czyszczenie pól dla ręcznej zmiany linku Fragrantica odbywa się dopiero w _commit_fragrantica_step
+        # po poprawnym pobraniu nowej strony (zapobiega utracie danych przy błędzie 403/429/timeout/anulowaniu).
 
         # Faza 1: niezależne domeny (Fragrantica, Parfumo, PerfumeHub) pobierane równolegle bez mutacji `perfume`
         frag_snap = (perfume.brand, perfume.parfumo_url, perfume.fragrantica_url, perfume.fragrantica_en_url)
@@ -913,7 +979,15 @@ class PerfumeEnricher:
                 block_reasons.append(frag_step.blocked_reason)
             if frag_step.network_error:
                 network_errors.append(frag_step.network_error)
-            self._commit_fragrantica_step(perfume, frag_step, sources=sources, fetched_now=fetched_now, outcome=outcome)
+            self._commit_fragrantica_step(
+                perfume,
+                frag_step,
+                sources=sources,
+                fetched_now=fetched_now,
+                outcome=outcome,
+                preserve_parfumo=bool(manual_parfumo_url),
+                preserve_perfumehub=bool(manual_perfumehub_url),
+            )
             brand_before_ph = perfume.brand
 
         if parf_step is not None:
@@ -930,7 +1004,10 @@ class PerfumeEnricher:
                 network_errors.append(ph_step.network_error)
             self._commit_perfumehub_step(perfume, ph_step, sources=sources, fetched_now=fetched_now, outcome=outcome)
 
-        if self.http._is_cancelled():
+        if self.http.is_cancelled:
+            perfume.enrichment_sources = sources
+            outcome.sources_used = sources
+            outcome.fetched_sources = fetched_now
             return outcome
 
         # Faza 2: Scento korzysta ze zweryfikowanej marki/nazwy z Fazy 1 (oraz własnego scento_url)
@@ -946,18 +1023,23 @@ class PerfumeEnricher:
                 notify=_notify,
                 block_reasons=block_reasons,
                 network_errors=network_errors,
+                prefer_verified_only=bool(frag_step is not None and frag_step.should_clear_after_valid_fetch),
             )
 
-        if self.http._is_cancelled():
+        if self.http.is_cancelled:
+            perfume.enrichment_sources = sources
+            outcome.sources_used = sources
+            outcome.fetched_sources = fetched_now
             return outcome
 
-        # Synergia: gdy Fragrantica wcześniej nie znalazła zapachu, a PerfumeHub ustalił markę -> szybki katalog marki (bez DDG/Bing)
+        # Synergia: gdy Fragrantica wcześniej nie znalazła zapachu (bez błędu sieci/blokady), a PerfumeHub ustalił markę -> szybki katalog marki
         if (
             run_fragrantica
             and manual_source is None
             and not (perfume.fragrantica_url or perfume.fragrantica_en_url)
             and perfume.brand
             and perfume.brand.casefold() != brand_before_ph.casefold()
+            and not (frag_step is not None and (frag_step.blocked_reason or frag_step.network_error))
         ):
             retry_step = self._fetch_fragrantica_step(
                 query=query,
@@ -972,16 +1054,23 @@ class PerfumeEnricher:
                 is_same_fn=_same_frag_fn,
                 notify=_notify,
             )
+            if retry_step.blocked_reason:
+                block_reasons.append(retry_step.blocked_reason)
+            if retry_step.network_error:
+                network_errors.append(retry_step.network_error)
             self._commit_fragrantica_step(
                 perfume, retry_step, sources=sources, fetched_now=fetched_now, outcome=outcome
             )
 
-        if self.http._is_cancelled():
+        if self.http.is_cancelled:
+            perfume.enrichment_sources = sources
+            outcome.sources_used = sources
+            outcome.fetched_sources = fetched_now
             return outcome
 
         self._maybe_download_image(
             perfume,
-            perfumehub_only=perfumehub_only,
+            perfumehub_only=perfumehub_only or only_source == "perfumehub",
             skip_existing_sources=skip_existing_sources,
             manual_source=manual_source,
             notify=_notify,
@@ -994,13 +1083,15 @@ class PerfumeEnricher:
             sources=sources,
             fetched_now=fetched_now,
             perfumehub_only=perfumehub_only,
+            only_source=only_source,
             skip_existing_sources=skip_existing_sources,
             attempted_any=attempted_any,
             block_reasons=block_reasons,
             network_errors=network_errors,
         )
 
-    def _apply_fragrantica_data(self, p: Perfume, d: FragranticaData) -> None:
+    @staticmethod
+    def _apply_fragrantica_data(p: Perfume, d: FragranticaData) -> None:
         if d.get("fragrantica_url"):
             p.fragrantica_url = d["fragrantica_url"]
         if d.get("fragrantica_en_url"):
@@ -1046,7 +1137,8 @@ class PerfumeEnricher:
         if vs.get("sillage_score_5") is not None:
             p.metrics.sillage_score_5 = vs["sillage_score_5"]
 
-    def _apply_parfumo_data(self, p: Perfume, d: ParfumoData) -> None:
+    @staticmethod
+    def _apply_parfumo_data(p: Perfume, d: ParfumoData) -> None:
         if d.get("parfumo_url"):
             p.parfumo_url = d["parfumo_url"]
         if d.get("concentration") and not p.concentration:
@@ -1063,7 +1155,8 @@ class PerfumeEnricher:
             if val is not None:
                 setattr(p.metrics, attr, val)
 
-    def _apply_scento_data(self, p: Perfume, d: ScentoData) -> None:
+    @staticmethod
+    def _apply_scento_data(p: Perfume, d: ScentoData) -> None:
         if d.get("scento_url"):
             p.scento_url = d["scento_url"]
         if d.get("brand") and not p.brand:

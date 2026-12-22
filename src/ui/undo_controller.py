@@ -17,24 +17,34 @@ class UndoController:
     def __init__(self) -> None:
         self.stack: list[dict[str, Any]] = []
         self.pre_sort_owned_order: list[int] | None = None
+        self.pre_sort_wishlist_order: list[int] | None = None
         self.last_deleted_snapshot: list[DeletedPerfumeSnapshot] | None = None
 
     def clear_all(self) -> None:
         self.stack.clear()
         self.pre_sort_owned_order = None
+        self.pre_sort_wishlist_order = None
         self.last_deleted_snapshot = None
 
-    def clear_sort_state(self) -> None:
-        self.pre_sort_owned_order = None
+    def clear_sort_state(self, list_type: str | None = None) -> None:
+        if list_type in (None, "owned"):
+            self.pre_sort_owned_order = None
+        if list_type in (None, "wishlist"):
+            self.pre_sort_wishlist_order = None
 
     def push(self, entry: dict[str, Any]) -> None:
         self.stack.append(entry)
         if len(self.stack) > MAX_UNDO_STACK:
             del self.stack[:-MAX_UNDO_STACK]
 
-    def pop_matching_auto_sort(self) -> None:
+    def pop_matching_auto_sort(self, list_type: str | None = None) -> None:
         for idx in range(len(self.stack) - 1, -1, -1):
-            if self.stack[idx].get("kind") == "reorder" and self.stack[idx].get("is_auto_sort"):
+            item = self.stack[idx]
+            if (
+                item.get("kind") == "reorder"
+                and item.get("is_auto_sort")
+                and (list_type is None or item.get("list_type") == list_type)
+            ):
                 self.stack.pop(idx)
                 break
 
@@ -49,6 +59,16 @@ class UndoController:
             self.last_deleted_snapshot = None
             return list(snaps)
         return None
+
+    def pop_exact_entry(self, entry: dict[str, Any]) -> bool:
+        """Usuwa dokładnie wskazany wpis ze stosu cofania (np. z przycisku Cofnij na konkretnym toascie)."""
+        for idx in range(len(self.stack) - 1, -1, -1):
+            if self.stack[idx] is entry:
+                self.stack.pop(idx)
+                if entry.get("kind") == "delete":
+                    self.last_deleted_snapshot = None
+                return True
+        return False
 
     @staticmethod
     def build_safe_order(prev_order: list[int], current_list: list[Perfume]) -> list[int]:
@@ -70,10 +90,13 @@ class UndoController:
         affected_lists: set[str] = {target_list} if target_list else set()
         restored_by_bucket: dict[tuple[str, int | None], list[tuple[int, int]]] = {}
         restored_count = 0
+        valid_shop_ids = {int(s.id) for s in db.list_shops() if s.id is not None}
         for pid, old_lt, old_sid, old_rank in prev_positions:
             if db.get_perfume(pid) is None:
                 continue
             bucket_sid = old_sid if old_lt == "shop" else None
+            if old_lt == "shop" and (bucket_sid is None or bucket_sid not in valid_shop_ids):
+                continue
             db.move_to_list(pid, old_lt, target_shop_id=bucket_sid)
             affected_lists.add(old_lt)
             restored_by_bucket.setdefault((old_lt, bucket_sid), []).append((old_rank, pid))

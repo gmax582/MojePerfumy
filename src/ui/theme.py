@@ -79,16 +79,16 @@ LIGHT_PALETTE = ThemePalette(
     text="#1C1F26",
     text_muted="#556070",
     accent="#946519",
-    accent_hover="#7D5413",
+    accent_hover="#6B470F",
     accent_text="#FFFFFF",
-    blue="#2563EB",
+    blue="#1D4ED8",
     success="#047857",
-    warning="#B45309",
-    danger="#DC2626",
-    purple="#7C3AED",
-    pink="#DB2777",
-    orange="#EA580C",
-    indigo="#4F46E5",
+    warning="#92400E",
+    danger="#B91C1C",
+    purple="#6D28D9",
+    pink="#BE185D",
+    orange="#C2410C",
+    indigo="#4338CA",
     progress_track="rgba(28, 31, 38, 0.10)",
     card_bg="#FFFFFF",
     card_selected="#FDF8EC",
@@ -316,7 +316,7 @@ def build_stylesheet(palette: ThemePalette) -> str:
     }}
     QPushButton[variant="danger"]:hover {{
         background-color: {p.danger};
-        color: #FFFFFF;
+        color: {"#11151F" if p.name == "dark" else "#FFFFFF"};
     }}
     QPushButton[variant="link"] {{
         background-color: {p.surface_alt};
@@ -431,6 +431,7 @@ def build_stylesheet(palette: ThemePalette) -> str:
         color: {p.text};
         border: 1px solid {p.border_strong};
         selection-background-color: {p.surface_hover};
+        selection-color: {p.text};
     }}
 
     /* Tables & Lists */
@@ -509,6 +510,10 @@ def build_stylesheet(palette: ThemePalette) -> str:
         margin-right: 4px;
         font-weight: 600;
     }}
+    QTabBar::tab:hover:!selected {{
+        background-color: {p.surface_hover};
+        color: {p.text};
+    }}
     QTabBar::tab:selected {{
         background-color: {p.surface};
         color: {p.accent};
@@ -576,7 +581,17 @@ def build_stylesheet(palette: ThemePalette) -> str:
         background: none;
     }}
 
-    /* Progress bar */
+    /* Tooltips */
+    QToolTip {{
+        background-color: {p.surface_alt};
+        color: {p.text};
+        border: 1px solid {p.border_strong};
+        border-radius: 6px;
+        padding: 5px 8px;
+        font-size: 12px;
+    }}
+
+    /* Progress bar — czytelny kontrast WCAG >= 4.5:1 w obu motywach */
     QProgressBar {{
         background-color: {p.surface_alt};
         border: 1px solid {p.border};
@@ -584,11 +599,11 @@ def build_stylesheet(palette: ThemePalette) -> str:
         text-align: center;
         color: {p.text};
         font-size: 11px;
-        font-weight: 600;
+        font-weight: 700;
         height: 16px;
     }}
     QProgressBar::chunk {{
-        background-color: {p.accent};
+        background-color: {'#7D5210' if p.name == 'dark' else '#E5B55C'};
         border-radius: 5px;
     }}
 
@@ -638,6 +653,33 @@ def build_stylesheet(palette: ThemePalette) -> str:
             stop:0 {p.accent_text}, stop:0.42 {p.accent_text},
             stop:0.48 {p.accent}, stop:1 {p.accent}
         );
+    }}
+
+    /* Disabled states for inputs & choices */
+    QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled,
+    QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QDateTimeEdit:disabled {{
+        color: {p.text_muted};
+        background-color: {p.surface_alt};
+        border-color: {p.border};
+    }}
+    QCheckBox:disabled, QRadioButton:disabled {{
+        color: {p.text_muted};
+    }}
+    QCheckBox::indicator:checked:disabled {{
+        background-color: {p.border_strong};
+        border-color: {p.border_strong};
+    }}
+    QRadioButton::indicator:checked:disabled {{
+        border-color: {p.border_strong};
+        background-color: {p.border_strong};
+    }}
+    QMenu::item:disabled {{
+        color: {p.text_muted};
+    }}
+    QPushButton[variant="ghost"]:disabled {{
+        background: transparent;
+        border: none;
+        color: {p.text_muted};
     }}
 
     /* Splitter */

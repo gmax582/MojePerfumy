@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from typing import TYPE_CHECKING
 
 from src.db_schema import utc_now_iso
 from src.models import DEFAULT_SHOP_NAME, Shop, sanitize_shop_name_fallback, validate_shop_name, validate_shop_notes
@@ -11,31 +12,21 @@ from src.models import DEFAULT_SHOP_NAME, Shop, sanitize_shop_name_fallback, val
 class ShopDatabaseMixin:
     """Metody bazy danych odpowiedzialne za CRUD sklepów i rozwiązywanie ich w transakcjach."""
 
-    _conn: sqlite3.Connection
+    if TYPE_CHECKING:
+        _conn: sqlite3.Connection
 
-    def _resolve_profile_id(self, profile_id: int | None = None) -> int:  # pragma: no cover - implementacja w PerfumeDatabase
-        raise NotImplementedError
-
-    def _shop_exists(self, shop_id: int, profile_id: int) -> bool:  # pragma: no cover
-        raise NotImplementedError
-
-    def get_setting(self, key: str, default: str = "") -> str:  # pragma: no cover
-        raise NotImplementedError
-
-    def set_setting(self, key: str, value: str) -> None:  # pragma: no cover
-        raise NotImplementedError
-
-    def clear_list(self, list_type: str, *, shop_id: int | None = None, profile_id: int | None = None) -> int:  # pragma: no cover
-        raise NotImplementedError
-
-    def cleanup_orphan_images(
-        self,
-        *,
-        min_age_seconds: float = 0.0,
-        protected_names: tuple[str, ...] = (),
-        only_names: list[str] | None = None,
-    ) -> int:  # pragma: no cover
-        raise NotImplementedError
+        def _resolve_profile_id(self, profile_id: int | None = None) -> int: ...
+        def _shop_exists(self, shop_id: int, profile_id: int) -> bool: ...
+        def get_setting(self, key: str, default: str = "") -> str: ...
+        def set_setting(self, key: str, value: str) -> None: ...
+        def clear_list(self, list_type: str, *, shop_id: int | None = None, profile_id: int | None = None) -> int: ...
+        def cleanup_orphan_images(
+            self,
+            *,
+            min_age_seconds: float = 0.0,
+            protected_names: tuple[str, ...] = (),
+            only_names: list[str] | None = None,
+        ) -> int: ...
 
     @staticmethod
     def _row_to_shop(row: sqlite3.Row) -> Shop:
@@ -48,6 +39,12 @@ class ShopDatabaseMixin:
             created_at=str(row["created_at"] or ""),
             updated_at=str(row["updated_at"] or ""),
             item_count=int(row["item_count"]) if "item_count" in keys else 0,
+            shipping_cost_pln=float(row["shipping_cost_pln"] or 0.0) if "shipping_cost_pln" in keys else 0.0,
+            free_shipping_threshold_pln=(
+                float(row["free_shipping_threshold_pln"])
+                if ("free_shipping_threshold_pln" in keys and row["free_shipping_threshold_pln"] is not None)
+                else None
+            ),
         )
 
     def _assert_unique_shop_name(
@@ -136,17 +133,26 @@ class ShopDatabaseMixin:
         name: str,
         *,
         notes: str = "",
+        shipping_cost_pln: float = 0.0,
+        free_shipping_threshold_pln: float | None = None,
         profile_id: int | None = None,
     ) -> Shop:
         pid = self._resolve_profile_id(profile_id)
         clean_name = validate_shop_name(name)
         clean_notes = validate_shop_notes(notes)
+        ship_cost = max(0.0, float(shipping_cost_pln or 0.0))
+        free_thr = (
+            max(0.0, float(free_shipping_threshold_pln))
+            if (free_shipping_threshold_pln is not None and free_shipping_threshold_pln > 0)
+            else None
+        )
         now = utc_now_iso()
         with self._conn:
             self._assert_unique_shop_name(clean_name, profile_id=pid)
             cur = self._conn.execute(
-                "INSERT INTO shops (profile_id, name, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (pid, clean_name, clean_notes, now, now),
+                "INSERT INTO shops (profile_id, name, notes, shipping_cost_pln, free_shipping_threshold_pln, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (pid, clean_name, clean_notes, round(ship_cost, 2), round(free_thr, 2) if free_thr is not None else None, now, now),
             )
             new_id = int(cur.lastrowid)
         created = self.get_shop(new_id, profile_id=pid)
@@ -181,6 +187,9 @@ class ShopDatabaseMixin:
         *,
         name: str | None = None,
         notes: str | None = None,
+        shipping_cost_pln: float | None = None,
+        free_shipping_threshold_pln: float | None = None,
+        update_free_threshold: bool = False,
         profile_id: int | None = None,
     ) -> Shop:
         pid = self._resolve_profile_id(profile_id)
@@ -200,6 +209,17 @@ class ShopDatabaseMixin:
             if clean_notes is not None:
                 fields.append("notes = ?")
                 values.append(clean_notes)
+            if shipping_cost_pln is not None:
+                fields.append("shipping_cost_pln = ?")
+                values.append(round(max(0.0, float(shipping_cost_pln)), 2))
+            if update_free_threshold or free_shipping_threshold_pln is not None:
+                thr_val = (
+                    round(max(0.0, float(free_shipping_threshold_pln)), 2)
+                    if (free_shipping_threshold_pln is not None and free_shipping_threshold_pln > 0)
+                    else None
+                )
+                fields.append("free_shipping_threshold_pln = ?")
+                values.append(thr_val)
             if len(fields) > 1:
                 values.extend([sid, pid])
                 self._conn.execute(
@@ -263,7 +283,7 @@ class ShopDatabaseMixin:
             return None
         if raw == "-1":
             return -1
-        if raw.isdigit():
+        if raw.isascii() and raw.isdigit():
             sid = int(raw)
             if self._shop_exists(sid, pid):
                 return sid

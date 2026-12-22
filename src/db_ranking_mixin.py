@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 from src.db_schema import iter_chunks, utc_now_iso
 from src.models import VALID_TIERS
@@ -14,13 +15,14 @@ from src.ranking_engine import VALID_SESSION_STATUSES, RankingSession, RankingSe
 class RankingDatabaseMixin:
     """Metody CRUD sesji Areny Testów, wykluczeń oraz zbiorczego zapisu tierów."""
 
-    _conn: sqlite3.Connection
+    if TYPE_CHECKING:
+        _conn: sqlite3.Connection
 
-    def _resolve_profile_id(self, profile_id: int | None = None) -> int: ...
+        def _resolve_profile_id(self, profile_id: int | None = None) -> int: ...
 
-    def get_setting(self, key: str, default: str = "") -> str: ...
+        def get_setting(self, key: str, default: str = "") -> str: ...
 
-    def set_setting(self, key: str, value: str) -> None: ...
+        def set_setting(self, key: str, value: str) -> None: ...
 
     def _validate_and_insert_session_items_in_tx(
         self,
@@ -250,7 +252,7 @@ class RankingDatabaseMixin:
         try:
             arr = json.loads(raw)
             if isinstance(arr, list):
-                return {int(x) for x in arr if isinstance(x, (int, str)) and str(x).isdigit()}
+                return {int(x) for x in arr if isinstance(x, (int, str)) and str(x).isascii() and str(x).isdigit()}
         except (json.JSONDecodeError, ValueError, TypeError):
             pass
         return set()

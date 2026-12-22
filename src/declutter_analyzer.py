@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from src.models import Perfume, effective_pln_price, parse_note_timestamp
+from src.models import Perfume, days_since_date, effective_pln_price, parse_price_pln, parse_volume_ml
 from src.ranking_engine import PerfumeRatingStats
 from src.similarity_checker import CollectionSimilarityIndex
 
@@ -32,24 +32,48 @@ class DeclutterReport:
     total_estimated_recovery_pln: float = 0.0
 
 
-def _estimate_recovery(p: Perfume) -> float | None:
-    base_pln = effective_pln_price(p)
+def estimate_perfume_value_pln(p: Perfume, *, include_remaining_pct: bool = True) -> float | None:
+    """Szacuje wartość flakonu/odlewki z bezpiecznym skalowaniem ceny PerfumeHub i uwzględnieniem zużycia."""
+    own_price = parse_price_pln(p.price)
+    own_vol = parse_volume_ml(p.volume)
+    is_decant = p.item_kind in ("Odlewka", "Próbka", "Miniatura")
+    if own_price is not None and own_price > 0:
+        base_pln: float | None = own_price
+    else:
+        m = p.metrics
+        ph_price = m.perfumehub_price_pln
+        ph_vol = float(m.perfumehub_volume_ml) if (m.perfumehub_volume_ml is not None and m.perfumehub_volume_ml > 0) else None
+        ph_best = m.perfumehub_best_per_100ml or m.perfumehub_price_per_100ml
+        if is_decant:
+            if ph_price is not None and ph_price > 0 and own_vol is not None and own_vol > 0 and ph_vol is not None and ph_vol > 0:
+                base_pln = float(ph_price) * (own_vol / ph_vol)
+            else:
+                base_pln = None
+        elif ph_vol is not None and ph_vol >= 15.0 and ph_price is not None and ph_price > 0:
+            base_pln = float(ph_price) * (own_vol / ph_vol) if (own_vol is not None and own_vol > 0) else float(ph_price)
+        elif ph_best is not None and ph_best > 0 and own_vol is not None and own_vol >= 15.0:
+            base_pln = float(ph_best) * (own_vol / 100.0)
+        else:
+            base_pln = effective_pln_price(p)
     if base_pln is None or base_pln <= 0:
         return None
-    pct = 100 if p.remaining_pct is None else max(0, min(100, int(p.remaining_pct)))
+    if not include_remaining_pct:
+        return round(base_pln, 2)
+    has_fractional_vol = "/" in (p.volume or "")
+    pct = 100 if (p.remaining_pct is None or has_fractional_vol) else max(0, min(100, int(p.remaining_pct)))
     if pct == 0:
         return 0.0
-    # Realistyczna wycena odsprzedaży (ok. 70% wartości rynkowej proporcjonalnie do pozostałego płynu)
-    return round(base_pln * (pct / 100.0) * 0.70, 0)
+    return round(base_pln * (pct / 100.0), 2)
 
 
-def _days_since_worn(iso_ts: str, now_dt: datetime) -> int | None:
-    dt = parse_note_timestamp(iso_ts)
-    if dt is None:
+def _estimate_recovery(p: Perfume) -> float | None:
+    val = estimate_perfume_value_pln(p, include_remaining_pct=True)
+    if val is None:
         return None
-    if dt.tzinfo is not None:
-        dt = dt.astimezone().replace(tzinfo=None)
-    return max(0, (now_dt.date() - dt.date()).days)
+    if val <= 0:
+        return 0.0
+    # Realistyczna wycena odsprzedaży (ok. 70% wartości rynkowej proporcjonalnie do pozostałego płynu)
+    return round(val * 0.70, 0)
 
 
 def analyze_collection_declutter(
@@ -97,36 +121,38 @@ def analyze_collection_declutter(
         # 1. Zdublowane DNA (wysokie podobieństwo >= 78% do wyżej ocenianego perfuma z kolekcji)
         hits = sim_idx.find_similar(p, min_score_pct=78, top_k=5)
         my_q = _quality_key(p)
-        for h in hits:
-            if _quality_key(h.owned_perfume) > my_q + 20.0:
-                redundant.append(
-                    DeclutterCandidate(
-                        perfume=p,
-                        category="redundant",
-                        reason=f"Zdublowane DNA ({h.score_pct}%) wobec wyżej cenionego: {h.owned_perfume.display_title}",
-                        estimated_recovery_pln=rec_pln,
-                        severity=float(h.score_pct),
-                    )
-                )
-                if rec_pln is not None:
-                    unique_recovery[pid] = rec_pln
-                break
-
-        # 2. Zapomniane (nienoszone >= forgotten_days lub nigdy nielogowane mimo posiadania)
-        ts = worn_map.get(pid)
-        days = _days_since_worn(ts, now_ref) if ts else None
-        if days is None:
-            forgotten.append(
+        better_hits = [h for h in hits if _quality_key(h.owned_perfume) > my_q + 20.0]
+        if better_hits:
+            best_hit = max(better_hits, key=lambda h: (h.score_pct, _quality_key(h.owned_perfume)))
+            redundant.append(
                 DeclutterCandidate(
                     perfume=p,
-                    category="forgotten",
-                    reason="Nigdy nieodnotowany w Dzienniku noszenia",
+                    category="redundant",
+                    reason=f"Zdublowane DNA ({best_hit.score_pct}%) wobec wyżej cenionego: {best_hit.owned_perfume.display_title}",
                     estimated_recovery_pln=rec_pln,
-                    severity=float(forgotten_days + 30),
+                    severity=float(best_hit.score_pct),
                 )
             )
             if rec_pln is not None:
                 unique_recovery[pid] = rec_pln
+
+        # 2. Zapomniane (nienoszone >= forgotten_days lub nigdy nielogowane mimo posiadania >= forgotten_days)
+        ts = worn_map.get(pid)
+        days = days_since_date(ts, now_ref) if ts else None
+        if days is None:
+            added_days = days_since_date(p.created_at, now_ref) if p.created_at else None
+            if added_days is None or added_days >= forgotten_days:
+                forgotten.append(
+                    DeclutterCandidate(
+                        perfume=p,
+                        category="forgotten",
+                        reason="Nigdy nieodnotowany w Dzienniku noszenia",
+                        estimated_recovery_pln=rec_pln,
+                        severity=float(forgotten_days + 10),
+                    )
+                )
+                if rec_pln is not None:
+                    unique_recovery[pid] = rec_pln
         elif days >= forgotten_days:
             forgotten.append(
                 DeclutterCandidate(
@@ -154,7 +180,9 @@ def analyze_collection_declutter(
             )
             if rec_pln is not None:
                 unique_recovery[pid] = rec_pln
-        elif p.tier == "D" or (0.0 < p.user_rating <= 4.5):
+        elif (p.tier == "D" or (0.0 < p.user_rating <= 4.5)) and not (
+            st is not None and st.sessions_count >= 2 and st.display_score >= 1500
+        ):
             if p.tier == "D" and p.user_rating > 0:
                 reason_txt = f"Tier D · ocena {p.user_rating:.1f}/10"
             elif p.tier == "D":

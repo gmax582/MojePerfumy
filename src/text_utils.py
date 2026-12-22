@@ -19,6 +19,11 @@ _LIGATURE_TABLE = str.maketrans(
         "ß": "ss",
         "đ": "d",
         "Đ": "D",
+        "ı": "i",
+        "ð": "d",
+        "Ð": "D",
+        "þ": "th",
+        "Þ": "TH",
     }
 )
 
@@ -110,15 +115,36 @@ def _build_multiword_token_prefixes() -> tuple[tuple[str, ...], ...]:
 MULTIWORD_BRAND_TOKEN_PREFIXES: tuple[tuple[str, ...], ...] = _build_multiword_token_prefixes()
 
 # Wspólne wzorce stężeń (silniejsze flankery jak Extrait / Elixir / Le Parfum mają wyższy priorytet niż ogólne EDP).
-CONCENTRATION_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\b(?:extrait\s+de\s+parfum|ekstrakt\s+perfum|extrait)\b", re.IGNORECASE), "Extrait de Parfum"),
-    (re.compile(r"\b(?:elixir)\b", re.IGNORECASE), "Elixir"),
-    (re.compile(r"\b(?:le\s+parfum|pure\s+parfum)\b", re.IGNORECASE), "Parfum"),
-    (re.compile(r"\b(?:eau\s+de\s+parfum|woda\s+perfumowana|edp)\b", re.IGNORECASE), "EDP"),
-    (re.compile(r"\b(?:eau\s+de\s+toilette|woda\s+toaletowa|edt)\b", re.IGNORECASE), "EDT"),
-    (re.compile(r"\b(?:eau\s+de\s+cologne|woda\s+kolońska|woda\s+kolonska|edc)\b", re.IGNORECASE), "EDC"),
-    (re.compile(r"\b(?:parfum)\b", re.IGNORECASE), "Parfum"),
+CONCENTRATION_RE_EXTRAIT = re.compile(
+    r"\b(?:extrait(?:\s+de\s+parfum)?|extract(?:\s+de\s+parfum)?|ekstrakt\s+perfum)\b",
+    re.IGNORECASE,
 )
+CONCENTRATION_RE_ELIXIR = re.compile(r"\b(?:elixir)\b", re.IGNORECASE)
+CONCENTRATION_RE_LE_PARFUM = re.compile(r"\b(?:le\s+parfum|pure\s+parfum)\b", re.IGNORECASE)
+CONCENTRATION_RE_EDP = re.compile(r"\b(?:eau\s+de\s+parfum|woda\s+perfumowana|edp)\b", re.IGNORECASE)
+CONCENTRATION_RE_EDT = re.compile(r"\b(?:eau\s+de\s+toilette|woda\s+toaletowa|edt)\b", re.IGNORECASE)
+CONCENTRATION_RE_EDC = re.compile(r"\b(?:eau\s+de\s+cologne|woda\s+kolońska|woda\s+kolonska|edc)\b", re.IGNORECASE)
+CONCENTRATION_RE_PARFUM = re.compile(r"\b(?:parfum)\b", re.IGNORECASE)
+
+CONCENTRATION_LABEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (CONCENTRATION_RE_EXTRAIT, "Extrait de Parfum"),
+    (CONCENTRATION_RE_ELIXIR, "Elixir"),
+    (CONCENTRATION_RE_LE_PARFUM, "Parfum"),
+    (CONCENTRATION_RE_EDP, "EDP"),
+    (CONCENTRATION_RE_EDT, "EDT"),
+    (CONCENTRATION_RE_EDC, "EDC"),
+    (CONCENTRATION_RE_PARFUM, "Parfum"),
+)
+
+
+def pl_plural(count: int, one: str, few: str, many: str) -> str:
+    """Polska odmiana rzeczownika (np. 1 sklep, 2 sklepy, 5 sklepów)."""
+    n = abs(int(count))
+    if n == 1:
+        return one
+    if 2 <= (n % 10) <= 4 and not (12 <= (n % 100) <= 14):
+        return few
+    return many
 
 
 def strip_diacritics(text: str) -> str:

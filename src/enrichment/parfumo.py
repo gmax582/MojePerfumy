@@ -213,8 +213,8 @@ def _collect_clean_parfumo_text(root) -> str:
     """Zbiera tekst z drzewa DOM Parfumo w jednym przejściu top-down, pomijając recenzje, komentarze i komentarze HTML."""
     from bs4 import Comment, Doctype, NavigableString, ProcessingInstruction, Tag  # noqa: PLC0415
 
-    ignored_tags = frozenset({"script", "style", "noscript"})
-    ignored_cls_tokens = ("review", "comment", "statement")
+    ignored_tags = frozenset({"script", "style", "noscript", "template"})
+    ignored_cls_tokens = frozenset({"review", "reviews", "comment", "comments", "statement", "statements", "modal"})
     parts: list[str] = []
     stack = [root]
     while stack:
@@ -230,7 +230,10 @@ def _collect_clean_parfumo_text(root) -> str:
             if (node.name or "").lower() in ignored_tags:
                 continue
             cls_list = node.get("class") or ()
-            if any(any(tok in str(c).lower() for tok in ignored_cls_tokens) for c in cls_list):
+            if any(str(c).lower() in ignored_cls_tokens for c in cls_list):
+                continue
+            node_id = str(node.get("id") or "").lower()
+            if node_id and "review" in node_id:
                 continue
             children = list(node.children)
             stack.extend(reversed(children))
@@ -242,7 +245,7 @@ def parse_parfumo_html(html: str, url: str) -> ParfumoData:
     soup = make_soup(html)
     # Do ekstrakcji procentów (Audience & Style) odfiltruj recenzje, komentarze oraz <script>/<style>
     style_root = soup.select_one("main, #main, .p_details_holder") or soup
-    page_text = _collect_clean_parfumo_text(style_root) or soup.get_text(" ", strip=True)
+    page_text = _collect_clean_parfumo_text(style_root)
 
     data: ParfumoData = {"parfumo_url": url}
     data.update(_parse_parfumo_ratings(soup, page_text))
@@ -251,8 +254,7 @@ def parse_parfumo_html(html: str, url: str) -> ParfumoData:
     if conc_el and (m_c := _CONC_PAT.search(conc_el.get_text(" ", strip=True))):
         data["concentration"] = m_c.group(1)
     if not data.get("concentration"):
-        main_el = soup.select_one("main, #main, .p_details_holder, h1")
-        search_area = main_el.get_text(" ", strip=True)[:4000] if main_el else page_text[:6000]
+        search_area = page_text[:6000]
         if m_c := _CONC_PAT.search(search_area):
             data["concentration"] = m_c.group(1)
 
@@ -321,15 +323,23 @@ def _extract_pct_for_labels(text: str, labels_regex: str) -> float | None:
     m_before = None
     before_val: float | None = None
     before_belongs_to_prev = False
+    fallback_before: tuple[object, float, bool] | None = None
     for cand in re_before.finditer(text):
         v = float(cand.group(1))
         if 0.0 <= v <= 100.0:
-            m_before = cand
-            before_val = v
             head_start = max(0, cand.start() - 32)
             head = text[head_start : cand.start() + (1 if cand.group(0)[:1].isspace() else 0)]
-            before_belongs_to_prev = bool(_PREV_STYLE_LABEL_RE.search(head))
+            belongs_prev = bool(_PREV_STYLE_LABEL_RE.search(head))
+            if belongs_prev:
+                if fallback_before is None:
+                    fallback_before = (cand, v, True)
+                continue
+            m_before = cand
+            before_val = v
+            before_belongs_to_prev = False
             break
+    if m_before is None and fallback_before is not None:
+        m_before, before_val, before_belongs_to_prev = fallback_before
 
     if after_val is not None and before_val is not None and m_before is not None and m_after is not None:
         # Gdy obie formy nakładają się na tę samą etykietę (np. „85% Maskulin 15% ...” lub „Classic 20% Modern 80%”),
@@ -367,7 +377,7 @@ def parse_parfumo_json_dict(obj: object) -> ParfumoData:
             isinstance(raw_v, (int, float))
             and not isinstance(raw_v, bool)
             and math.isfinite(raw_v)
-            and 0 <= int(raw_v) <= 10_000_000
+            and 0 <= float(raw_v) <= 10_000_000
         ):
             data[key] = int(raw_v)  # type: ignore[literal-required]
     for key in ("parfumo_masculine", "parfumo_modern"):
@@ -481,21 +491,74 @@ def parse_parfumo_text(raw_text: str) -> ParfumoData:
     return data
 
 
-def search_parfumo_candidates(http: HttpClient, query: str) -> list[CandidateLink]:
-    """Wyszukuje kandydatów w wyszukiwarce Parfumo (z automatycznym Circuit Breakerem)."""
-    res = http.get(
-        "https://www.parfumo.com/s_perfumes_x.php",
-        params={"in": 1, "filter": query},
-        headers=DEFAULT_HEADERS,
-    )
-    if not res.ok:
+_PARFUMO_HOUSE_NOISE_RE = re.compile(r"\b(?:perfumes|fragrances|cosmetics|beauty)\b", re.IGNORECASE)
+_PARFUMO_PARFUMS_NOISE_RE = re.compile(r"\bparfums\b", re.IGNORECASE)
+_PARFUMO_EXTRACT_RE = re.compile(r"\bextract\b", re.IGNORECASE)
+_PARFUMO_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+_PARFUMO_SEARCH_CONC_RE = re.compile(
+    r"\b(?:extrait\s+de\s+parfum|extract\s+de\s+parfum|eau\s+de\s+parfum|eau\s+de\s+toilette|"
+    r"eau\s+de\s+cologne|pure\s+parfum|extrait|extract|parfum|edp|edt|edc)\b",
+    re.IGNORECASE,
+)
+
+
+def build_parfumo_search_queries(query: str) -> list[str]:
+    """Buduje uporządkowaną listę zapytań do wyszukiwarki Parfumo (od najdokładniejszego do bezpiecznych fallbacków).
+
+    Parfumo wymaga wystąpienia WSZYSTKICH słów z parametru `filter=`, więc dopiski takie jak
+    'Perfumes' ('Riiffs Perfumes Noor'), angielskie 'Extract' ('Guerlain Vol de Nuit Extract'),
+    rocznik ('2024') czy stężenie ('EDP'/'Extrait') potrafią dać 0 wyników.
+    Każdy fallback zachowuje co najmniej 2 słowa i nigdy nie wycina nazw flankerów (Intense, Elixir, Noir itd.).
+    """
+    base = _WS_RE.sub(" ", (query or "").strip())
+    if not base:
         return []
 
-    soup = make_soup(res.text)
+    variants: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cand: str) -> None:
+        cleaned = _WS_RE.sub(" ", cand).strip(" -–—,:;")
+        if not cleaned:
+            return
+        if variants and len(cleaned.split()) < 2:
+            return
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            variants.append(cleaned)
+
+    # 1. Oryginalne zapytanie
+    _add(base)
+
+    # 2. Usunięcie angielskich sufiksów marek ('Perfumes', 'Fragrances'), rocznika oraz Extract -> Extrait
+    q_clean = _PARFUMO_HOUSE_NOISE_RE.sub(" ", base)
+    q_clean = _PARFUMO_EXTRACT_RE.sub("Extrait", q_clean)
+    q_clean_no_year = _PARFUMO_YEAR_RE.sub(" ", q_clean)
+    if len(q_clean_no_year.split()) >= 2:
+        q_clean = q_clean_no_year
+    _add(q_clean)
+
+    # 3. Bez stężenia w filtrze wyszukiwania (scoring nadal ocenia przeciwko pełnemu oryginalnemu zapytaniu!)
+    q_no_conc = _PARFUMO_SEARCH_CONC_RE.sub(" ", q_clean)
+    _add(q_no_conc)
+
+    # 4. Ostateczny fallback: usunięcie słowa 'Parfums' (np. gdy Fragrantica dopisała 'Parfums' do nazwy marki)
+    if _PARFUMO_PARFUMS_NOISE_RE.search(q_no_conc):
+        _add(_PARFUMO_PARFUMS_NOISE_RE.sub(" ", q_no_conc))
+
+    return variants
+
+
+def _parse_parfumo_search_cards(html: str, original_query: str) -> list[CandidateLink]:
+    soup = make_soup(html)
     candidates: dict[str, CandidateLink] = {}
     skip_segments = ("/tops/", "/trends", "/dupes", "/new", "/all", "/brands/")
 
-    for card in soup.select(".col, .p-box")[:25]:
+    card_els = soup.select(".p-boxes .p-box, #search_results .p-box, .p-box")
+    if not card_els:
+        card_els = soup.select("main .col, #main .col")
+    for card in card_els[:40]:
         perfume_link = None
         brand_name = ""
         perfume_name = ""
@@ -523,9 +586,40 @@ def search_parfumo_candidates(http: HttpClient, query: str) -> list[CandidateLin
                             brand_name = txt
                         break
         if perfume_link:
+            conc_badge = card.select_one(".label_a, .p_con")
+            conc_txt = conc_badge.get_text(" ", strip=True) if conc_badge else ""
             full_title = f"{brand_name} {perfume_name}".strip() or perfume_name or perfume_link
-            sc = _score_candidate(query, full_title, perfume_link)
+            if conc_txt and conc_txt.casefold() not in full_title.casefold():
+                full_title = f"{full_title} {conc_txt}".strip()
+            sc = _score_candidate(original_query, full_title, perfume_link)
             if sc > 0 and (perfume_link not in candidates or sc > candidates[perfume_link].score):
                 candidates[perfume_link] = CandidateLink(url=perfume_link, title=full_title, score=sc)
 
     return sorted(candidates.values(), key=lambda c: c.score, reverse=True)
+
+
+def search_parfumo_candidates(http: HttpClient, query: str) -> list[CandidateLink]:
+    """Wyszukuje kandydatów w wyszukiwarce Parfumo z bezpiecznymi zapytaniami fallback (z Circuit Breakerem)."""
+    queries = build_parfumo_search_queries(query)
+    if not queries:
+        return []
+
+    merged: dict[str, CandidateLink] = {}
+    for search_q in queries:
+        res = http.get(
+            "https://www.parfumo.com/s_perfumes_x.php",
+            params={"in": 1, "filter": search_q},
+            headers=DEFAULT_HEADERS,
+        )
+        if not res.ok:
+            if res.cancelled or http.breaker.is_open("parfumo.com")[0]:
+                break
+            continue
+        for cand in _parse_parfumo_search_cards(res.text, query):
+            prev = merged.get(cand.url)
+            if prev is None or cand.score > prev.score:
+                merged[cand.url] = cand
+        if merged and max(c.score for c in merged.values()) >= 0.45:
+            break
+
+    return sorted(merged.values(), key=lambda c: c.score, reverse=True)

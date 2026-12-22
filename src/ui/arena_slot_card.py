@@ -7,6 +7,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QPlainTextEdit,
     QPushButton,
@@ -30,6 +31,10 @@ class ArenaSlotCard(QFrame):
     rerollRequested = Signal(int)  # slot_index
     manualPickRequested = Signal(int)  # slot_index
     timelineNotesRequested = Signal(int)  # slot_index
+    removeSlotRequested = Signal(int)  # slot_index
+    spotLabelChanged = Signal(int, str)  # slot_index, new_label
+    excludeRequested = Signal(int)  # slot_index
+    jumpRequested = Signal(int)  # perfume_id
 
     def __init__(self, slot_index: int, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -57,6 +62,9 @@ class ArenaSlotCard(QFrame):
 
         self._spot_lbl = set_plain_text_format(QLabel(""))
         self._spot_lbl.setStyleSheet("font-size: 11.5px; font-weight: 700; background: transparent;")
+        self._spot_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._spot_lbl.setToolTip("Kliknij, aby zmienić opis strefy aplikacji (np. lewy nadgarstek, blotter)")
+        self._spot_lbl.mousePressEvent = self._on_spot_label_clicked  # type: ignore[method-assign]
         top.addWidget(self._spot_lbl, 1)
 
         self._reason_lbl = set_plain_text_format(QLabel(""))
@@ -89,10 +97,32 @@ class ArenaSlotCard(QFrame):
         )
         self._btn_timeline.clicked.connect(lambda: self.timelineNotesRequested.emit(self.slot_index))
 
+        self._btn_jump = QPushButton("👁")
+        self._btn_jump.setProperty("variant", "icon")
+        self._btn_jump.setFixedSize(28, 28)
+        self._btn_jump.setToolTip("Pokaż ten zapach w Kolekcji")
+        self._btn_jump.clicked.connect(self._on_jump_clicked)
+
+        self._btn_excl = QPushButton("🚫")
+        self._btn_excl.setProperty("variant", "icon")
+        self._btn_excl.setFixedSize(28, 28)
+        self._btn_excl.setToolTip("Wyklucz ten zapach z losowania w Arenie i wymień slot")
+        self._btn_excl.clicked.connect(lambda: self.excludeRequested.emit(self.slot_index))
+
+        self._btn_remove = QPushButton("✕")
+        self._btn_remove.setProperty("variant", "icon")
+        self._btn_remove.setFixedSize(28, 28)
+        self._btn_remove.setToolTip("Usuń ten slot z bieżącej grupy (min. 2 zapachy)")
+        self._btn_remove.clicked.connect(lambda: self.removeSlotRequested.emit(self.slot_index))
+        self._btn_remove.hide()
+
         top.addWidget(self._btn_timeline)
         top.addWidget(self._btn_pin)
         top.addWidget(self._btn_reroll)
         top.addWidget(self._btn_pick)
+        top.addWidget(self._btn_jump)
+        top.addWidget(self._btn_excl)
+        top.addWidget(self._btn_remove)
         root.addLayout(top)
 
         mid = QHBoxLayout()
@@ -213,11 +243,37 @@ class ArenaSlotCard(QFrame):
         for pl, btn in self._place_btns.items():
             btn.setVisible(pl <= self._group_size)
             btn.setChecked(self._place == pl)
+        self._btn_remove.setVisible(self._group_size > 2)
         self._apply_podium_border(self._place)
         self._refresh_visuals()
 
+    def _on_spot_label_clicked(self, _event) -> None:
+        text, ok = QInputDialog.getText(
+            self,
+            "Strefa aplikacji",
+            "Opis miejsca testu (np. Lewy nadgarstek, Blotter #1):",
+            text=self._spot_label,
+        )
+        if ok:
+            clean = text.strip()[:40]
+            self.set_spot_label(clean)
+            self.spotLabelChanged.emit(self.slot_index, clean)
+
+    def _on_jump_clicked(self) -> None:
+        pid = self.perfume_id()
+        if pid is not None and not self._blind_mode:
+            self.jumpRequested.emit(pid)
+
+    def set_spot_label(self, spot_label: str) -> None:
+        self._spot_label = spot_label
+        self._refresh_visuals()
+
     def set_today_notes_count(self, count: int) -> None:
-        self._btn_timeline.setText(f"🕒 Notatki ({count})" if count > 0 else "🕒 Notatki")
+        self._today_notes_count = int(count)
+        if getattr(self, "_blind_mode", False):
+            self._btn_timeline.setText("🕒 Notatki")
+        else:
+            self._btn_timeline.setText(f"🕒 Notatki ({count})" if count > 0 else "🕒 Notatki")
 
     def _apply_podium_border(self, place: int | None) -> None:
         podium_colors = {1: "#E5B55C", 2: "#94A3B8", 3: "#C27D46"}
@@ -241,7 +297,11 @@ class ArenaSlotCard(QFrame):
 
     def _refresh_visuals(self) -> None:
         code = SLOT_CODES[self.slot_index] if self.slot_index < len(SLOT_CODES) else str(self.slot_index + 1)
-        spot_txt = f"✋ {self._spot_label}" if self._spot_label else f"Slot {code}"
+        if self._spot_label:
+            icon = "📄" if "blotter" in self._spot_label.casefold() else "✋"
+            spot_txt = f"{icon} {self._spot_label}"
+        else:
+            spot_txt = f"Slot {code}"
         self._spot_lbl.setText(f"[{code}] {spot_txt}")
 
         if self._perfume is None:
@@ -262,7 +322,18 @@ class ArenaSlotCard(QFrame):
             self._meta_lbl.setText("Nazwa ukryta do czasu zatwierdzenia wyniku.")
             self._rating_lbl.setText("")
             self._reason_lbl.setText("🙈 Ukryty powód" if self._selection_reason else "")
+            self._btn_timeline.setText("🕒 Notatki")
+            self._btn_jump.setEnabled(False)
+            self._btn_excl.setEnabled(False)
+            self._btn_pick.setEnabled(False)
+            self._btn_reroll.setEnabled(False)
             return
+        self._btn_jump.setEnabled(True)
+        self._btn_excl.setEnabled(True)
+        self._btn_pick.setEnabled(True)
+        self._btn_reroll.setEnabled(True)
+        cnt = getattr(self, "_today_notes_count", 0)
+        self._btn_timeline.setText(f"🕒 Notatki ({cnt})" if cnt > 0 else "🕒 Notatki")
 
         self._reason_lbl.setText(self._selection_reason)
 

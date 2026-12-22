@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import threading
@@ -30,8 +31,7 @@ from src.enrichment.perfumehub import (
     PerfumeHubData,
     PerfumeHubVariant,
     _is_perfumehub_url,
-    _parse_variant_tiles,
-    parse_perfumehub_html,
+    is_valid_perfumehub_page,
     search_perfumehub_candidates,
 )
 from src.logging_config import get_logger
@@ -127,12 +127,15 @@ FRAGRANTICA_GROUPS: tuple[tuple[str, str], ...] = (
 
 _DEFAULT_POPULAR_GROUP_SLUGS: tuple[str, ...] = tuple(slug for slug, _label in FRAGRANTICA_GROUPS)
 
-_PH_GENDER_RE_FEMALE = re.compile(r"(?:dla[- ]kobiet|woman|women|femme)", re.IGNORECASE)
-_PH_GENDER_RE_MALE = re.compile(r"(?:dla[- ]m[eę][zż]czyzn|\bman\b|\bmen\b|homme)", re.IGNORECASE)
-_PH_GENDER_RE_UNISEX = re.compile(r"\bunisex\b", re.IGNORECASE)
+_PH_GENDER_RE_FEMALE = re.compile(r"(?:dla[- ]kobiet|\bwoman\b|\bwomen\b|\bfemme\b|\bdamsk\w*)", re.IGNORECASE)
+_PH_GENDER_RE_MALE = re.compile(r"(?:dla[- ]m[eę][zż]czyzn|\bman\b|\bmen\b|\bhomme\b|\bm[eę]sk\w*)", re.IGNORECASE)
+_PH_GENDER_RE_UNISEX = re.compile(
+    r"(?:\bunisex\b|dla[- ]kobiet[- ]i[- ]m[eę][zż]czyzn|kobiet\s+i\s+m[eę][zż]czyzn|women\s+and\s+men)",
+    re.IGNORECASE,
+)
 _PH_STRIP_SUFFIX_RE = re.compile(
     r"\b(?:woda\s+perfumowana|woda\s+toaletowa|woda\s+kolo[nń]ska|ekstrakt\s+perfum|perfumy|mgie[lł]ka|"
-    r"dla\s+kobiet|dla\s+m[eę][zż]czyzn|unisex|tester|zestaw|odlewka|pr[oó]bka)\b.*$",
+    r"dla\s+kobiet(?:\s+i\s+m[eę][zż]czyzn)?|dla\s+m[eę][zż]czyzn|unisex|tester|zestaw|odlewka|pr[oó]bka)\b.*$",
     re.IGNORECASE,
 )
 
@@ -315,12 +318,14 @@ def parse_perfumehub_decant_candidates(html: str) -> list[tuple[str, str, str]]:
         h5_txt = " ".join(h5.get_text(" ", strip=True).split()) if h5 else ""
         raw_title = alt_txt or h5_txt or unquote(safe_urlparse(href).path.strip("/")).replace("-", " ")
 
-        hint_src = f"{href} {raw_title}"
-        if _PH_GENDER_RE_UNISEX.search(hint_src):
+        hint_src = strip_diacritics(f"{unquote(href)} {raw_title}")
+        has_f = bool(_PH_GENDER_RE_FEMALE.search(hint_src))
+        has_m = bool(_PH_GENDER_RE_MALE.search(hint_src))
+        if _PH_GENDER_RE_UNISEX.search(hint_src) or (has_f and has_m):
             g_hint = "unisex"
-        elif _PH_GENDER_RE_FEMALE.search(hint_src):
+        elif has_f:
             g_hint = "female"
-        elif _PH_GENDER_RE_MALE.search(hint_src):
+        elif has_m:
             g_hint = "male"
         else:
             g_hint = ""
@@ -333,13 +338,10 @@ def parse_perfumehub_decant_candidates(html: str) -> list[tuple[str, str, str]]:
 
 
 def extract_perfumehub_all_variants(html: str, url: str = "") -> tuple[PerfumeHubData, list[PerfumeHubVariant]]:
-    """Parsuje stronę PerfumeHub.pl i zwraca (PerfumeHubData, pełna_lista_wariantów bez obcinania do 12)."""
-    data = parse_perfumehub_html(html, url)
-    if not html or not html.strip():
-        return data, []
-    soup = make_soup(html)
-    all_variants, _active = _parse_variant_tiles(soup)
-    return data, all_variants
+    """Parsuje stronę PerfumeHub.pl w jednym przejściu BeautifulSoup i zwraca (dane, pełna_lista_wariantów)."""
+    from src.enrichment.perfumehub import parse_perfumehub_html_with_variants  # noqa: PLC0415
+
+    return parse_perfumehub_html_with_variants(html, url)
 
 
 def resolve_gender_key(data: FragranticaData) -> tuple[str, str]:
@@ -347,16 +349,32 @@ def resolve_gender_key(data: FragranticaData) -> tuple[str, str]:
     vote_stats = data.get("vote_stats") or {}
     gender_votes = vote_stats.get("gender_votes") if isinstance(vote_stats, dict) else None
     if isinstance(gender_votes, dict) and gender_votes:
-        best_key = max(GENDER_KEYS, key=lambda k: float(gender_votes.get(k, 0.0) or 0.0))
-        if float(gender_votes.get(best_key, 0.0) or 0.0) > 0.0:
+        valid_votes: dict[str, float] = {}
+        for k in GENDER_KEYS:
+            try:
+                v = float(gender_votes.get(k, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(v) and v > 0.0:
+                valid_votes[k] = v
+        if valid_votes:
+            best_key = max(valid_votes, key=valid_votes.get)  # type: ignore[arg-type]
             return best_key, GENDER_LABELS[best_key]
 
     header_gender = strip_diacritics(str(data.get("gender") or "")).lower()
-    if "unisex" in header_gender or ("kobiet" in header_gender and "mezczyzn" in header_gender):
+    has_unisex_word = "unisex" in header_gender or (
+        ("kobiet" in header_gender and "mezczyzn" in header_gender)
+        or ("women" in header_gender and "men" in header_gender)
+    )
+    if has_unisex_word:
+        if "strone damska" in header_gender or "more female" in header_gender:
+            return "female_unisex", GENDER_LABELS["female_unisex"]
+        if "strone meska" in header_gender or "more male" in header_gender:
+            return "male_unisex", GENDER_LABELS["male_unisex"]
         return "unisex", GENDER_LABELS["unisex"]
     if "kobiet" in header_gender or "women" in header_gender or "damsk" in header_gender:
         return "female", GENDER_LABELS["female"]
-    if "mezczyzn" in header_gender or "men" in header_gender or "mesk" in header_gender:
+    if "mezczyzn" in header_gender or re.search(r"\bmen\b", header_gender) or "mesk" in header_gender:
         return "male", GENDER_LABELS["male"]
     return "", ""
 
@@ -368,7 +386,11 @@ def matches_fragrantica_criteria(data: FragranticaData, criteria: DiscoveryCrite
     `'rating'`, `'votes'`, `'gender'`, `'accords'`.
     """
     rating = data.get("fragrantica_rating")
-    if rating is None or float(rating) < criteria.min_rating:
+    try:
+        rating_f = float(rating) if rating is not None else math.nan
+    except (TypeError, ValueError):
+        rating_f = math.nan
+    if not math.isfinite(rating_f) or rating_f < criteria.min_rating:
         return False, "rating"
 
     votes = int(data.get("fragrantica_votes") or 0)
@@ -389,9 +411,7 @@ def matches_fragrantica_criteria(data: FragranticaData, criteria: DiscoveryCrite
         notes_obj = data.get("notes")
         notes_hay = ""
         if isinstance(notes_obj, PerfumeNotes):
-            notes_hay = strip_diacritics(
-                " ".join(notes_obj.top + notes_obj.middle + notes_obj.base)
-            ).lower()
+            notes_hay = strip_diacritics(" ".join(notes_obj.all_notes())).lower()
         hay = " ".join(accord_names) + " " + notes_hay
         keywords = [strip_diacritics(k).lower().strip() for k in criteria.accord_keywords if k.strip()]
         if keywords and not any(kw in hay for kw in keywords):
@@ -408,6 +428,8 @@ def filter_matching_decants(
     matched: list[PerfumeHubVariant] = []
     for var in variants:
         if var.kind != "odlewka":
+            continue
+        if not math.isfinite(var.volume_ml) or not math.isfinite(var.price_pln):
             continue
         if var.volume_ml + 1e-6 < criteria.min_decant_ml:
             continue
@@ -432,6 +454,8 @@ def filter_matching_bottles(
     max_p100 = criteria.max_price_per_100ml_pln
     for var in variants:
         if var.kind not in ("flakon", "tester", "wkład"):
+            continue
+        if not math.isfinite(var.volume_ml) or not math.isfinite(var.price_pln) or not math.isfinite(var.per_100ml):
             continue
         if var.volume_ml + 1e-6 < criteria.min_bottle_ml:
             continue
@@ -466,13 +490,20 @@ def _format_display_name(brand: str, official_name: str) -> str:
         return b
     b_norm = strip_diacritics(b).lower()
     n_norm = strip_diacritics(n).lower()
-    if n_norm.startswith(b_norm):
+    if n_norm.startswith(b_norm) and (len(n_norm) == len(b_norm) or not n_norm[len(b_norm)].isalnum()):
         return n
-    if n_norm.endswith(b_norm) and len(n) > len(b):
+    if (
+        n_norm.endswith(b_norm)
+        and len(n) == len(n_norm)
+        and len(b) == len(b_norm)
+        and len(n) > len(b)
+        and not n_norm[len(n_norm) - len(b_norm) - 1].isalnum()
+    ):
         trimmed = n[: len(n) - len(b)].strip(" -–|,")
         if trimmed:
             return f"{b} {trimmed}"
-    if b_norm in n_norm:
+    b_re = re.compile(rf"(?<![a-z0-9]){re.escape(b_norm)}(?![a-z0-9])")
+    if b_re.search(n_norm):
         return n
     return f"{b} {n}"
 
@@ -585,12 +616,6 @@ def build_perfume_from_discovery(result: DiscoveryResult, list_type: str = "wish
 # ------------------------------------------------------------------
 def _is_cancelled(cancel_event: threading.Event | None) -> bool:
     return cancel_event is not None and cancel_event.is_set()
-
-
-def _gentle_pace(http: HttpClient, cancel_event: threading.Event | None, lo: float = 0.0, hi: float = 0.0) -> bool:
-    """Sprawdza anulowanie; odstępy między zapytaniami zapewnia `_HostRateLimiter` bez dublowania opóźnień."""
-    _ = http, lo, hi
-    return not _is_cancelled(cancel_event)
 
 
 def _iter_fragrantica_pages(
@@ -779,7 +804,7 @@ def _check_perfumehub_by_name(
             decants, bottles, status = _evaluate_ph_variants(cached_vars, criteria)
             return cached_ph, decants, bottles, status, "", False, True
 
-    if not _gentle_pace(http, cancel_event, 0.12, 0.30):
+    if _is_cancelled(cancel_event):
         return None, [], [], "not_found", "", True, False
 
     cands = search_perfumehub_candidates(http, cleaned_q, fallback_queries=fallback_queries)
@@ -792,6 +817,8 @@ def _check_perfumehub_by_name(
 
     saw_decant = False
     saw_bottle = False
+    saw_price_100ml = False
+    saw_http_error = False
     last_status = "not_found"
     best_ph: PerfumeHubData | None = None
     best_vars: list[PerfumeHubVariant] = []
@@ -809,13 +836,19 @@ def _check_perfumehub_by_name(
         if not res.ok:
             if res.blocked_reason:
                 return None, [], [], "not_found", res.blocked_reason, False, False
+            saw_http_error = True
             continue
         ph_data, all_variants = extract_perfumehub_all_variants(res.text, cand.url)
+        if not is_valid_perfumehub_page(ph_data) and not all_variants:
+            saw_http_error = True
+            continue
         if best_ph is None or len(all_variants) > len(best_vars):
             best_ph = ph_data
             best_vars = all_variants
         decants, bottles, status = _evaluate_ph_variants(all_variants, criteria)
         last_status = status
+        if status == "price_100ml":
+            saw_price_100ml = True
         if decants:
             saw_decant = True
         if bottles:
@@ -825,18 +858,20 @@ def _check_perfumehub_by_name(
                 cache.put_perfumehub(cache_key, ph_data, all_variants)
             return ph_data, decants, bottles, "ok", "", False, False
 
-    if cache is not None:
+    if cache is not None and not saw_http_error:
         cache.put_perfumehub(cache_key, best_ph, best_vars)
+    if best_ph is None and saw_http_error:
+        return None, [], [], "fetch_error", "", False, False
     if criteria.require_decant and not saw_decant:
         return None, [], [], "no_decant", "", False, False
-    if last_status == "price_100ml":
+    if saw_price_100ml or last_status == "price_100ml":
         return None, [], [], "price_100ml", "", False, False
     if (criteria.require_bottle or _has_price_100ml_filter(criteria)) and not saw_bottle:
         return None, [], [], "no_bottle", "", False, False
     return None, [], [], "not_found", "", False, False
 
 
-_ALGOLIA_APP_ID_RE = re.compile(r'"algoliaAppId"\s*:\s*"([^"]+)"')
+_ALGOLIA_APP_ID_RE = re.compile(r'"algoliaAppId"\s*:\s*"([A-Za-z0-9-]+)"')
 _ALGOLIA_KEY_RE = re.compile(r"toAbby\s*=\s*['\"]([^'\"]+)['\"]")
 
 
@@ -892,7 +927,8 @@ def _algolia_hit_to_fragrantica_data(hit: dict[str, Any]) -> tuple[FragranticaDa
     )
     rating_raw = hit.get("rating")
     try:
-        rating_val: float | None = round(float(rating_raw), 2) if rating_raw is not None else None
+        parsed_rating = round(float(rating_raw), 2) if rating_raw is not None else None
+        rating_val: float | None = parsed_rating if (parsed_rating is not None and math.isfinite(parsed_rating)) else None
     except (TypeError, ValueError):
         rating_val = None
     try:
@@ -957,7 +993,13 @@ def _iter_fragrantica_search_pages(
         return
 
     facet_filters, base_numeric_filters = _build_algolia_filters(criteria)
+    if not re.fullmatch(r"[A-Za-z0-9-]+", app_id):
+        yield 0, 0, [], "Nieprawidłowy identyfikator algoliaAppId."
+        return
     algolia_url = f"https://{app_id.lower()}-dsn.algolia.net/1/indexes/fragrantica_perfumes/query"
+    if not (safe_urlparse(algolia_url).hostname or "").endswith(".algolia.net"):
+        yield 0, 0, [], "Nieprawidłowy host wyszukiwarki Fragrantica."
+        return
     algolia_headers = {
         "X-Algolia-Application-Id": app_id,
         "X-Algolia-API-Key": api_key,
@@ -1042,9 +1084,11 @@ def _iter_fragrantica_search_pages(
     global_page += 1
 
     rating_filters = [f for f in base_numeric_filters if not f.startswith("votes")]
-    for lo_v, hi_v in _algolia_vote_buckets(criteria.min_votes):
-        if _is_cancelled(cancel_event) or global_page >= max_pages:
+    bucket_stack: list[tuple[int, int | None]] = list(reversed(_algolia_vote_buckets(criteria.min_votes)))
+    while bucket_stack and global_page < max_pages:
+        if _is_cancelled(cancel_event):
             return
+        lo_v, hi_v = bucket_stack.pop()
         bucket_filters = list(rating_filters)
         if lo_v > 0:
             bucket_filters.append(f"votes>={lo_v}")
@@ -1052,6 +1096,7 @@ def _iter_fragrantica_search_pages(
             bucket_filters.append(f"votes<{hi_v}")
 
         b_page = 0
+        split_needed = False
         while global_page < max_pages:
             if _is_cancelled(cancel_event):
                 return
@@ -1061,6 +1106,14 @@ def _iter_fragrantica_search_pages(
                 return
             if not body:
                 break
+            if b_page == 0:
+                b_nb_hits = int(body.get("nbHits") or 0)
+                if b_nb_hits > 1000 and hi_v is not None and (hi_v - lo_v) > 1:
+                    mid = (lo_v + hi_v) // 2
+                    bucket_stack.append((lo_v, mid))
+                    bucket_stack.append((mid, hi_v))
+                    split_needed = True
+                    break
             b_nb_pages = int(body.get("nbPages") or 1)
             raw_b_hits = body.get("hits") or []
             if not raw_b_hits:
@@ -1072,6 +1125,543 @@ def _iter_fragrantica_search_pages(
             b_page += 1
             if b_page >= b_nb_pages:
                 break
+        if split_needed:
+            continue
+
+
+@dataclass
+class _DiscoveryCtx:
+    """Wspólny stan przebiegu wyszukiwania przekazywany do poszczególnych trybów Odkrywcy."""
+
+    http: HttpClient
+    criteria: DiscoveryCriteria
+    progress: DiscoveryProgress
+    results: list[DiscoveryResult]
+    existing_checker: Callable[[str, str], bool] | None
+    on_progress: Callable[[DiscoveryProgress], None] | None
+    on_match: Callable[[DiscoveryResult], None] | None
+    cancel_event: threading.Event | None
+    cache: DiscoveryCache | None
+    warning: str = ""
+
+    def emit_progress(self) -> None:
+        if self.on_progress is None:
+            return
+        p = self.progress
+        self.on_progress(
+            DiscoveryProgress(
+                checked=p.checked,
+                total_candidates=p.total_candidates,
+                matched=p.matched,
+                skipped_existing=p.skipped_existing,
+                rejected_not_on_ph=p.rejected_not_on_ph,
+                rejected_rating=p.rejected_rating,
+                rejected_votes=p.rejected_votes,
+                rejected_gender=p.rejected_gender,
+                rejected_accords=p.rejected_accords,
+                rejected_decant=p.rejected_decant,
+                rejected_bottle=p.rejected_bottle,
+                rejected_price_100ml=p.rejected_price_100ml,
+                rejected_fetch=p.rejected_fetch,
+                cache_hits=p.cache_hits,
+                current_item=p.current_item,
+                status_text=p.status_text,
+            )
+        )
+
+    def cancelled(self) -> bool:
+        return _is_cancelled(self.cancel_event)
+
+    def record_match(
+        self,
+        frag_data: dict,
+        ph_data: PerfumeHubData | None,
+        decants: list[PerfumeHubVariant],
+        bottles: list[PerfumeHubVariant],
+    ) -> None:
+        match_item = _build_discovery_result(frag_data, ph_data, decants, bottles)
+        self.results.append(match_item)
+        self.progress.matched = len(self.results)
+        if self.on_match is not None:
+            self.on_match(match_item)
+
+    def bump_ph_rejection(self, status: str) -> None:
+        if status == "not_found":
+            self.progress.rejected_not_on_ph += 1
+        elif status == "no_decant":
+            self.progress.rejected_decant += 1
+        elif status == "price_100ml":
+            self.progress.rejected_price_100ml += 1
+        elif status == "no_bottle":
+            self.progress.rejected_bottle += 1
+        elif status == "fetch_error":
+            self.progress.rejected_fetch += 1
+
+
+def _run_local_cache_mode(ctx: _DiscoveryCtx) -> DiscoverySummary:
+    if ctx.cache is None:
+        return DiscoverySummary(
+            results=[],
+            progress=DiscoveryProgress(status_text="Lokalny cache nie jest dostępny."),
+            warning="Lokalny cache nie jest dostępny.",
+        )
+    criteria = ctx.criteria
+    progress = ctx.progress
+    pairs = ctx.cache.iter_cached_pairs()
+    progress.total_candidates = len(pairs)
+    progress.status_text = f"Filtruję {len(pairs)} perfum z lokalnego cache (0 zapytań do sieci)..."
+    ctx.emit_progress()
+
+    need_ph_check = criteria.require_decant or criteria.require_bottle or _has_price_100ml_filter(criteria)
+    for frag_data, ph_data, all_variants in pairs:
+        if ctx.cancelled() or len(ctx.results) >= criteria.max_results:
+            break
+        disp = _format_display_name(
+            str(frag_data.get("brand") or ""),
+            str(frag_data.get("official_name") or ""),
+        )
+        progress.current_item = disp
+        progress.cache_hits += 1
+
+        if (
+            criteria.exclude_existing
+            and ctx.existing_checker is not None
+            and ctx.existing_checker(disp, str(frag_data.get("fragrantica_url") or ""))
+        ):
+            progress.checked += 1
+            progress.skipped_existing += 1
+            continue
+
+        ok_frag, reason = matches_fragrantica_criteria(frag_data, criteria)
+        if not ok_frag:
+            progress.checked += 1
+            _bump_rejection(progress, reason)
+            continue
+
+        decants: list[PerfumeHubVariant] = []
+        bottles: list[PerfumeHubVariant] = []
+        if need_ph_check:
+            if ph_data is None:
+                progress.checked += 1
+                progress.rejected_not_on_ph += 1
+                continue
+            decants, bottles, status = _evaluate_ph_variants(all_variants, criteria)
+            if status != "ok":
+                progress.checked += 1
+                ctx.bump_ph_rejection(status)
+                continue
+        elif ph_data is not None:
+            decants = filter_matching_decants(all_variants, criteria)
+            bottles = filter_matching_bottles(all_variants, criteria)
+
+        progress.checked += 1
+        ctx.record_match(frag_data, ph_data, decants, bottles)
+
+    if not pairs:
+        ctx.warning = "Lokalny cache jest jeszcze pusty — uruchom najpierw odkrywanie z Fragrantica lub PerfumeHub."
+    progress.status_text = (
+        f"Zakończono (cache) — znaleziono {len(ctx.results)} pasujących perfum (sprawdzono {progress.checked})."
+    )
+    ctx.emit_progress()
+    return DiscoverySummary(results=ctx.results, progress=progress, cancelled=ctx.cancelled(), warning=ctx.warning)
+
+
+def _run_fragrantica_search_mode(ctx: _DiscoveryCtx) -> None:
+    criteria = ctx.criteria
+    progress = ctx.progress
+    need_ph_check = criteria.require_decant or criteria.require_bottle or _has_price_100ml_filter(criteria)
+    budget = max(1, criteria.max_checked)
+    got_any_hit = False
+    frag_html_paused = False
+    need_accords = bool([k for k in criteria.accord_keywords if k.strip()])
+    unisex_all_selected = {"female_unisex", "unisex", "male_unisex"}.issubset(criteria.allowed_genders)
+
+    for page_idx, nb_hits, hits, page_warn in _iter_fragrantica_search_pages(ctx.http, criteria, ctx.cancel_event):
+        if page_warn:
+            ctx.warning = page_warn
+            break
+        if not hits:
+            break
+        got_any_hit = True
+        progress.total_candidates = min(budget, nb_hits) if nb_hits > 0 else budget
+        progress.status_text = (
+            f"Fragrantica /szukaj/ strona {page_idx + 1} (w bazie {nb_hits} perfum ≥ {criteria.min_rating:.2f}, "
+            f"≥ {criteria.min_votes} gł.) — sprawdzam PerfumeHub..."
+        )
+        ctx.emit_progress()
+
+        for hit in hits:
+            if ctx.cancelled() or len(ctx.results) >= criteria.max_results or progress.checked >= budget:
+                break
+            if not isinstance(hit, dict):
+                continue
+            frag_stub, clean_name, spol = _algolia_hit_to_fragrantica_data(hit)
+            frag_url = str(frag_stub.get("fragrantica_url") or "")
+            if not clean_name:
+                continue
+            progress.current_item = clean_name
+
+            if criteria.exclude_existing and ctx.existing_checker is not None and ctx.existing_checker(clean_name, frag_url):
+                progress.checked += 1
+                progress.skipped_existing += 1
+                ctx.emit_progress()
+                continue
+
+            if ctx.cache is not None and frag_url:
+                ctx.cache.put_fragrantica(
+                    frag_url,
+                    frag_stub,
+                    norm_name=strip_diacritics(clean_name).lower(),
+                    is_full=False,
+                )
+
+            need_full_frag = need_accords or (spol == "unisex" and not unisex_all_selected and bool(criteria.allowed_genders))
+            cached_full_prefetched: FragranticaData | None = None
+            if need_full_frag and frag_url and frag_html_paused:
+                cached_full_prefetched = ctx.cache.get_fragrantica(frag_url, require_full=True) if ctx.cache is not None else None
+                if cached_full_prefetched is None:
+                    progress.checked += 1
+                    progress.rejected_fetch += 1
+                    ctx.emit_progress()
+                    continue
+
+            ph_data = None
+            decants: list[PerfumeHubVariant] = []
+            bottles: list[PerfumeHubVariant] = []
+            if need_ph_check:
+                progress.status_text = f"Sprawdzam PerfumeHub: {clean_name}"
+                ctx.emit_progress()
+                ph_data, decants, bottles, ph_status, ph_blocked, cancelled_ph, from_ph_cache = (
+                    _check_perfumehub_by_name(
+                        ctx.http,
+                        clean_name,
+                        criteria,
+                        cancel_event=ctx.cancel_event,
+                        cache=ctx.cache,
+                    )
+                )
+                if from_ph_cache:
+                    progress.cache_hits += 1
+                if cancelled_ph:
+                    break
+                if ph_blocked:
+                    ctx.warning = f"PerfumeHub ograniczył dostęp: {ph_blocked}"
+                    break
+                if ph_status != "ok":
+                    progress.checked += 1
+                    ctx.bump_ph_rejection(ph_status)
+                    ctx.emit_progress()
+                    continue
+
+            frag_final = frag_stub
+            if need_full_frag and frag_url:
+                if frag_html_paused:
+                    if cached_full_prefetched is not None:
+                        frag_final = cached_full_prefetched
+                        progress.cache_hits += 1
+                    else:
+                        progress.checked += 1
+                        progress.rejected_fetch += 1
+                        ctx.emit_progress()
+                        continue
+                else:
+                    progress.status_text = f"Weryfikuję płeć/akordy na Fragrantica: {clean_name}"
+                    ctx.emit_progress()
+                    fetched_frag, frag_blocked, cancelled_f, from_frag_cache = _fetch_fragrantica_page(
+                        ctx.http, frag_url, cache=ctx.cache, norm_name_hint=clean_name, require_full=True
+                    )
+                    if from_frag_cache:
+                        progress.cache_hits += 1
+                    if cancelled_f:
+                        break
+                    if frag_blocked:
+                        frag_html_paused = True
+                        ctx.warning = (
+                            f"Fragrantica chwilowo ograniczyła dostęp ({frag_blocked}) — "
+                            "kontynuuję sprawdzanie pozycji niewymagających pełnej strony oraz wpisów z cache."
+                        )
+                        progress.checked += 1
+                        progress.rejected_fetch += 1
+                        ctx.emit_progress()
+                        continue
+                    if fetched_frag is None:
+                        progress.checked += 1
+                        progress.rejected_fetch += 1
+                        ctx.emit_progress()
+                        continue
+                    frag_final = fetched_frag
+            elif ctx.cache is not None and frag_url:
+                cached_full = ctx.cache.get_fragrantica(frag_url, require_full=True)
+                if cached_full is not None:
+                    frag_final = cached_full
+                    progress.cache_hits += 1
+
+            ok_frag, reason = matches_fragrantica_criteria(frag_final, criteria)
+            progress.checked += 1
+            if not ok_frag:
+                _bump_rejection(progress, reason)
+                ctx.emit_progress()
+                continue
+
+            ctx.record_match(frag_final, ph_data, decants, bottles)
+            ctx.emit_progress()
+
+        if (
+            (ctx.warning and not frag_html_paused)
+            or ctx.cancelled()
+            or len(ctx.results) >= criteria.max_results
+            or progress.checked >= budget
+        ):
+            break
+
+    if not got_any_hit and not ctx.warning:
+        ctx.warning = "Wyszukiwarka Fragrantica (/szukaj/) nie zwróciła perfum dla wybranych filtrów."
+
+
+def _run_perfumehub_decants_mode(ctx: _DiscoveryCtx) -> None:
+    criteria = ctx.criteria
+    progress = ctx.progress
+    budget = max(1, criteria.max_checked)
+    progress.total_candidates = budget
+    got_any = False
+
+    for brand_label, page_batch, page_warning in _iter_perfumehub_pages(ctx.http, criteria, ctx.cancel_event):
+        if page_warning:
+            ctx.warning = page_warning
+            break
+        if not page_batch:
+            continue
+        got_any = True
+        if criteria.shuffle_candidates and len(page_batch) > 1:
+            random.shuffle(page_batch)
+        remaining = budget - progress.checked
+        if remaining <= 0:
+            break
+        page_slice = page_batch[:remaining]
+        progress.status_text = f"PerfumeHub marka „{brand_label}” ({len(page_slice)} odlewek)..."
+        ctx.emit_progress()
+
+        for ph_url, clean_name, _g_hint in page_slice:
+            if ctx.cancelled() or len(ctx.results) >= criteria.max_results or progress.checked >= budget:
+                break
+            progress.current_item = clean_name
+            progress.status_text = f"Sprawdzam PerfumeHub: {clean_name}"
+            ctx.emit_progress()
+
+            if criteria.exclude_existing and ctx.existing_checker is not None and ctx.existing_checker(clean_name, ""):
+                progress.checked += 1
+                progress.skipped_existing += 1
+                ctx.emit_progress()
+                continue
+
+            cache_key = strip_diacritics(clean_name).lower()
+            ph_data: PerfumeHubData | None = None
+            all_variants: list[PerfumeHubVariant] = []
+            from_ph_cache = False
+            if ctx.cache is not None:
+                hit, c_ph, c_vars = ctx.cache.get_perfumehub(cache_key)
+                if hit:
+                    from_ph_cache = True
+                    progress.cache_hits += 1
+                    ph_data, all_variants = c_ph, c_vars
+
+            if not from_ph_cache:
+                if ctx.cancelled():
+                    break
+                res_ph = ctx.http.get(ph_url, headers=DEFAULT_HEADERS)
+                if res_ph.cancelled:
+                    break
+                if not res_ph.ok:
+                    progress.checked += 1
+                    progress.rejected_fetch += 1
+                    if res_ph.blocked_reason:
+                        ctx.warning = f"PerfumeHub ograniczył dostęp: {res_ph.blocked_reason}"
+                        break
+                    ctx.emit_progress()
+                    continue
+                ph_data, all_variants = extract_perfumehub_all_variants(res_ph.text, ph_url)
+                if not is_valid_perfumehub_page(ph_data) and not all_variants:
+                    ph_data = None
+                elif ctx.cache is not None:
+                    ctx.cache.put_perfumehub(cache_key, ph_data, all_variants)
+
+            if ph_data is None:
+                progress.checked += 1
+                progress.rejected_not_on_ph += 1
+                ctx.emit_progress()
+                continue
+
+            decants, bottles, ph_status = _evaluate_ph_variants(all_variants, criteria)
+            if ph_status != "ok":
+                progress.checked += 1
+                ctx.bump_ph_rejection(ph_status)
+                ctx.emit_progress()
+                continue
+
+            progress.status_text = f"Sprawdzam Fragrantica: {clean_name}"
+            ctx.emit_progress()
+            search_q = _format_display_name(ph_data.brand, clean_name) if ph_data.brand else clean_name
+            frag_cands = search_fragrantica_candidates(ctx.http, search_q, brand_hint=ph_data.brand)
+            if ctx.cancelled():
+                break
+            if not frag_cands or frag_cands[0].score < 0.40:
+                progress.checked += 1
+                progress.rejected_fetch += 1
+                ctx.emit_progress()
+                continue
+
+            frag_data, frag_blocked, cancelled, from_frag_cache = _fetch_fragrantica_page(
+                ctx.http, frag_cands[0].url, cache=ctx.cache, norm_name_hint=clean_name
+            )
+            if from_frag_cache:
+                progress.cache_hits += 1
+            elif ctx.cancelled():
+                break
+            if cancelled:
+                break
+            if frag_blocked:
+                ctx.warning = f"Fragrantica ograniczyła dostęp: {frag_blocked}"
+                break
+            if frag_data is None:
+                progress.checked += 1
+                progress.rejected_fetch += 1
+                ctx.emit_progress()
+                continue
+
+            if criteria.exclude_existing and ctx.existing_checker is not None:
+                disp = _format_display_name(str(frag_data.get("brand") or ""), str(frag_data.get("official_name") or ""))
+                if ctx.existing_checker(disp, str(frag_data.get("fragrantica_url") or "")):
+                    progress.checked += 1
+                    progress.skipped_existing += 1
+                    ctx.emit_progress()
+                    continue
+
+            ok_frag, reason = matches_fragrantica_criteria(frag_data, criteria)
+            progress.checked += 1
+            if not ok_frag:
+                _bump_rejection(progress, reason)
+                ctx.emit_progress()
+                continue
+
+            ctx.record_match(frag_data, ph_data, decants, bottles)
+            ctx.emit_progress()
+
+        if (
+            ctx.warning
+            or ctx.cancelled()
+            or len(ctx.results) >= criteria.max_results
+            or progress.checked >= budget
+        ):
+            break
+
+    if not got_any and not ctx.warning:
+        ctx.warning = "Nie znaleziono kandydatów na PerfumeHub.pl dla wybranych filtrów."
+
+
+def _run_groups_brands_mode(ctx: _DiscoveryCtx) -> None:
+    criteria = ctx.criteria
+    progress = ctx.progress
+    need_ph_check = criteria.require_decant or criteria.require_bottle or _has_price_100ml_filter(criteria)
+    budget = max(1, criteria.max_checked)
+    progress.total_candidates = budget
+    got_any_candidate = False
+
+    for page_label, page_entries, page_warning in _iter_fragrantica_pages(ctx.http, criteria, ctx.cancel_event):
+        if page_warning:
+            ctx.warning = page_warning
+            break
+        if not page_entries:
+            continue
+        got_any_candidate = True
+        if criteria.shuffle_candidates and len(page_entries) > 1:
+            random.shuffle(page_entries)
+
+        remaining = budget - progress.checked
+        if remaining <= 0:
+            break
+        page_slice = page_entries[:remaining]
+        progress.status_text = f"Pobrano stronę „{page_label}” ({len(page_slice)} perfum) — sprawdzam PerfumeHub..."
+        ctx.emit_progress()
+
+        for frag_url, title in page_slice:
+            if ctx.cancelled() or len(ctx.results) >= criteria.max_results or progress.checked >= budget:
+                break
+            progress.current_item = title or frag_url
+
+            if criteria.exclude_existing and ctx.existing_checker is not None and ctx.existing_checker(title, frag_url):
+                progress.checked += 1
+                progress.skipped_existing += 1
+                ctx.emit_progress()
+                continue
+
+            ph_data = None
+            decants: list[PerfumeHubVariant] = []
+            bottles: list[PerfumeHubVariant] = []
+            if need_ph_check:
+                progress.status_text = f"Sprawdzam PerfumeHub: {progress.current_item}"
+                ctx.emit_progress()
+                ph_data, decants, bottles, ph_status, ph_blocked, cancelled_ph, from_ph_cache = (
+                    _check_perfumehub_by_name(
+                        ctx.http,
+                        title,
+                        criteria,
+                        cancel_event=ctx.cancel_event,
+                        cache=ctx.cache,
+                    )
+                )
+                if from_ph_cache:
+                    progress.cache_hits += 1
+                if cancelled_ph:
+                    break
+                if ph_blocked:
+                    ctx.warning = f"PerfumeHub ograniczył dostęp: {ph_blocked}"
+                    break
+                if ph_status != "ok":
+                    progress.checked += 1
+                    ctx.bump_ph_rejection(ph_status)
+                    ctx.emit_progress()
+                    continue
+
+            progress.status_text = f"Sprawdzam ocenę Fragrantica: {progress.current_item}"
+            ctx.emit_progress()
+            frag_data, frag_blocked, cancelled, from_frag_cache = _fetch_fragrantica_page(
+                ctx.http, frag_url, cache=ctx.cache, norm_name_hint=title
+            )
+            if from_frag_cache:
+                progress.cache_hits += 1
+            elif ctx.cancelled():
+                break
+            if cancelled:
+                break
+            if frag_blocked:
+                ctx.warning = f"Fragrantica ograniczyła dostęp: {frag_blocked}"
+                break
+            if frag_data is None:
+                progress.checked += 1
+                progress.rejected_fetch += 1
+                ctx.emit_progress()
+                continue
+
+            ok_frag, reason = matches_fragrantica_criteria(frag_data, criteria)
+            progress.checked += 1
+            if not ok_frag:
+                _bump_rejection(progress, reason)
+                ctx.emit_progress()
+                continue
+
+            ctx.record_match(frag_data, ph_data, decants, bottles)
+            ctx.emit_progress()
+
+        if (
+            ctx.warning
+            or ctx.cancelled()
+            or len(ctx.results) >= criteria.max_results
+            or progress.checked >= budget
+        ):
+            break
+
+    if not got_any_candidate and not ctx.warning:
+        ctx.warning = "Nie znaleziono kandydatów na Fragrantica.pl dla wybranych filtrów."
 
 
 def run_discovery(
@@ -1084,558 +1674,41 @@ def run_discovery(
     cancel_event: threading.Event | None = None,
     cache: DiscoveryCache | None = None,
 ) -> DiscoverySummary:
-    """Uruchamia proces automatycznego odkrywania perfum wg zadanych kryteriów.
-
-    W trybach Fragrantica najpierw pobiera 1 stronę listy (~50–65 perfum), następnie dla każdej
-    nazwy sprawdza PerfumeHub.pl (z wykorzystaniem lokalnego cache SQLite) i DOPIERO po
-    potwierdzeniu odlewki + flakonu wchodzi w link Fragrantica.pl po ocenę, głosy i płeć.
-    """
-    progress = DiscoveryProgress(status_text="Pobieram pierwszą stronę kandydatów...")
-    results: list[DiscoveryResult] = []
-    warning = ""
-    frag_html_paused = False
-
-    def _emit_progress() -> None:
-        if on_progress is not None:
-            on_progress(
-                DiscoveryProgress(
-                    checked=progress.checked,
-                    total_candidates=progress.total_candidates,
-                    matched=progress.matched,
-                    skipped_existing=progress.skipped_existing,
-                    rejected_not_on_ph=progress.rejected_not_on_ph,
-                    rejected_rating=progress.rejected_rating,
-                    rejected_votes=progress.rejected_votes,
-                    rejected_gender=progress.rejected_gender,
-                    rejected_accords=progress.rejected_accords,
-                    rejected_decant=progress.rejected_decant,
-                    rejected_bottle=progress.rejected_bottle,
-                    rejected_price_100ml=progress.rejected_price_100ml,
-                    rejected_fetch=progress.rejected_fetch,
-                    cache_hits=progress.cache_hits,
-                    current_item=progress.current_item,
-                    status_text=progress.status_text,
-                )
-            )
-
-    _emit_progress()
+    """Uruchamia proces automatycznego odkrywania perfum wg zadanych kryteriów."""
+    ctx = _DiscoveryCtx(
+        http=http,
+        criteria=criteria,
+        progress=DiscoveryProgress(status_text="Pobieram pierwszą stronę kandydatów..."),
+        results=[],
+        existing_checker=existing_checker,
+        on_progress=on_progress,
+        on_match=on_match,
+        cancel_event=cancel_event,
+        cache=cache,
+    )
+    ctx.emit_progress()
 
     if criteria.source_mode == "local_cache":
-        if cache is None:
-            return DiscoverySummary(
-                results=[],
-                progress=DiscoveryProgress(status_text="Lokalny cache nie jest dostępny."),
-                warning="Lokalny cache nie jest dostępny.",
-            )
-        pairs = cache.iter_cached_pairs()
-        progress.total_candidates = len(pairs)
-        progress.status_text = f"Filtruję {len(pairs)} perfum z lokalnego cache (0 zapytań do sieci)..."
-        _emit_progress()
-
-        need_ph_check = criteria.require_decant or criteria.require_bottle or _has_price_100ml_filter(criteria)
-        for frag_data, ph_data, all_variants in pairs:
-            if _is_cancelled(cancel_event) or len(results) >= criteria.max_results:
-                break
-            disp = _format_display_name(
-                str(frag_data.get("brand") or ""),
-                str(frag_data.get("official_name") or ""),
-            )
-            progress.current_item = disp
-            progress.cache_hits += 1
-
-            if (
-                criteria.exclude_existing
-                and existing_checker is not None
-                and existing_checker(disp, str(frag_data.get("fragrantica_url") or ""))
-            ):
-                progress.checked += 1
-                progress.skipped_existing += 1
-                continue
-
-            ok_frag, reason = matches_fragrantica_criteria(frag_data, criteria)
-            if not ok_frag:
-                progress.checked += 1
-                _bump_rejection(progress, reason)
-                continue
-
-            decants: list[PerfumeHubVariant] = []
-            bottles: list[PerfumeHubVariant] = []
-            if need_ph_check:
-                if ph_data is None:
-                    progress.checked += 1
-                    progress.rejected_not_on_ph += 1
-                    continue
-                decants, bottles, status = _evaluate_ph_variants(all_variants, criteria)
-                if status != "ok":
-                    progress.checked += 1
-                    if status == "no_decant":
-                        progress.rejected_decant += 1
-                    elif status == "price_100ml":
-                        progress.rejected_price_100ml += 1
-                    elif status == "no_bottle":
-                        progress.rejected_bottle += 1
-                    continue
-            elif ph_data is not None:
-                decants = filter_matching_decants(all_variants, criteria)
-                bottles = filter_matching_bottles(all_variants, criteria)
-
-            progress.checked += 1
-            match_item = _build_discovery_result(frag_data, ph_data, decants, bottles)
-            results.append(match_item)
-            progress.matched = len(results)
-            if on_match is not None:
-                on_match(match_item)
-
-        if not pairs:
-            warning = "Lokalny cache jest jeszcze pusty — uruchom najpierw odkrywanie z Fragrantica lub PerfumeHub."
-        progress.status_text = (
-            f"Zakończono (cache) — znaleziono {len(results)} pasujących perfum (sprawdzono {progress.checked})."
-        )
-        _emit_progress()
-        return DiscoverySummary(results=results, progress=progress, cancelled=_is_cancelled(cancel_event), warning=warning)
-
+        return _run_local_cache_mode(ctx)
     if criteria.source_mode == "fragrantica_search":
-        need_ph_check = criteria.require_decant or criteria.require_bottle or _has_price_100ml_filter(criteria)
-        budget = max(1, criteria.max_checked)
-        got_any_hit = False
-        need_accords = bool([k for k in criteria.accord_keywords if k.strip()])
-        unisex_all_selected = {"female_unisex", "unisex", "male_unisex"}.issubset(criteria.allowed_genders)
-
-        for page_idx, nb_hits, hits, page_warn in _iter_fragrantica_search_pages(http, criteria, cancel_event):
-            if page_warn:
-                warning = page_warn
-                break
-            if not hits:
-                break
-            got_any_hit = True
-            progress.total_candidates = min(budget, nb_hits) if nb_hits > 0 else budget
-            progress.status_text = (
-                f"Fragrantica /szukaj/ strona {page_idx + 1} (w bazie {nb_hits} perfum ≥ {criteria.min_rating:.2f}, "
-                f"≥ {criteria.min_votes} gł.) — sprawdzam PerfumeHub..."
-            )
-            _emit_progress()
-
-            for hit in hits:
-                if _is_cancelled(cancel_event) or len(results) >= criteria.max_results or progress.checked >= budget:
-                    break
-                if not isinstance(hit, dict):
-                    continue
-                frag_stub, clean_name, spol = _algolia_hit_to_fragrantica_data(hit)
-                frag_url = str(frag_stub.get("fragrantica_url") or "")
-                if not clean_name:
-                    continue
-                progress.current_item = clean_name
-
-                if criteria.exclude_existing and existing_checker is not None and existing_checker(clean_name, frag_url):
-                    progress.checked += 1
-                    progress.skipped_existing += 1
-                    _emit_progress()
-                    continue
-
-                # Zapisz stub z Algolii (is_full=False — nigdy nie nadpisze pełnego wpisu HTML),
-                # dzięki czemu perfumy odrzucone np. przez cenę/100ml są od razu dostępne w trybie „Lokalny cache”
-                if cache is not None and frag_url:
-                    cache.put_fragrantica(
-                        frag_url,
-                        frag_stub,
-                        norm_name=strip_diacritics(clean_name).lower(),
-                        is_full=False,
-                    )
-
-                # KROK 1: Sprawdź PerfumeHub (odlewka >= min_decant_ml, flakon >= min_bottle_ml, cena/100ml)
-                ph_data = None
-                decants = []
-                bottles = []
-                if need_ph_check:
-                    progress.status_text = f"Sprawdzam PerfumeHub: {clean_name}"
-                    _emit_progress()
-                    ph_data, decants, bottles, ph_status, ph_blocked, cancelled_ph, from_ph_cache = (
-                        _check_perfumehub_by_name(
-                            http,
-                            clean_name,
-                            criteria,
-                            cancel_event=cancel_event,
-                            cache=cache,
-                        )
-                    )
-                    if from_ph_cache:
-                        progress.cache_hits += 1
-                    if cancelled_ph:
-                        break
-                    if ph_blocked:
-                        warning = f"PerfumeHub ograniczył dostęp: {ph_blocked}"
-                        break
-                    if ph_status != "ok":
-                        progress.checked += 1
-                        if ph_status == "not_found":
-                            progress.rejected_not_on_ph += 1
-                        elif ph_status == "no_decant":
-                            progress.rejected_decant += 1
-                        elif ph_status == "price_100ml":
-                            progress.rejected_price_100ml += 1
-                        elif ph_status == "no_bottle":
-                            progress.rejected_bottle += 1
-                        _emit_progress()
-                        continue
-
-                # KROK 2: Jeśli potrzebujemy głosów płci (np. unisex w stronę damską) lub akordów -> pobierz pełną stronę Fragrantica
-                need_full_frag = need_accords or (spol == "unisex" and not unisex_all_selected and bool(criteria.allowed_genders))
-                frag_final = frag_stub
-                if need_full_frag and frag_url:
-                    # Jeśli fragrantica.pl ma aktywny cooldown (HTTP 429), sprawdź wyłącznie cache (nie przerywaj skanowania damskich!)
-                    if frag_html_paused:
-                        cached_full = cache.get_fragrantica(frag_url, require_full=True) if cache is not None else None
-                        if cached_full is not None:
-                            frag_final = cached_full
-                            progress.cache_hits += 1
-                        else:
-                            progress.checked += 1
-                            progress.rejected_fetch += 1
-                            _emit_progress()
-                            continue
-                    else:
-                        progress.status_text = f"Weryfikuję płeć/akordy na Fragrantica: {clean_name}"
-                        _emit_progress()
-                        fetched_frag, frag_blocked, cancelled_f, from_frag_cache = _fetch_fragrantica_page(
-                            http, frag_url, cache=cache, norm_name_hint=clean_name, require_full=True
-                        )
-                        if from_frag_cache:
-                            progress.cache_hits += 1
-                        if cancelled_f:
-                            break
-                        if frag_blocked:
-                            frag_html_paused = True
-                            warning = (
-                                f"Fragrantica chwilowo ograniczyła dostęp ({frag_blocked}) — "
-                                "kontynuuję sprawdzanie pozycji niewymagających pełnej strony oraz wpisów z cache."
-                            )
-                            progress.checked += 1
-                            progress.rejected_fetch += 1
-                            _emit_progress()
-                            continue
-                        if fetched_frag is None:
-                            progress.checked += 1
-                            progress.rejected_fetch += 1
-                            _emit_progress()
-                            continue
-                        frag_final = fetched_frag
-                elif cache is not None and frag_url:
-                    # Jeśli w cache mamy już pełny wpis HTML (z akordami/opisem), użyj go za darmo
-                    cached_full = cache.get_fragrantica(frag_url, require_full=True)
-                    if cached_full is not None:
-                        frag_final = cached_full
-                        progress.cache_hits += 1
-
-                ok_frag, reason = matches_fragrantica_criteria(frag_final, criteria)
-                progress.checked += 1
-                if not ok_frag:
-                    _bump_rejection(progress, reason)
-                    _emit_progress()
-                    continue
-
-                match_item = _build_discovery_result(frag_final, ph_data, decants, bottles)
-                results.append(match_item)
-                progress.matched = len(results)
-                if on_match is not None:
-                    on_match(match_item)
-                _emit_progress()
-
-            if (
-                (warning and not frag_html_paused)
-                or _is_cancelled(cancel_event)
-                or len(results) >= criteria.max_results
-                or progress.checked >= budget
-            ):
-                break
-
-        if not got_any_hit and not warning:
-            warning = "Wyszukiwarka Fragrantica (/szukaj/) nie zwróciła perfum dla wybranych filtrów."
-
-        cancelled_final = _is_cancelled(cancel_event)
-        progress.status_text = (
-            f"Zatrzymano — znaleziono {len(results)} pasujących perfum."
-            if cancelled_final
-            else f"Zakończono — znaleziono {len(results)} pasujących perfum (sprawdzono {progress.checked})."
-        )
-        _emit_progress()
-        return DiscoverySummary(results=results, progress=progress, cancelled=cancelled_final, warning=warning)
-
-    if criteria.source_mode == "perfumehub_decants":
-        budget = max(1, criteria.max_checked)
-        progress.total_candidates = budget
-        got_any = False
-
-        for brand_label, page_batch, page_warning in _iter_perfumehub_pages(http, criteria, cancel_event):
-            if page_warning:
-                warning = page_warning
-                break
-            if not page_batch:
-                continue
-            got_any = True
-            if criteria.shuffle_candidates and len(page_batch) > 1:
-                random.shuffle(page_batch)
-            remaining = budget - progress.checked
-            if remaining <= 0:
-                break
-            page_slice = page_batch[:remaining]
-            progress.total_candidates = min(budget, progress.checked + len(page_slice))
-            progress.status_text = f"PerfumeHub marka „{brand_label}” ({len(page_slice)} odlewek)..."
-            _emit_progress()
-
-            for ph_url, clean_name, _g_hint in page_slice:
-                if _is_cancelled(cancel_event) or len(results) >= criteria.max_results or progress.checked >= budget:
-                    break
-                progress.current_item = clean_name
-                progress.status_text = f"Sprawdzam PerfumeHub: {clean_name}"
-                _emit_progress()
-
-                if criteria.exclude_existing and existing_checker is not None and existing_checker(clean_name, ""):
-                    progress.checked += 1
-                    progress.skipped_existing += 1
-                    _emit_progress()
-                    continue
-
-                cache_key = strip_diacritics(clean_name).lower()
-                ph_data: PerfumeHubData | None = None
-                all_variants: list[PerfumeHubVariant] = []
-                from_ph_cache = False
-                if cache is not None:
-                    hit, c_ph, c_vars = cache.get_perfumehub(cache_key)
-                    if hit:
-                        from_ph_cache = True
-                        progress.cache_hits += 1
-                        ph_data, all_variants = c_ph, c_vars
-
-                if not from_ph_cache:
-                    if not _gentle_pace(http, cancel_event, 0.12, 0.30):
-                        break
-                    res_ph = http.get(ph_url, headers=DEFAULT_HEADERS)
-                    if res_ph.cancelled:
-                        break
-                    if not res_ph.ok:
-                        progress.checked += 1
-                        progress.rejected_fetch += 1
-                        if res_ph.blocked_reason:
-                            warning = f"PerfumeHub ograniczył dostęp: {res_ph.blocked_reason}"
-                            break
-                        _emit_progress()
-                        continue
-                    ph_data, all_variants = extract_perfumehub_all_variants(res_ph.text, ph_url)
-                    if cache is not None:
-                        cache.put_perfumehub(cache_key, ph_data, all_variants)
-
-                if ph_data is None:
-                    progress.checked += 1
-                    progress.rejected_not_on_ph += 1
-                    _emit_progress()
-                    continue
-
-                decants, bottles, ph_status = _evaluate_ph_variants(all_variants, criteria)
-                if ph_status != "ok":
-                    progress.checked += 1
-                    if ph_status == "no_decant":
-                        progress.rejected_decant += 1
-                    elif ph_status == "price_100ml":
-                        progress.rejected_price_100ml += 1
-                    elif ph_status == "no_bottle":
-                        progress.rejected_bottle += 1
-                    _emit_progress()
-                    continue
-
-                progress.status_text = f"Sprawdzam Fragrantica: {clean_name}"
-                _emit_progress()
-                search_q = _format_display_name(ph_data.brand, clean_name) if ph_data.brand else clean_name
-                frag_cands = search_fragrantica_candidates(http, search_q, brand_hint=ph_data.brand)
-                if _is_cancelled(cancel_event):
-                    break
-                if not frag_cands or frag_cands[0].score < 0.40:
-                    progress.checked += 1
-                    progress.rejected_fetch += 1
-                    _emit_progress()
-                    continue
-
-                frag_data, frag_blocked, cancelled, from_frag_cache = _fetch_fragrantica_page(
-                    http, frag_cands[0].url, cache=cache, norm_name_hint=clean_name
-                )
-                if from_frag_cache:
-                    progress.cache_hits += 1
-                else:
-                    if not _gentle_pace(http, cancel_event, 0.20, 0.45):
-                        break
-                if cancelled:
-                    break
-                if frag_blocked:
-                    warning = f"Fragrantica ograniczyła dostęp: {frag_blocked}"
-                    break
-                if frag_data is None:
-                    progress.checked += 1
-                    progress.rejected_fetch += 1
-                    _emit_progress()
-                    continue
-
-                if criteria.exclude_existing and existing_checker is not None:
-                    disp = _format_display_name(str(frag_data.get("brand") or ""), str(frag_data.get("official_name") or ""))
-                    if existing_checker(disp, str(frag_data.get("fragrantica_url") or "")):
-                        progress.checked += 1
-                        progress.skipped_existing += 1
-                        _emit_progress()
-                        continue
-
-                ok_frag, reason = matches_fragrantica_criteria(frag_data, criteria)
-                progress.checked += 1
-                if not ok_frag:
-                    _bump_rejection(progress, reason)
-                    _emit_progress()
-                    continue
-
-                match_item = _build_discovery_result(frag_data, ph_data, decants, bottles)
-                results.append(match_item)
-                progress.matched = len(results)
-                if on_match is not None:
-                    on_match(match_item)
-                _emit_progress()
-
-            if (
-                (warning and not frag_html_paused)
-                or _is_cancelled(cancel_event)
-                or len(results) >= criteria.max_results
-                or progress.checked >= budget
-            ):
-                break
-
-        if not got_any and not warning:
-            warning = "Nie znaleziono kandydatów na PerfumeHub.pl dla wybranych filtrów."
+        _run_fragrantica_search_mode(ctx)
+    elif criteria.source_mode == "perfumehub_decants":
+        _run_perfumehub_decants_mode(ctx)
     else:
-        need_ph_check = criteria.require_decant or criteria.require_bottle or _has_price_100ml_filter(criteria)
-        budget = max(1, criteria.max_checked)
-        progress.total_candidates = budget
-        got_any_candidate = False
+        _run_groups_brands_mode(ctx)
 
-        for page_label, page_entries, page_warning in _iter_fragrantica_pages(http, criteria, cancel_event):
-            if page_warning:
-                warning = page_warning
-                break
-            if not page_entries:
-                continue
-            got_any_candidate = True
-            if criteria.shuffle_candidates and len(page_entries) > 1:
-                random.shuffle(page_entries)
-
-            remaining = budget - progress.checked
-            if remaining <= 0:
-                break
-            page_slice = page_entries[:remaining]
-            progress.total_candidates = min(budget, progress.checked + len(page_slice))
-            progress.status_text = f"Pobrano stronę „{page_label}” ({len(page_slice)} perfum) — sprawdzam PerfumeHub..."
-            _emit_progress()
-
-            for frag_url, title in page_slice:
-                if _is_cancelled(cancel_event) or len(results) >= criteria.max_results or progress.checked >= budget:
-                    break
-                progress.current_item = title or frag_url
-
-                if criteria.exclude_existing and existing_checker is not None and existing_checker(title, frag_url):
-                    progress.checked += 1
-                    progress.skipped_existing += 1
-                    _emit_progress()
-                    continue
-
-                ph_data = None
-                decants = []
-                bottles = []
-
-                # KROK 1: Najpierw sprawdź PerfumeHub po samej nazwie (bez wchodzenia w link Fragrantica!)
-                if need_ph_check:
-                    progress.status_text = f"Sprawdzam PerfumeHub: {progress.current_item}"
-                    _emit_progress()
-                    ph_data, decants, bottles, ph_status, ph_blocked, cancelled_ph, from_ph_cache = (
-                        _check_perfumehub_by_name(
-                            http,
-                            title,
-                            criteria,
-                            cancel_event=cancel_event,
-                            cache=cache,
-                        )
-                    )
-                    if from_ph_cache:
-                        progress.cache_hits += 1
-                    if cancelled_ph:
-                        break
-                    if ph_blocked:
-                        warning = f"PerfumeHub ograniczył dostęp: {ph_blocked}"
-                        break
-                    if ph_status != "ok":
-                        progress.checked += 1
-                        if ph_status == "not_found":
-                            progress.rejected_not_on_ph += 1
-                        elif ph_status == "no_decant":
-                            progress.rejected_decant += 1
-                        elif ph_status == "price_100ml":
-                            progress.rejected_price_100ml += 1
-                        elif ph_status == "no_bottle":
-                            progress.rejected_bottle += 1
-                        _emit_progress()
-                        continue
-
-                # KROK 2: Dopiero gdy PerfumeHub potwierdził odlewkę + flakon -> wejdź na stronę Fragrantica.pl
-                progress.status_text = f"Sprawdzam ocenę Fragrantica: {progress.current_item}"
-                _emit_progress()
-                frag_data, frag_blocked, cancelled, from_frag_cache = _fetch_fragrantica_page(
-                    http, frag_url, cache=cache, norm_name_hint=title
-                )
-                if from_frag_cache:
-                    progress.cache_hits += 1
-                else:
-                    if not _gentle_pace(http, cancel_event, 0.20, 0.45):
-                        break
-                if cancelled:
-                    break
-                if frag_blocked:
-                    warning = f"Fragrantica ograniczyła dostęp: {frag_blocked}"
-                    break
-                if frag_data is None:
-                    progress.checked += 1
-                    progress.rejected_fetch += 1
-                    _emit_progress()
-                    continue
-
-                ok_frag, reason = matches_fragrantica_criteria(frag_data, criteria)
-                progress.checked += 1
-                if not ok_frag:
-                    _bump_rejection(progress, reason)
-                    _emit_progress()
-                    continue
-
-                match_item = _build_discovery_result(frag_data, ph_data, decants, bottles)
-                results.append(match_item)
-                progress.matched = len(results)
-                if on_match is not None:
-                    on_match(match_item)
-                _emit_progress()
-
-            if (
-                (warning and not frag_html_paused)
-                or _is_cancelled(cancel_event)
-                or len(results) >= criteria.max_results
-                or progress.checked >= budget
-            ):
-                break
-
-        if not got_any_candidate and not warning:
-            warning = "Nie znaleziono kandydatów na Fragrantica.pl dla wybranych filtrów."
-
-    cancelled_final = _is_cancelled(cancel_event)
-    progress.status_text = (
-        f"Zatrzymano — znaleziono {len(results)} pasujących perfum."
+    cancelled_final = ctx.cancelled()
+    ctx.progress.status_text = (
+        f"Zatrzymano — znaleziono {len(ctx.results)} pasujących perfum."
         if cancelled_final
-        else f"Zakończono — znaleziono {len(results)} pasujących perfum (sprawdzono {progress.checked})."
+        else f"Zakończono — znaleziono {len(ctx.results)} pasujących perfum (sprawdzono {ctx.progress.checked})."
     )
-    _emit_progress()
+    ctx.emit_progress()
     return DiscoverySummary(
-        results=results,
-        progress=progress,
+        results=ctx.results,
+        progress=ctx.progress,
         cancelled=cancelled_final,
-        warning=warning,
+        warning=ctx.warning,
     )
 
 

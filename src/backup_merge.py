@@ -14,10 +14,14 @@ from src.models import (
     PARFUMO_METRIC_ATTRS,
     PERFUMEHUB_METRIC_ATTRS,
     VALID_LIST_TYPES,
+    VALID_NOTE_ENTRY_TYPES,
     Perfume,
     PerfumeNoteEntry,
 )
-from src.ranking_engine import RankingSession, RankingSessionItem
+from src.models import (
+    _safe_int as _model_safe_int,
+)
+from src.ranking_engine import VALID_SESSION_STATUSES, RankingSession, RankingSessionItem
 
 if TYPE_CHECKING:
     from src.database import PerfumeDatabase
@@ -273,6 +277,9 @@ def plan_backup_import(
         if lt == "shop":
             if not p.shop_name and default_shop_name:
                 p.shop_name = default_shop_name
+            elif not p.shop_name and shop_list:
+                # Uzgodnij kubełek z _resolve_shop_in_tx: bezimienna pozycja trafia do pierwszego istniejącego sklepu
+                p.shop_name = shop_list[0].shop_name or effective_default_shop
             bucket = _shop_bucket_key(p.shop_name, effective_default_shop)
             if bucket not in preserve_shop_ranks:
                 preserve_shop_ranks[bucket] = len(existing_by_shop_bucket.get(bucket, ())) == 0
@@ -339,12 +346,7 @@ class ExtrasImportPlan:
 
 
 def _safe_int(val: object, default: int) -> int:
-    if isinstance(val, bool):
-        return default
-    try:
-        return int(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
+    return _model_safe_int(val, default)
 
 
 def _session_signature(
@@ -355,7 +357,7 @@ def _session_signature(
 ) -> tuple[str, str, str, tuple[tuple[int, int | None, str], ...]]:
     item_sig = tuple(
         sorted(
-            ((int(it.perfume_id), it.rank_place, (it.spot_label or "").strip()) for it in items_seq),
+            ((int(it.perfume_id), it.rank_place, (it.spot_label or "").strip()[:80]) for it in items_seq),
             key=lambda row: (row[0], row[1] if row[1] is not None else 999, row[2]),
         )
     )
@@ -426,6 +428,11 @@ def plan_extras_import(
     existing_session_content_sigs: dict[tuple[str, tuple[tuple[int, int | None, str], ...]], int | None] = {
         (s.status.strip(), _session_signature(s.status, "", "", s.items)[3]): s.id for s in existing_sessions
     }
+    existing_session_created_sigs: dict[tuple[str, str, tuple[tuple[int, int | None, str], ...]], int | None] = {
+        (s.status.strip(), s.created_at.strip(), _session_signature(s.status, "", "", s.items)[3]): s.id
+        for s in existing_sessions
+        if s.created_at.strip()
+    }
     export_id_to_session: dict[int, tuple[str, int]] = {}  # export_id -> ("existing", db_sid) | ("new", idx)
 
     sessions_to_add: list[RankingSession] = []
@@ -438,7 +445,7 @@ def plan_extras_import(
             continue
         items: list[RankingSessionItem] = []
         seen_pids: set[int] = set()
-        for idx, rit in enumerate(raw_items):
+        for idx, rit in enumerate(raw_items[:16]):
             if not isinstance(rit, dict):
                 continue
             pid = _resolve_pid(rit)
@@ -459,14 +466,21 @@ def plan_extras_import(
         if len(items) < 2:
             unmatched_sessions += 1
             continue
-        status_val = str(rs.get("status") or "completed")
+        raw_status_val = str(rs.get("status") or "completed").strip().lower()
+        status_val = raw_status_val if raw_status_val in VALID_SESSION_STATUSES else "completed"
         created_val = str(rs.get("created_at") or "").strip()
         completed_val = str(rs.get("completed_at") or "").strip()
         export_sid = _safe_int(rs.get("export_id"), 0)
         sig = _session_signature(status_val, created_val, completed_val, items)
         content_sig = (status_val.strip(), sig[3])
+        created_sig = (status_val.strip(), created_val, sig[3])
         if sig in existing_session_sigs:
             ex_id = existing_session_sigs[sig]
+            if export_sid > 0 and ex_id is not None:
+                export_id_to_session[export_sid] = ("existing", int(ex_id))
+            continue
+        if status_val == "completed" and created_val and not completed_val and created_sig in existing_session_created_sigs:
+            ex_id = existing_session_created_sigs[created_sig]
             if export_sid > 0 and ex_id is not None:
                 export_id_to_session[export_sid] = ("existing", int(ex_id))
             continue
@@ -493,6 +507,8 @@ def plan_extras_import(
             export_id_to_session[export_sid] = ("new", new_idx)
         existing_session_sigs[sig] = None
         existing_session_content_sigs[content_sig] = None
+        if created_val:
+            existing_session_created_sigs[created_sig] = None
 
     from src.models import parse_note_timestamp  # noqa: PLC0415
 
@@ -508,7 +524,8 @@ def plan_extras_import(
         if pid is None:
             unmatched_notes += 1
             continue
-        etype = str(rn.get("entry_type") or "note")
+        raw_etype = str(rn.get("entry_type") or "note").strip().lower()
+        etype = raw_etype if raw_etype in VALID_NOTE_ENTRY_TYPES else "note"
         content = str(rn.get("content") or "").strip()
         raw_created = str(rn.get("created_at") or "").strip()
         parsed_dt = parse_note_timestamp(raw_created) if raw_created else None

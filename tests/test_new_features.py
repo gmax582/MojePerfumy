@@ -373,9 +373,11 @@ def test_gui_f4_multiselect_batch_bar_and_f5_radar_filters():
         assert db.get_perfume(p1.id).tier == "A"
         assert db.get_perfume(p2.id).tier == "A"
         assert db.get_perfume(p3.id).tier == ""
-        assert bar.isHidden() is True  # po przeładowaniu zaznaczenie wraca do 1 pozycji
+        assert bar.isHidden() is False  # po edycji zbiorczej wielokrotne zaznaczenie pozostaje aktywne
+        assert win._collection_list.selected_count() == 2
 
         # Zbiorcze kopiowanie do profilu Kasi (bez prywatnych notatek)
+        win._collection_list.clearSelection()
         win._collection_list.item(0).setSelected(True)
         win._collection_list.item(2).setSelected(True)
         app.processEvents()

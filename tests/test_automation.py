@@ -514,6 +514,7 @@ def test_mainwindow_raw_link_recovery_bridge_save_and_sync_dialog() -> None:
             {
                 "parfumo_url": "https://www.parfumo.com/Perfumes/Ard_Al_Zaafaran/saheb-intense",
                 "parfumo_scent": 8.2,
+                "parfumo_scent_votes": 500,
                 "parfumo_longevity": 7.0,
                 "parfumo_sillage": 6.9,
                 "parfumo_bottle": 7.3,
@@ -537,6 +538,7 @@ def test_mainwindow_raw_link_recovery_bridge_save_and_sync_dialog() -> None:
             {
                 "parfumo_url": "https://www.parfumo.net/Perfumes/Armaf/club-de-nuit-untold",
                 "parfumo_scent": 7.7,
+                "parfumo_scent_votes": 300,
                 "parfumo_longevity": 8.3,
                 "parfumo_masculine": 38.0,
                 "parfumo_modern": 85.0,

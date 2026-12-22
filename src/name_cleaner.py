@@ -20,7 +20,7 @@ from src.url_utils import classify_supported_url, host_matches_domain
 
 # Linki Markdown: [Nazwa zapachu](https://...) — z obsługą jednego poziomu nawiasów w URL (np. Sauvage-(2015)-31861.html)
 _MD_LINK_RE = re.compile(
-    r"\[([^\[\]]+)\]\(((?:https?://|www\.)(?:[^()\s]+|\([^()\s]*\))+)\)",
+    r"\[([^\[\]]+)\]\(((?:https?://|www\.)[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)",
     re.IGNORECASE,
 )
 _PORTAL_LINK_LABELS = frozenset(
@@ -59,7 +59,10 @@ _PRICE_RE = re.compile(
 )
 
 # Wzorce URL z obsługą jednego poziomu zrównoważonych nawiasów (np. Sauvage-(2015)-31861.html)
-_URL_RE = re.compile(r"(?:https?://|www\.)(?:[^\s()\[\]<>]+|\([^\s()]*\))+", re.IGNORECASE)
+_URL_RE = re.compile(
+    r"(?:https?://|www\.)[^\s()\[\]<>]+(?:\([^\s()]*\)[^\s()\[\]<>]*)*",
+    re.IGNORECASE,
+)
 
 # Prefiksy numeracji i punktorów na początku linii:
 # "1.", "1)", "01 -", "#12", "[1]", "[x]", "-", "*", "•", "→", "1/20", "Nr 4:"
@@ -163,10 +166,6 @@ _INFO_LINE_RE = re.compile(
 )
 
 
-_YEAR_RE = re.compile(r"(?:19|20)\d{2}")
-_NOISE_PAREN_EXTRA_RE = re.compile(r"\b(?:box|nowy|nowe)\b", re.IGNORECASE)
-_QTY_PCT_RE = re.compile(r"\b\d+\s*(?:%|szt\.?|x)\b", re.IGNORECASE)
-_PUNCT_ONLY_RE = re.compile(r"[\s,;:/\\|\-–—.+~≈!?#]+")
 _WS_RE = re.compile(r"\s+")
 _VOL_NUM_RE = re.compile(
     r"(\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)(ml|mililitr(?:ów|ow|y)?|fl\.?oz\.?|oz\.?)",
@@ -182,37 +181,18 @@ _BRACKETS_RE = re.compile(r"[()\[\]{}]")
 _HTML_ENTITY_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]{2,8});")
 
 
-def _is_noise_paren_content(content: str) -> bool:
-    """Sprawdza, czy zawartość nawiasu to wyłącznie szum (pojemność, cena, rok, stan, typ)."""
-    stripped = content.strip()
-    if not stripped:
-        return True
-    if _YEAR_RE.fullmatch(stripped):
-        return True
-    rem = _URL_RE.sub(" ", stripped)
-    rem = _PRICE_RE.sub(" ", rem)
-    rem = _VOLUME_RE.sub(" ", rem)
-    rem = _NOISE_PHRASES_RE.sub(" ", rem)
-    rem = _NOISE_PAREN_EXTRA_RE.sub(" ", rem)
-    rem = _QTY_PCT_RE.sub(" ", rem)
-    rem = _PUNCT_ONLY_RE.sub("", rem)
-    return len(rem) <= 1
-
-
 def _strip_empty_or_noise_parens(text: str) -> str:
-    """Usuwa nawiasy zawierające szum (np. '(1ml)', '[odlewka 5ml]', '(tester)')."""
+    """Usuwa wszelkie nawiasy pomocnicze (np. '(1ml)', '(2017 premierowy)', '[tester]').
+
+    Wyjątek: nawias zawierający wyłącznie stężenie (np. '(EDP)', '(EDT)') zostaje rozwinięty
+    bez nawiasów, aby nie mylić różnych wariantów tego samego zapachu.
+    """
 
     def _replace(match: re.Match[str]) -> str:
-        inner = match.group(2)
-        if _is_noise_paren_content(inner):
-            return " "
-        cleaned_inner = _VOLUME_RE.sub(" ", inner)
-        cleaned_inner = _PRICE_RE.sub(" ", cleaned_inner)
-        cleaned_inner = _NOISE_PHRASES_RE.sub(" ", cleaned_inner)
-        cleaned_inner = _WS_RE.sub(" ", cleaned_inner).strip(" ,;-–—/|:")
-        if not cleaned_inner:
-            return " "
-        return f"({cleaned_inner})"
+        inner = _WS_RE.sub(" ", match.group(2)).strip(" ,;-–—/|:")
+        if inner and any(pat.fullmatch(inner) for pat, _ in _CONC_PATTERNS):
+            return f" {inner} "
+        return " "
 
     cur = text
     for _ in range(5):

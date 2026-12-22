@@ -16,39 +16,89 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.collection_filter import normalize_search_text
+from src.collection_filter import _compile_exclude_patterns, normalize_search_text
 from src.models import LIST_TYPE_LABELS, Perfume
 
-_MAX_PERFUME_RESULTS = 60
+_MAX_PERFUME_RESULTS = 100
+_DEFAULT_HINT = (
+    "↑↓ Nawigacja · Enter = Otwórz · Shift+Enter = 🧴 Noszenie · > = komendy · @mam / @wl / @sklep"
+)
+_FEATURED_CMD_KEYS = frozenset(
+    {
+        "cmd:sotd",
+        "cmd:arena_new",
+        "cmd:cart",
+        "cmd:deals",
+        "cmd:ledger",
+        "cmd:collection",
+        "cmd:wishlist",
+        "cmd:shops",
+    }
+)
 
 _QUICK_COMMANDS: tuple[tuple[str, str, str], ...] = (
+    ("cmd:collection", "🧴 Przejdź do Mojej Kolekcji", "kolekcja owned flakony lista główna"),
+    ("cmd:wishlist", "☆ Przejdź do Listy Życzeń", "życzenia wishlist zakupy lista"),
+    ("cmd:shops", "🏪 Przejdź do zakładki Sklepy", "sklepy oferty cennik sprzedawca"),
+    ("cmd:profile_compare", "⇄ Porównanie profili domowników", "porównanie profili domownicy prezenty"),
     ("cmd:sotd", "✨ Co dziś nałożyć? (Doradca Dnia SOTD)", "doradca dnia sotd nałożyć losuj"),
+    ("cmd:capsules", "🧳 Garderoba kapsułowa, Taca Miesiąca i wyjazd", "kapsuła taca wyjazd bagaż podróż"),
     ("cmd:arena_new", "⚔️ Arena Testów — wylosuj nową czwórkę", "arena test czwórka para ranking"),
     ("cmd:cart", "🛒 Koszyk i planer zakupów budżetowych", "koszyk zakupy budżet sklep zamówienie"),
+    ("cmd:order_opt", "🧮 Optymalizator podziału zamówienia (Multi-Shop)", "optymalizator wysyłka podział sklep"),
+    ("cmd:deals", "🔥 Centrum Okazji & Strażnik Cen (ATL / alerty)", "okazje alerty spadki ceny atl"),
+    ("cmd:ledger", "💰 Księga Transakcji & Cost-Per-Wear", "księga transakcje koszt noszenie paczki batch"),
+    ("cmd:taste_map", "🧬 DNA Gustu, Mapa Kolekcji 2D i predyktor", "dna gust mapa 2d pca predyktor"),
+    ("cmd:decant_studio", "🧪 Kreator Straganu, Rozlewek i Rezerwacji", "stragan rozlewka dekant rezerwacje"),
+    ("cmd:pocket", "📱 Kieszonkowy katalog HTML / Telefon (LAN)", "telefon html offline lan perfumeria"),
+    ("cmd:tournament", "🏆 Turniej pucharowy 4/8/16/32", "turniej drabinka puchar mistrzostwa"),
+    ("cmd:dupes", "🔍 Wyszukiwarka tańszych zamienników i klonów", "zamienniki klony dupe alternatywy taniej"),
+    ("cmd:shelf", "🪞 Wirtualna półka / galeria flakonów", "półka galeria flakony plakat png"),
+    ("cmd:wrapped", "✨ Rocznik kolekcjonera (Perfume Wrapped)", "rocznik wrapped podsumowanie roku kwartał"),
+    ("cmd:atlas", "🧭 Atlas nut, materiałów i perfumiarzy", "atlas nuty materiały perfumiarze graf"),
+    ("cmd:quiz", "🎓 Trener nosa i quiz kolekcji", "quiz trener nosa zgadnij blotter"),
+    ("cmd:calendar_ics", "📅 Eksport kalendarza rotacji (.ics)", "kalendarz ics icalendar rotacja harmonogram"),
+    ("cmd:batches", "🧴 Dziennik maceracji, batchy i wieku PAO", "batch maceracja partia reformulacja wiek"),
+    ("cmd:layering_lab", "🧪 Laboratorium przepisów layeringu", "layering przepis receptura mieszanka"),
+    ("cmd:gifts", "🎁 Asystent prezentowy (dla osoby spoza bazy)", "prezent upominek gift ankieta"),
+    ("cmd:tabular_import", "📥 Import CSV / TSV / XLSX z mapowaniem kolumn", "import csv tsv xlsx excel arkusz"),
+    ("cmd:auditor", "🏥 Audytor jakości i higieny danych", "audyt higiena zdrowie duplikaty naprawa"),
+    ("cmd:labels", "🏷 Generator etykiet na odlewki (PDF / PNG)", "etykiety druk pdf a4 odlewki"),
     ("cmd:declutter", "🧹 Przegląd kolekcji — co sprzedać lub oddać?", "declutter sprzedać oddać zapomniane rotacja"),
     ("cmd:wear_log", "📅 Dziennik noszenia i kalendarz aplikacji", "dziennik noszenie kalendarz historia aplikacje"),
-    ("cmd:shops", "🏪 Przejdź do zakładki Sklepy", "sklepy oferty cennik sprzedawca"),
     ("cmd:stats", "📊 Przejdź do Statystyk kolekcji", "statystyki wykresy noszenie budżet"),
+    ("cmd:bulk_import", "📥 Wklej i Dodaj (import listy tekstowej)", "wklej dodaj lista tekstowa import bulk"),
+    ("cmd:discovery", "🧭 Odkrywca nowych zapachów", "odkrywca szukaj nowe zapachy discovery"),
+    ("cmd:profiles", "👥 Zarządzaj profilami domowników", "profile konta pin domownicy przełącz"),
+    ("cmd:diagnostics", "🛠 Logi, diagnostyka i czyszczenie bazy", "logi diagnostyka backup vacuum zdjęcia"),
+    ("cmd:logout", "🚪 Wyloguj / przełącz profil", "wyloguj zmień profil ekran startowy"),
     ("cmd:export", "📤 Eksport i Kopia Zapasowa (JSON / .db / PNG)", "eksport backup kopia json db png"),
     ("cmd:theme", "🌗 Przełącz motyw jasny / ciemny", "motyw ciemny jasny theme"),
 )
 
 
 class QuickJumpDialog(QDialog):
-    """Lekkie okno Ctrl+K do błyskawicznego skoku do dowolnego perfuma lub akcji."""
+    """Lekkie okno Ctrl+K do błyskawicznego skoku do dowolnego perfuma (w tym po nucie/akordzie) lub akcji."""
 
-    def __init__(self, perfumes: Sequence[Perfume], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        perfumes: Sequence[Perfume],
+        *,
+        recent_perfume_ids: Sequence[int] = (),
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("🔎 Szybki skok i polecenia (Ctrl+K)")
-        self.resize(560, 440)
+        self.resize(620, 480)
         self._perfumes = list(perfumes)
+        self._recent_rank = {int(pid): idx for idx, pid in enumerate(recent_perfume_ids)}
         self.selected_action: tuple[str, object] | None = None  # ("perfume", Perfume) | ("cmd", str)
 
         self._cmd_entries: list[tuple[str, str, str]] = [
             (cmd_key, label, normalize_search_text(f"{label} {keywords}"))
             for cmd_key, label, keywords in _QUICK_COMMANDS
         ]
-        self._perfume_entries: list[tuple[Perfume, str, str]] = []
+        self._perfume_entries: list[tuple[Perfume, str, str, str, str]] = []
         for p in self._perfumes:
             scope = (
                 f"Sklep: {p.shop_name}"
@@ -56,9 +106,36 @@ class QuickJumpDialog(QDialog):
                 else LIST_TYPE_LABELS.get(p.list_type, p.list_type)
             )
             tier_txt = f" [Tier {p.tier}]" if p.tier else ""
-            label = f"🧴 {p.display_title}{tier_txt}  —  {scope}"
-            hay = normalize_search_text(f"{p.display_title} {p.brand} {scope} {' '.join(p.user_tags)}")
-            self._perfume_entries.append((p, label, hay))
+            meta_bits = [b for b in (p.volume, p.item_kind) if b]
+            if p.user_rating > 0:
+                meta_bits.append(f"★{p.user_rating:.1f}")
+            meta_txt = f" ({' · '.join(meta_bits)})" if meta_bits else ""
+            label = f"🧴 {p.display_title}{tier_txt}{meta_txt}  —  {scope}"
+            title_norm = normalize_search_text(p.display_title)
+            primary_hay = normalize_search_text(f"{p.display_title} {p.brand} {scope} {' '.join(p.user_tags)}")
+            full_hay = normalize_search_text(
+                " ".join(
+                    [
+                        primary_hay,
+                        p.official_name,
+                        p.raw_input,
+                        p.perfumer,
+                        p.family,
+                        p.subfamily,
+                        p.release_year,
+                        p.gender,
+                        p.concentration,
+                        p.volume,
+                        p.item_kind,
+                        p.price,
+                        f"tier {p.tier}" if p.tier else "",
+                        " ".join(a.name for a in p.accords),
+                        " ".join(p.notes.all_notes()),
+                        p.user_notes,
+                    ]
+                )
+            )
+            self._perfume_entries.append((p, label, title_norm, primary_hay, full_hay))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -66,7 +143,7 @@ class QuickJumpDialog(QDialog):
 
         self.search_edit = QLineEdit()
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setPlaceholderText("Wpisz nazwę perfuma, markę, sklep lub polecenie (Enter = przejdź)...")
+        self.search_edit.setPlaceholderText("Szukaj nazwy, marki, nosa, nuty, -wyklucz, @mam/@wl/@sklep lub >komenda...")
         self.search_edit.textChanged.connect(self._populate)
         self.search_edit.returnPressed.connect(self._accept_current)
         root.addWidget(self.search_edit)
@@ -74,17 +151,21 @@ class QuickJumpDialog(QDialog):
         self.list_widget = QListWidget()
         self.list_widget.setObjectName("CandidateList")
         self.list_widget.itemActivated.connect(self._on_item_activated)
+        self.list_widget.currentRowChanged.connect(lambda _r: self._restore_hint())
         self.search_edit.installEventFilter(self)
         self.list_widget.installEventFilter(self)
         root.addWidget(self.list_widget, 1)
 
-        hint = QLabel("↑↓ Nawigacja · Enter = Otwórz · Shift+Enter = 🧴 Zaloguj noszenie · Esc = Zamknij")
-        hint.setProperty("muted", True)
-        hint.setStyleSheet("font-size: 11px; background: transparent;")
-        root.addWidget(hint)
+        self._hint_lbl = QLabel(_DEFAULT_HINT)
+        self._hint_lbl.setProperty("muted", True)
+        self._hint_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        root.addWidget(self._hint_lbl)
 
         self._populate("")
         self.search_edit.setFocus()
+
+    def _restore_hint(self) -> None:
+        self._hint_lbl.setText(_DEFAULT_HINT)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         if (
@@ -100,9 +181,15 @@ class QuickJumpDialog(QDialog):
                 if cur is not None:
                     data = cur.data(Qt.ItemDataRole.UserRole)
                     if isinstance(data, tuple) and len(data) == 2 and data[0] == "perfume":
-                        self.selected_action = ("wear_today", data[1])
-                        self.accept()
+                        target_p = data[1]
+                        if getattr(target_p, "list_type", "owned") == "owned":
+                            self.selected_action = ("wear_today", target_p)
+                            self.accept()
+                            return True
+                        self._hint_lbl.setText("ℹ Szybkie logowanie noszenia działa tylko dla zapachów z Mojej Kolekcji.")
                         return True
+                    self._hint_lbl.setText("ℹ Wybierz perfum z Mojej Kolekcji, aby zalogować noszenie.")
+                    return True
             if obj is self.search_edit and event.key() in (
                 Qt.Key.Key_Up,
                 Qt.Key.Key_Down,
@@ -114,29 +201,107 @@ class QuickJumpDialog(QDialog):
         return super().eventFilter(obj, event)
 
     def _populate(self, raw_query: str) -> None:
-        tokens = [t for t in normalize_search_text(raw_query).split() if t]
+        self._restore_hint()
+        raw_s = (raw_query or "").strip()
+        cmd_only = raw_s.startswith(">")
+        cleaned = raw_s[1:].strip() if cmd_only else raw_s
+        scope_filter = ""
+        cleaned_tokens: list[str] = []
+        for tok in cleaned.split():
+            low_tok = tok.casefold()
+            if not cmd_only and low_tok in ("@mam", "@kolekcja", "@owned"):
+                scope_filter = "owned"
+            elif not cmd_only and low_tok in ("@wl", "@zyczenia", "@życzenia", "@wishlist"):
+                scope_filter = "wishlist"
+            elif not cmd_only and low_tok in ("@sklep", "@sklepy", "@shop"):
+                scope_filter = "shop"
+            else:
+                cleaned_tokens.append(tok)
+        raw_tokens = [t for t in normalize_search_text(" ".join(cleaned_tokens)).split() if t]
+        inc_tokens = [t for t in raw_tokens if not t.startswith("-")]
+        exc_tokens = [t[1:] for t in raw_tokens if t.startswith("-") and len(t) > 1]
+        exc_patterns = _compile_exclude_patterns(exc_tokens)
+
         self.list_widget.clear()
 
-        # 1. Pasujące szybkie komendy
-        for cmd_key, label, hay in self._cmd_entries:
-            if not tokens or all(tok in hay for tok in tokens):
+        def _match_tokens(hay: str) -> bool:
+            if inc_tokens and not all(tok in hay for tok in inc_tokens):
+                return False
+            return not (exc_patterns and any(pat.search(hay) is not None for pat in exc_patterns))
+
+        matched_cmds = (
+            [(ck, lbl) for ck, lbl, hay in self._cmd_entries if _match_tokens(hay)]
+            if not scope_filter
+            else []
+        )
+
+        ranked_perfumes: list[tuple[int, int, str, Perfume]] = []
+        if not cmd_only:
+            full_q = " ".join(inc_tokens)
+            for p, label, title_norm, primary_hay, full_hay in self._perfume_entries:
+                if scope_filter and p.list_type != scope_filter:
+                    continue
+                if not _match_tokens(full_hay):
+                    continue
+                rec_pos = self._recent_rank.get(int(p.id), 9999) if p.id is not None else 9999
+                if not full_q:
+                    rank = 0 if rec_pos < 9999 else 2
+                elif title_norm == full_q or title_norm.startswith(full_q):
+                    rank = 0
+                elif all(tok in primary_hay for tok in inc_tokens):
+                    rank = 1
+                else:
+                    rank = 3
+                ranked_perfumes.append((rank, rec_pos, label, p))
+            ranked_perfumes.sort(key=lambda t: (t[0], t[1], t[2].casefold()))
+
+        def _add_cmds(items: Sequence[tuple[str, str]]) -> None:
+            for cmd_key, label in items:
                 it = QListWidgetItem(label)
                 it.setData(Qt.ItemDataRole.UserRole, ("cmd", cmd_key))
                 self.list_widget.addItem(it)
 
-        # 2. Pasujące perfumy ze wszystkich list
-        added = 0
-        overflow = 0
-        for p, label, hay in self._perfume_entries:
-            if tokens and not all(tok in hay for tok in tokens):
-                continue
-            if added < _MAX_PERFUME_RESULTS:
+        def _add_perfumes(max_count: int = _MAX_PERFUME_RESULTS) -> int:
+            added = 0
+            for _rk, _rc, label, p in ranked_perfumes[:max_count]:
                 it = QListWidgetItem(label)
                 it.setData(Qt.ItemDataRole.UserRole, ("perfume", p))
                 self.list_widget.addItem(it)
                 added += 1
+            return max(0, len(ranked_perfumes) - added)
+
+        if cmd_only:
+            _add_cmds(matched_cmds)
+            overflow = 0
+        elif scope_filter:
+            overflow = _add_perfumes()
+        elif not inc_tokens and not exc_tokens:
+            recent_only = [t for t in ranked_perfumes if t[0] == 0]
+            shown_recent = recent_only[:8]
+            shown_recent_ids = {t[3].id for t in shown_recent if t[3].id is not None}
+            if shown_recent:
+                for _rk, _rc, label, p in shown_recent:
+                    it = QListWidgetItem(label)
+                    it.setData(Qt.ItemDataRole.UserRole, ("perfume", p))
+                    self.list_widget.addItem(it)
+            featured = [(ck, lbl) for ck, lbl in matched_cmds if ck in _FEATURED_CMD_KEYS]
+            rest_cmds = [(ck, lbl) for ck, lbl in matched_cmds if ck not in _FEATURED_CMD_KEYS]
+            _add_cmds(featured)
+            _add_cmds(rest_cmds)
+            if shown_recent:
+                remaining = [t for t in ranked_perfumes if (t[3].id not in shown_recent_ids if t[3].id is not None else t not in shown_recent)]
+                extra_slice = remaining[:20]
+                for _rk, _rc, label, p in extra_slice:
+                    it = QListWidgetItem(label)
+                    it.setData(Qt.ItemDataRole.UserRole, ("perfume", p))
+                    self.list_widget.addItem(it)
+                overflow = max(0, len(remaining) - len(extra_slice))
             else:
-                overflow += 1
+                overflow = _add_perfumes(30)
+        else:
+            # Przy wpisywaniu frazy trafniejsze perfumy idą na górę przed ogólnymi komendami
+            overflow = _add_perfumes()
+            _add_cmds(matched_cmds)
 
         if overflow > 0:
             more = QListWidgetItem(f"… i jeszcze {overflow} wyników — doprecyzuj frazę wyszukiwania")

@@ -8,7 +8,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from src.models import Perfume, parse_note_timestamp
+from src.models import Perfume, days_since_date
 from src.ranking_engine import PerfumeRatingStats
 from src.text_utils import normalize_key
 
@@ -55,14 +55,6 @@ def _to_naive_local(dt: datetime) -> datetime:
     return dt
 
 
-def _days_since(iso_ts: str, now_dt: datetime) -> int | None:
-    dt = parse_note_timestamp(iso_ts)
-    if dt is None:
-        return None
-    now_local = _to_naive_local(now_dt)
-    return max(0, (now_local.date() - dt.date()).days)
-
-
 def _format_worn_ago_pl(days_ago: int) -> str:
     if days_ago <= 0:
         return "noszony dzisiaj"
@@ -84,6 +76,7 @@ def recommend_sotd(
     now_dt: datetime | None = None,
     rng: random.Random | None = None,
     excluded_ids: Iterable[int] | None = None,
+    weather: object | None = None,
 ) -> list[SotdRecommendation]:
     """Zwraca Top K najlepiej dopasowanych perfum z kolekcji na dzisiejszy dzień."""
     if not perfumes:
@@ -108,7 +101,7 @@ def recommend_sotd(
     scored: list[tuple[bool, SotdRecommendation]] = []
     for p in pool:
         pid = int(p.id) if p.id is not None else -1
-        days_ago = _days_since(worn_map[pid], now_ref) if pid in worn_map else None
+        days_ago = days_since_date(worn_map[pid], now_ref) if pid in worn_map else None
         priority_reasons: list[str] = []
         reasons: list[str] = []
         score = 50.0
@@ -186,10 +179,22 @@ def recommend_sotd(
                 priority_reasons.append(_format_worn_ago_pl(days_ago))
             elif days_ago >= 14:
                 score += min(14.0, days_ago * 0.4)
-                reasons.append(f"nienoszony od {days_ago} dni")
+                priority_reasons.append(f"nienoszony od {days_ago} dni")
         else:
             score += 5.0
             reasons.append("jeszcze nielogowany")
+
+        # 6. Miękkie uwzględnienie wilgotności / deszczu / wiatru (jeśli pobrano pogodę Open-Meteo)
+        if weather is not None:
+            hum = getattr(weather, "humidity_pct", None)
+            precip = float(getattr(weather, "precipitation_mm", 0.0) or 0.0)
+            sil = p.metrics.effective_sillage_10()
+            if (precip >= 0.5 or (hum is not None and float(hum) >= 75.0)) and sil is not None:
+                if sil <= 6.5:
+                    score += 4.0
+                    reasons.append("komfortowy przy wilgoci")
+                elif sil >= 8.5:
+                    score -= 3.5
 
         score += rng_obj.uniform(0.0, 4.5)
         final_reasons = [*priority_reasons, *reasons][:3]
@@ -198,9 +203,8 @@ def recommend_sotd(
 
     if tag_clean:
         matching_only = [rec for matched, rec in scored if matched]
-        if matching_only:
-            matching_only.sort(key=lambda r: (-r.score, r.perfume.rank_position, r.perfume.id or 0))
-            return matching_only[: max(1, int(top_k))]
+        matching_only.sort(key=lambda r: (-r.score, r.perfume.rank_position, r.perfume.id or 0))
+        return matching_only[: max(1, int(top_k))]
 
     all_recs = [rec for _, rec in scored]
     all_recs.sort(key=lambda r: (-r.score, r.perfume.rank_position, r.perfume.id or 0))

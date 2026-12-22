@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.models import ITEM_KINDS, VALID_TIERS, Shop, UserProfile
+from src.models import ITEM_KINDS, REMAINING_PCT_PRESETS, VALID_TIERS, Shop, UserProfile
 from src.ui.detail_panel import QUICK_TAGS
 from src.ui.widgets import (
     FlowLayout,
@@ -181,37 +181,41 @@ class BatchActionBar(QFrame):
         for kind in ITEM_KINDS:
             if not kind:
                 continue
-            act = menu.addAction(f"Forma: {kind}")
+            act = menu.addAction(f"Forma: {escape_qt_mnemonic(kind)}")
             act.triggered.connect(lambda _=False, k=kind: self.setKindRequested.emit(k))
         act_clear_kind = menu.addAction("✕ Wyczyść formę")
         act_clear_kind.triggered.connect(lambda: self.setKindRequested.emit(""))
         menu.addSeparator()
         act_vol = menu.addAction("📏 Ustaw pojemność...")
         act_vol.triggered.connect(self._prompt_volume)
+        vol_pre_sub = menu.addMenu("📏 Szybka pojemność")
+        for vtxt in ("1ml", "2ml", "5ml", "10ml", "30ml", "50ml", "75ml", "100ml", "125ml", "200ml"):
+            vol_pre_sub.addAction(vtxt, lambda _=False, v=vtxt: self.setVolumeRequested.emit(v))
         act_clear_vol = menu.addAction("✕ Wyczyść pojemność")
         act_clear_vol.triggered.connect(lambda: self.setVolumeRequested.emit(""))
-        menu.addSeparator()
-        lvl_sub = menu.addMenu("💧 Poziom flakonu")
-        for pct, lbl in (
-            (100, "100% (pełny)"),
-            (75, "75%"),
-            (50, "50%"),
-            (25, "25%"),
-            (10, "10% (końcówka)"),
-            (0, "0% (pusty flakon)"),
-        ):
-            act_p = lvl_sub.addAction(lbl)
-            act_p.triggered.connect(lambda _=False, v=pct: self.setRemainingPctRequested.emit(v))
-        lvl_sub.addSeparator()
-        act_clr_lvl = lvl_sub.addAction("✕ Wyczyść poziom")
-        act_clr_lvl.triggered.connect(lambda: self.setRemainingPctRequested.emit(None))
+        if self._list_type == "owned":
+            menu.addSeparator()
+            lvl_sub = menu.addMenu("💧 Poziom flakonu")
+            for pct, lbl in REMAINING_PCT_PRESETS:
+                act_p = lvl_sub.addAction(lbl)
+                act_p.triggered.connect(lambda _=False, v=pct: self.setRemainingPctRequested.emit(v))
+            lvl_sub.addSeparator()
+
+            def _prompt_pct() -> None:
+                val, ok = QInputDialog.getInt(self, "Własny poziom flakonu", f"Pozostało (%) dla {self._count} pozycji:", 50, 0, 100, 1)
+                if ok:
+                    self.setRemainingPctRequested.emit(val)
+
+            lvl_sub.addAction("Własny %...", _prompt_pct)
+            act_clr_lvl = lvl_sub.addAction("✕ Wyczyść poziom")
+            act_clr_lvl.triggered.connect(lambda: self.setRemainingPctRequested.emit(None))
         return menu
 
     def _build_tags_menu(self) -> QMenu:
         menu = QMenu(self)
         add_sub = menu.addMenu("＋ Dodaj tag")
         for tag in QUICK_TAGS:
-            act = add_sub.addAction(tag)
+            act = add_sub.addAction(escape_qt_mnemonic(tag))
             act.triggered.connect(lambda _=False, t=tag: self.addTagRequested.emit(t))
         add_sub.addSeparator()
         act_custom_add = add_sub.addAction("Własny tag...")
@@ -219,7 +223,7 @@ class BatchActionBar(QFrame):
 
         rem_sub = menu.addMenu("− Usuń tag")
         for tag in QUICK_TAGS:
-            act = rem_sub.addAction(tag)
+            act = rem_sub.addAction(escape_qt_mnemonic(tag))
             act.triggered.connect(lambda _=False, t=tag: self.removeTagRequested.emit(t))
         rem_sub.addSeparator()
         act_custom_rem = rem_sub.addAction("Wpisz tag do usunięcia...")
@@ -257,9 +261,22 @@ class BatchActionBar(QFrame):
         self._count = max(0, int(count))
         self._count_lbl.setText(f"✓ Zaznaczono {self._count}")
         self.setVisible(self._count >= 2)
-        self._btn_compare.setVisible(2 <= self._count <= 4)
+        in_range = 2 <= self._count <= 4
+        self._btn_compare.setVisible(True)
+        self._btn_compare.setEnabled(in_range)
+        self._btn_compare.setToolTip(
+            "Porównaj 2–4 zaznaczone zapachy obok siebie (nuty, akordy, oceny, ceny)"
+            if in_range
+            else f"Wybierz od 2 do 4 pozycji, aby porównać (obecnie: {self._count})"
+        )
         if self._btn_arena is not None:
-            self._btn_arena.setVisible(2 <= self._count <= 4)
+            self._btn_arena.setVisible(True)
+            self._btn_arena.setEnabled(in_range)
+            self._btn_arena.setToolTip(
+                "Otwórz Arenę Testów z zaznaczonymi 2–4 zapachami"
+                if in_range
+                else f"Wybierz od 2 do 4 pozycji, aby wysłać na Arenę (obecnie: {self._count})"
+            )
 
     def set_other_profiles(self, profiles: list[UserProfile]) -> None:
         self._other_profiles = [p for p in profiles if p.id is not None]

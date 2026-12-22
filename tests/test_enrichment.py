@@ -130,7 +130,7 @@ def test_circuit_breaker_and_manual_parfumo_preserves_fragrantica(monkeypatch, t
     assert p.fragrantica_url == "https://www.fragrantica.pl/perfumy/Lattafa-Perfumes/Asad-72821.html"
     assert all("duckduckgo" not in u and "bing" not in u and "fragrantica" not in u for u in called_urls)
 
-    # Zmiana ręcznego linku Fragrantica na inny zapach czyści stare dane po poprzednim
+    # Zmiana ręcznego linku Fragrantica na inny zapach NIE czyści starych danych po błędzie HTTP (B-06)
     p2 = Perfume(
         name="Lattafa Nebras",
         brand="Old Brand",
@@ -139,9 +139,9 @@ def test_circuit_breaker_and_manual_parfumo_preserves_fragrantica(monkeypatch, t
         fragrantica_url="https://www.fragrantica.pl/perfumy/Lattafa-Perfumes/Dynasty-112859.html",
     )
     enricher.enrich_perfume(p2, manual_url="https://www.fragrantica.pl/perfumy/Lattafa-Perfumes/Nebras-78560.html")
-    assert p2.perfumer == ""
-    assert p2.accords == []
-    assert p2.fragrantica_url == "https://www.fragrantica.pl/perfumy/Lattafa-Perfumes/Nebras-78560.html"
+    assert p2.perfumer == "Old Perfumer"
+    assert p2.accords == [Accord("stary", 90.0)]
+    assert p2.fragrantica_url == "https://www.fragrantica.pl/perfumy/Lattafa-Perfumes/Dynasty-112859.html"
 
 
 def test_parse_parfumo_html_votes_and_audience_style():

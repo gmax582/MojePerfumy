@@ -9,10 +9,13 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSplitter,
@@ -23,10 +26,11 @@ from PySide6.QtWidgets import (
 from src.collection_filter import filter_perfumes, normalize_search_text
 from src.deduplicator import PerfumeMatchIndex
 from src.enrichment import open_external_url
-from src.models import ITEM_KINDS, Perfume, Shop, UserProfile, effective_offer_price_per_100ml, parse_price_pln, parse_volume_ml
+from src.models import ITEM_KINDS, Perfume, Shop, UserProfile, effective_offer_price_per_100ml
+from src.pricing import is_perfumehub_deal
 from src.profile_compare import (
-    build_accord_vector,
-    build_note_vector,
+    build_collection_accord_vector,
+    build_collection_note_vector,
     score_candidate_recommendation,
 )
 from src.ui.batch_action_bar import BatchActionBar
@@ -36,6 +40,7 @@ from src.ui.filter_options import (
     SEASON_FILTER_OPTIONS,
     TIME_OF_DAY_FILTER_OPTIONS,
     populate_combo_options,
+    sync_dynamic_combo_items,
 )
 from src.ui.shop_dialogs import (
     ALL_SHOPS_ID,
@@ -48,7 +53,10 @@ from src.ui.shop_dialogs import (
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import (
     DraggablePerfumeList,
+    FlowLayout,
     build_fetch_menu,
+    clear_layout_widgets,
+    escape_qt_mnemonic,
     set_plain_text_format,
     show_plain_message,
 )
@@ -75,13 +83,18 @@ class ShopTab(QWidget):
     shopSelected = Signal(object)  # int (shop_id > 0 lub ALL_SHOPS_ID == -1) lub None
     createShopRequested = Signal(str, str)  # name, notes
     editShopRequested = Signal(int, str, str)  # shop_id, name, notes
+    copyShopToProfileRequested = Signal(int)  # shop_id
     deleteShopRequested = Signal(int)  # shop_id
 
     quickAddRequested = Signal(str)
     pasteOfferSubmitted = Signal(list, bool, bool, object, str)  # entries, replace, enrich, target_shop_id, new_shop_name
+    importPerfumeHubRequested = Signal()
     clearOfferRequested = Signal()
     enrichMissingRequested = Signal()
+    enrichFragranticaRequested = Signal()
+    enrichParfumoRequested = Signal()
     enrichPerfumeHubRequested = Signal()
+    syncFragranticaRequested = Signal()
     syncParfumoRequested = Signal()
     extractRawLinksRequested = Signal()
     orderChanged = Signal(list)
@@ -94,24 +107,36 @@ class ShopTab(QWidget):
     contextMenuRequested = Signal(object, object)
     similarPerfumeClicked = Signal(str)
     shoppingCartRequested = Signal()
+    dealsCenterRequested = Signal()
+    orderOptimizerRequested = Signal()
+    smartViewsChanged = Signal(list)  # list[dict] zapisanych presetów widoków
 
     def __init__(
         self,
         get_owned_cb: Callable[[], list[Perfume]],
         get_wishlist_cb: Callable[[], list[Perfume]],
         *,
+        get_all_shop_cb: Callable[[], list[Perfume]] | None = None,
         get_match_index_cb: Callable[[str], PerfumeMatchIndex] | None = None,
+        get_setting_cb: Callable[[str, str], str] | None = None,
+        set_setting_cb: Callable[[str, str], None] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._get_owned = get_owned_cb
         self._get_wishlist = get_wishlist_cb
+        self._get_all_shop = get_all_shop_cb
         self._get_match_index = get_match_index_cb
+        self._get_setting_cb = get_setting_cb
+        self._set_setting_cb = set_setting_cb
         self._palette = palette
         self._all_shop: list[Perfume] = []
         self._last_shown: list[Perfume] = []
         self._shops: list[Shop] = []
+        self._saved_views: list[dict[str, str]] = []
+        self._saved_view_btns: list[tuple[QPushButton, dict[str, str]]] = []
+        self._other_profiles: list[UserProfile] = []
         self._active_shop_id: int | None = None
         self._haystack_cache: dict[int, str] = {}
         self._taste_cache_sig: tuple[tuple[int | None, int, float, str, int, int], ...] | None = None
@@ -152,10 +177,15 @@ class ShopTab(QWidget):
         self._btn_new_shop.setToolTip("Dodaj nowy sklep lub sprzedawcę (np. dv44)")
         self._btn_new_shop.clicked.connect(self._open_create_shop_dialog)
 
-        self._btn_edit_shop = QPushButton("✎ Zmień nazwę")
-        self._btn_edit_shop.setToolTip("Zmień nazwę lub notatkę wybranego sklepu")
+        self._btn_edit_shop = QPushButton("✎ Edytuj sklep")
+        self._btn_edit_shop.setToolTip("Zmień nazwę, notatkę, koszt wysyłki lub próg darmowej dostawy sklepu")
         self._btn_edit_shop.clicked.connect(self._open_edit_shop_dialog)
         self._btn_edit_shop.setEnabled(False)
+
+        self._btn_copy_shop = QPushButton("📤 Kopiuj do profilu")
+        self._btn_copy_shop.setToolTip("Kopiuje wybrany sklep wraz z pozycjami i cenami do innego profilu")
+        self._btn_copy_shop.clicked.connect(self._on_copy_shop_clicked)
+        self._btn_copy_shop.setEnabled(False)
 
         self._btn_delete_shop = QPushButton("✕ Usuń sklep")
         self._btn_delete_shop.setProperty("variant", "danger")
@@ -167,6 +197,7 @@ class ShopTab(QWidget):
         shop_row.addWidget(self.shop_combo, 1)
         shop_row.addWidget(self._btn_new_shop)
         shop_row.addWidget(self._btn_edit_shop)
+        shop_row.addWidget(self._btn_copy_shop)
         shop_row.addWidget(self._btn_delete_shop)
         sbl.addLayout(shop_row)
 
@@ -194,6 +225,12 @@ class ShopTab(QWidget):
         self._btn_paste_offer.setToolTip("Wklej cennik lub stragan do wybranego albo nowego sklepu")
         self._btn_paste_offer.clicked.connect(self._open_paste_offer_dialog)
 
+        self._btn_import_ph = QPushButton("🌐 Z linku PH")
+        self._btn_import_ph.setToolTip(
+            "Dodaj wszystkie perfumy z linku PerfumeHub.pl (np. /marki/..., tylko dostępne pełne flakony ≥ 50 ml)"
+        )
+        self._btn_import_ph.clicked.connect(self.importPerfumeHubRequested.emit)
+
         self._btn_enrich = QPushButton("🔍 Pobierz dane")
         self._btn_enrich.setToolTip(
             "Automatyczne pobieranie danych (Fragrantica + Parfumo + PerfumeHub), cen lub synchronizacja ocen z Parfumo"
@@ -202,7 +239,10 @@ class ShopTab(QWidget):
             build_fetch_menu(
                 self._btn_enrich,
                 on_missing=self.enrichMissingRequested.emit,
+                on_fragrantica=self.enrichFragranticaRequested.emit,
+                on_parfumo=self.enrichParfumoRequested.emit,
                 on_perfumehub=self.enrichPerfumeHubRequested.emit,
+                on_fragrantica_autosync=self.syncFragranticaRequested.emit,
                 on_parfumo_autosync=self.syncParfumoRequested.emit,
                 on_extract_raw_links=self.extractRawLinksRequested.emit,
                 extract_label="🔗 Odzyskaj linki z tekstu oferty (offline)",
@@ -213,6 +253,15 @@ class ShopTab(QWidget):
         self._btn_cart.setToolTip("Otwiera budżetowy planer zakupów dla ofert ze sklepów i Listy Życzeń")
         self._btn_cart.clicked.connect(self.shoppingCartRequested.emit)
 
+        self._btn_deals = QPushButton("🔥 Okazje")
+        self._btn_deals.setToolTip("Centrum okazji cenowych, historyczne minima (ATL) i alerty cenowe")
+        self._btn_deals.clicked.connect(self.dealsCenterRequested.emit)
+
+        self._btn_opt = QPushButton("🧮 Optymalizuj")
+        self._btn_opt.setToolTip("Optymalizator podziału zamówienia między sklepy z kosztami wysyłki")
+        self._btn_opt.clicked.connect(self.orderOptimizerRequested.emit)
+        self.last_shipping_meta: tuple[float, float | None] | None = None
+
         self._btn_clear_offer = QPushButton("🗑 Wyczyść ofertę")
         self._btn_clear_offer.setProperty("variant", "danger")
         self._btn_clear_offer.setToolTip("Usuwa wszystkie pozycje z aktualnie wybranego sklepu (sam sklep pozostaje)")
@@ -222,8 +271,11 @@ class ShopTab(QWidget):
         top_row.addWidget(self.quick_add_edit, 1)
         top_row.addWidget(self._btn_quick_add)
         top_row.addWidget(self._btn_paste_offer)
+        top_row.addWidget(self._btn_import_ph)
         top_row.addWidget(self._btn_enrich)
         top_row.addWidget(self._btn_cart)
+        top_row.addWidget(self._btn_deals)
+        top_row.addWidget(self._btn_opt)
         top_row.addWidget(self._btn_clear_offer)
         layout.addLayout(top_row)
 
@@ -257,10 +309,12 @@ class ShopTab(QWidget):
 
         self.sort_combo = QComboBox()
         self.sort_combo.addItem("Sortowanie: kolejność oferty", "")
+        self.sort_combo.addItem("Inteligentnie (Fragr. + Parfumo + trwałość)", "smart")
         self.sort_combo.addItem("Cena za 1 ml / 100 ml (od najtańszych)", "price_100_asc")
         self.sort_combo.addItem("Cena za 1 ml / 100 ml (od najdroższych)", "price_100_desc")
         self.sort_combo.addItem("Dopasowanie do mojej kolekcji", "taste_match")
         self.sort_combo.addItem("Ocena Fragrantica (malejąco)", "fragrantica")
+        self.sort_combo.addItem("Ocena Parfumo (malejąco)", "parfumo")
         self.sort_combo.addItem("Trwałość (malejąco)", "longevity")
         self.sort_combo.addItem("Alfabetycznie A→Z", "alpha")
         self.sort_combo.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
@@ -302,6 +356,10 @@ class ShopTab(QWidget):
         self.status_filter.addItem("Brak linku / niepobrane", "missing")
         self.status_filter.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
 
+        self.tag_filter = QComboBox()
+        self.tag_filter.addItem("Tag: wszystkie", "")
+        self.tag_filter.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
+
         for combo in (
             self.sort_combo,
             self.season_filter,
@@ -309,6 +367,7 @@ class ShopTab(QWidget):
             self.gender_filter,
             self.kind_filter,
             self.status_filter,
+            self.tag_filter,
         ):
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(10)
@@ -323,14 +382,31 @@ class ShopTab(QWidget):
         self._btn_copy_filtered.setStyleSheet("padding: 5px 10px; font-size: 12px;")
         self._btn_copy_filtered.clicked.connect(self._copy_shown_offers)
 
+        self._max_p100_spin = QDoubleSpinBox()
+        self._max_p100_spin.setRange(0.0, 10_000.0)
+        self._max_p100_spin.setSingleStep(50.0)
+        self._max_p100_spin.setDecimals(0)
+        self._max_p100_spin.setPrefix("≤ ")
+        self._max_p100_spin.setSuffix(" zł/100ml")
+        self._max_p100_spin.setSpecialValueText("zł/100ml: bez limitu")
+        self._max_p100_spin.setToolTip("Pokazuje wyłącznie pozycje z wyliczoną ceną ≤ podanego limitu za 100 ml")
+        self._max_p100_spin.valueChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
+
         adv_row.addWidget(self.season_filter, 1)
         adv_row.addWidget(self.time_filter, 1)
         adv_row.addWidget(self.gender_filter, 1)
         adv_row.addWidget(self.kind_filter, 1)
         adv_row.addWidget(self.status_filter, 1)
+        adv_row.addWidget(self.tag_filter, 1)
+        adv_row.addWidget(self._max_p100_spin)
         adv_row.addWidget(self._btn_copy_filtered)
         adv_row.addWidget(self._btn_clear_filters)
         layout.addLayout(adv_row)
+
+        self._smart_row = FlowLayout(h_spacing=6, v_spacing=5)
+        self._smart_chip_btns: list[tuple[QPushButton, str]] = []
+        self._rebuild_smart_chips()
+        layout.addLayout(self._smart_row)
 
         self._hint_lbl = set_plain_text_format(
             QLabel(
@@ -391,6 +467,7 @@ class ShopTab(QWidget):
     def _open_create_shop_dialog(self) -> None:
         dlg = ShopEditorDialog([s.name for s in self._shops], parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.saved_name:
+            self.last_shipping_meta = (dlg.saved_shipping_cost_pln, dlg.saved_free_shipping_threshold_pln)
             self.createShopRequested.emit(dlg.saved_name, dlg.saved_notes)
 
     def _open_edit_shop_dialog(self) -> None:
@@ -399,6 +476,7 @@ class ShopTab(QWidget):
             return
         dlg = ShopEditorDialog([s.name for s in self._shops], shop=shop, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.saved_name:
+            self.last_shipping_meta = (dlg.saved_shipping_cost_pln, dlg.saved_free_shipping_threshold_pln)
             self.editShopRequested.emit(int(shop.id), dlg.saved_name, dlg.saved_notes)
 
     def _on_delete_shop_clicked(self) -> None:
@@ -417,6 +495,25 @@ class ShopTab(QWidget):
         if reply == QMessageBox.StandardButton.Yes:
             self.deleteShopRequested.emit(int(shop.id))
 
+    def _on_copy_shop_clicked(self) -> None:
+        shop = self.current_shop()
+        if shop is None or shop.id is None:
+            return
+        self.copyShopToProfileRequested.emit(int(shop.id))
+
+    def _sync_copy_shop_btn(self) -> None:
+        cur_shop = self.current_shop()
+        can_copy = cur_shop is not None and bool(self._other_profiles)
+        self._btn_copy_shop.setEnabled(can_copy)
+        if not self._other_profiles:
+            self._btn_copy_shop.setToolTip("Utwórz drugi profil domownika, aby skopiować tam wybrany sklep")
+        elif cur_shop is None:
+            self._btn_copy_shop.setToolTip("Wybierz konkretny sklep (zamiast widoku wszystkich sklepów), aby go skopiować")
+        else:
+            self._btn_copy_shop.setToolTip(
+                f"Kopiuje sklep „{cur_shop.name}” ({cur_shop.item_count} poz.) wraz z cenami i pojemnościami do innego profilu"
+            )
+
     def _emit_quick_add(self) -> None:
         if self._active_shop_id == ALL_SHOPS_ID:
             return
@@ -426,13 +523,16 @@ class ShopTab(QWidget):
 
     def _open_paste_offer_dialog(self) -> None:
         cur = self.current_shop()
+        all_shop_items = list(self._get_all_shop()) if self._get_all_shop is not None else list(self._all_shop)
         dlg = PasteShopOfferDialog(
             self._get_owned(),
             self._get_wishlist(),
             existing_shop_count=cur.item_count if cur is not None else len(self._all_shop),
-            existing_shop_perfumes=list(self._all_shop),
+            existing_shop_perfumes=all_shop_items,
             shops=self._shops,
             active_shop_id=self._active_shop_id,
+            get_setting_cb=self._get_setting_cb,
+            set_setting_cb=self._set_setting_cb,
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_data is not None:
@@ -475,7 +575,9 @@ class ShopTab(QWidget):
         self.detail_panel.set_palette_theme(palette)
 
     def set_other_profiles(self, profiles: list[UserProfile]) -> None:
+        self._other_profiles = list(profiles)
         self.batch_bar.set_other_profiles(profiles)
+        self._sync_copy_shop_btn()
 
     def focus_search(self) -> None:
         self.search_edit.setFocus()
@@ -501,6 +603,196 @@ class ShopTab(QWidget):
         self.invalidate_taste_cache()
         self.quick_add_edit.clear()
         self.clear_all_filters(emit_if_same_id=False)
+
+    def set_saved_views(self, views: list[dict[str, str]]) -> None:
+        self._saved_views = [dict(v) for v in views if isinstance(v, dict) and v.get("name")][:16]
+        self._rebuild_smart_chips()
+
+    def _current_filter_config(self) -> dict[str, str]:
+        return {
+            "query": self.search_edit.text().strip(),
+            "season": str(self.season_filter.currentData() or ""),
+            "time_of_day": str(self.time_filter.currentData() or ""),
+            "gender": str(self.gender_filter.currentData() or ""),
+            "kind": str(self.kind_filter.currentData() or ""),
+            "status": str(self.status_filter.currentData() or ""),
+            "tag": str(self.tag_filter.currentData() or ""),
+            "sort_key": str(self.sort_combo.currentData() or ""),
+            "max_p100": f"{self._max_p100_spin.value():.0f}" if self._max_p100_spin.value() > 0 else "",
+        }
+
+    def _rebuild_smart_chips(self) -> None:
+        clear_layout_widgets(self._smart_row)
+        self._smart_chip_btns = []
+        for label, status_key in (
+            ("🔥 Okazje < PH", "deals_ph"),
+            ("🆕 Nie mam w kolekcji", "not_owned"),
+            ("💰 Z ceną / 100 ml", "has_price100"),
+            ("🔍 Brak linku", "missing"),
+        ):
+            chip = QPushButton(label)
+            chip.setProperty("variant", "chip")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.clicked.connect(lambda _=False, sk=status_key: self._toggle_status_chip(sk))
+            self._smart_row.addWidget(chip)
+            self._smart_chip_btns.append((chip, status_key))
+        self._saved_view_btns = []
+        for idx, view in enumerate(self._saved_views):
+            name = str(view.get("name") or "").strip()
+            if not name:
+                continue
+            vbtn = QPushButton(f"🔖 {escape_qt_mnemonic(name)}")
+            vbtn.setProperty("variant", "chip")
+            vbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            vbtn.setToolTip("Kliknij, aby zastosować zapisany widok sklepu (PPM: zmień nazwę / nadpisz / usuń)")
+            vbtn.clicked.connect(lambda _=False, v=view: self._apply_saved_view(v))
+            vbtn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            vbtn.customContextMenuRequested.connect(
+                lambda pos, i=idx, b=vbtn, vn=name: self._show_saved_view_menu(b, pos, i, vn)
+            )
+            self._smart_row.addWidget(vbtn)
+            self._saved_view_btns.append((vbtn, view))
+        btn_save = QPushButton("💾 Zapisz widok")
+        btn_save.setProperty("variant", "chip")
+        btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_save.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+        btn_save.setToolTip("Zapisuje bieżące filtry sklepu jako szybki przycisk w tym profilu")
+        btn_save.clicked.connect(self._on_save_current_view)
+        self._smart_row.addWidget(btn_save)
+        self._refresh_shop_chip_highlights()
+
+    def _apply_saved_view(self, cfg: dict[str, str]) -> None:
+        self._search_timer.stop()
+        self.search_edit.blockSignals(True)
+        self.search_edit.setText(str(cfg.get("query") or ""))
+        self.search_edit.blockSignals(False)
+        for combo, key in (
+            (self.season_filter, "season"),
+            (self.time_filter, "time_of_day"),
+            (self.gender_filter, "gender"),
+            (self.kind_filter, "kind"),
+            (self.status_filter, "status"),
+            (self.tag_filter, "tag"),
+            (self.sort_combo, "sort_key"),
+        ):
+            combo.blockSignals(True)
+            idx = combo.findData(str(cfg.get(key) or ""))
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
+        raw_max = str(cfg.get("max_p100") or "").strip()
+        self._max_p100_spin.blockSignals(True)
+        self._max_p100_spin.setValue(float(raw_max) if raw_max.isdigit() else 0.0)
+        self._max_p100_spin.blockSignals(False)
+        self.apply_filter(emit_if_same_id=False)
+
+    def _on_save_current_view(self) -> None:
+        cfg = self._current_filter_config()
+        if not any(cfg.values()):
+            show_plain_message(
+                self,
+                "Brak aktywnych filtrów",
+                "Ustaw wyszukiwanie, sortowanie lub filtr, aby zapisać szybki widok sklepów.",
+                icon=QMessageBox.Icon.Information,
+            )
+            return
+        name, ok = QInputDialog.getText(self, "Zapisz widok sklepów", "Nazwa szybkiego widoku:")
+        clean = name.strip()[:28]
+        if not ok or not clean:
+            return
+        if any(v.get("name") == clean for v in self._saved_views):
+            reply = show_plain_message(
+                self,
+                "Nadpisać istniejący widok?",
+                f"Widok „{clean}” już istnieje. Zastąpić go bieżącymi filtrami?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        cfg["name"] = clean
+        self._saved_views = [v for v in self._saved_views if v.get("name") != clean]
+        self._saved_views.append(cfg)
+        self._saved_views = self._saved_views[-16:]
+        self._rebuild_smart_chips()
+        self.smartViewsChanged.emit(list(self._saved_views))
+
+    def _show_saved_view_menu(self, btn: QPushButton, pos, index: int, view_name: str) -> None:
+        menu = QMenu(btn)
+        act_ren = menu.addAction("✏️ Zmień nazwę")
+        act_ovr = menu.addAction("🔄 Nadpisz bieżącymi filtrami")
+        menu.addSeparator()
+        act_del = menu.addAction(f"🗑 Usuń widok „{escape_qt_mnemonic(view_name)}”")
+        chosen = menu.exec(btn.mapToGlobal(pos))
+        if chosen is None or not (0 <= index < len(self._saved_views)):
+            return
+        if chosen == act_ren:
+            new_name, ok = QInputDialog.getText(self, "Zmień nazwę widoku", "Nowa nazwa:", text=view_name)
+            clean = new_name.strip()[:28]
+            if ok and clean and clean != view_name:
+                if any(i != index and v.get("name") == clean for i, v in enumerate(self._saved_views)):
+                    reply = show_plain_message(
+                        self,
+                        "Nadpisać istniejący widok?",
+                        f"Widok „{clean}” już istnieje. Zastąpić go?",
+                        icon=QMessageBox.Icon.Question,
+                        buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        default_button=QMessageBox.StandardButton.No,
+                    )
+                    if reply != QMessageBox.StandardButton.Yes:
+                        return
+                self._saved_views = [v for i, v in enumerate(self._saved_views) if i == index or v.get("name") != clean]
+                for v in self._saved_views:
+                    if v.get("name") == view_name:
+                        v["name"] = clean
+                        break
+                self._rebuild_smart_chips()
+                self.smartViewsChanged.emit(list(self._saved_views))
+        elif chosen == act_ovr:
+            cfg = self._current_filter_config()
+            if any(cfg.values()):
+                cfg["name"] = view_name
+                self._saved_views[index] = cfg
+                self._rebuild_smart_chips()
+                self.smartViewsChanged.emit(list(self._saved_views))
+            else:
+                show_plain_message(
+                    self,
+                    "Brak aktywnych filtrów",
+                    "Ustaw wyszukiwanie lub przynajmniej jeden filtr przed nadpisaniem widoku.",
+                    icon=QMessageBox.Icon.Information,
+                )
+        elif chosen == act_del:
+            self._saved_views.pop(index)
+            self._rebuild_smart_chips()
+            self.smartViewsChanged.emit(list(self._saved_views))
+
+    def _toggle_status_chip(self, status_key: str) -> None:
+        cur_val = str(self.status_filter.currentData() or "")
+        target_val = "" if cur_val == status_key else status_key
+        idx = self.status_filter.findData(target_val)
+        self.status_filter.setCurrentIndex(idx if idx >= 0 else 0)
+
+    def _refresh_shop_chip_highlights(self) -> None:
+        cur_val = str(self.status_filter.currentData() or "")
+        for btn, sk in getattr(self, "_smart_chip_btns", []):
+            if cur_val == sk:
+                btn.setStyleSheet(
+                    f"padding: 3px 9px; font-size: 11px; font-weight: 700; "
+                    f"border: 1px solid {self._palette.accent}; color: {self._palette.accent};"
+                )
+            else:
+                btn.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+        cur_cfg = self._current_filter_config()
+        for btn, view in getattr(self, "_saved_view_btns", []):
+            matches = all(str(view.get(k) or "") == str(cur_cfg.get(k) or "") for k in cur_cfg)
+            if matches and any(cur_cfg.values()):
+                btn.setStyleSheet(
+                    f"padding: 3px 9px; font-size: 11px; font-weight: 700; "
+                    f"border: 1px solid {self._palette.accent}; color: {self._palette.accent};"
+                )
+            else:
+                btn.setStyleSheet("padding: 3px 9px; font-size: 11px;")
 
     def _sync_shop_controls(self) -> None:
         self.shop_combo.blockSignals(True)
@@ -533,6 +825,7 @@ class ShopTab(QWidget):
 
         self._btn_edit_shop.setEnabled(cur_shop is not None)
         self._btn_delete_shop.setEnabled(cur_shop is not None)
+        self._sync_copy_shop_btn()
         self._btn_clear_offer.setEnabled(cur_shop is not None and bool(self._all_shop))
         self._btn_enrich.setEnabled(bool(self._all_shop))
 
@@ -547,13 +840,27 @@ class ShopTab(QWidget):
         else:
             self.quick_add_edit.setPlaceholderText("＋ Dodaj pozycję (utworzy domyślny sklep) lub kliknij „＋ Nowy sklep”...")
 
-        if cur_shop is not None and cur_shop.notes:
-            self._shop_notes_lbl.setText(f"📝 {cur_shop.notes}")
-            self._shop_notes_lbl.show()
+        if cur_shop is not None:
+            meta_parts: list[str] = []
+            if float(cur_shop.shipping_cost_pln or 0.0) > 0:
+                ship_s = f"🚚 wysyłka {float(cur_shop.shipping_cost_pln):.2f} zł"
+                if cur_shop.free_shipping_threshold_pln and cur_shop.free_shipping_threshold_pln > 0:
+                    ship_s += f" (gratis od {float(cur_shop.free_shipping_threshold_pln):.0f} zł)"
+                meta_parts.append(ship_s)
+            elif cur_shop.free_shipping_threshold_pln and cur_shop.free_shipping_threshold_pln > 0:
+                meta_parts.append(f"🚚 gratis od {float(cur_shop.free_shipping_threshold_pln):.0f} zł")
+            if cur_shop.notes:
+                meta_parts.append(f"📝 {cur_shop.notes}")
+            if meta_parts:
+                self._shop_notes_lbl.setText("  ·  ".join(meta_parts))
+                self._shop_notes_lbl.show()
+            else:
+                self._shop_notes_lbl.hide()
         else:
             self._shop_notes_lbl.hide()
 
         self.shop_list.set_show_shop_badges(is_all_view)
+        self.shop_list.set_show_rank_badges(not is_all_view)
         self.detail_panel.set_available_shops(self._shops)
         self.batch_bar.set_available_shops(self._shops, current_shop_id=cur_shop.id if cur_shop else None)
 
@@ -565,15 +872,21 @@ class ShopTab(QWidget):
         shops: list[Shop] | None = None,
         active_shop_id: int | None = None,
         keep_selected_id: int | None = None,
+        keep_selected_ids: set[int] | None = None,
         emit_if_same_id: bool = True,
     ) -> None:
         self._all_shop = list(perfumes)
         self._haystack_cache = haystack_cache
+        self._sync_dynamic_filters()
         if shops is not None:
             self._shops = list(shops)
             self._active_shop_id = active_shop_id
         self._sync_shop_controls()
-        self.apply_filter(keep_selected_id=keep_selected_id, emit_if_same_id=emit_if_same_id)
+        self.apply_filter(
+            keep_selected_id=keep_selected_id,
+            keep_selected_ids=keep_selected_ids,
+            emit_if_same_id=emit_if_same_id,
+        )
 
     def sync_order(self, ordered_ids: list[int]) -> None:
         """Synchronizuje wewnętrzną kolejność `_all_shop` po ręcznym przestawieniu Drag & Drop."""
@@ -601,12 +914,23 @@ class ShopTab(QWidget):
                 break
         if not found:
             return
+        if perfume.id is not None:
+            pid = int(perfume.id)
+            self._haystack_cache.pop(pid, None)
+            self._taste_score_cache.pop(pid, None)
         self.shop_list.update_perfume_item(perfume)
+        self._sync_dynamic_filters()
         if update_detail and self.detail_panel.current_perfume_id() == perfume.id:
             if external_only:
                 self.detail_panel.refresh_external_fields(perfume, sync_parfumo_inputs=sync_parfumo)
             else:
                 self.detail_panel.set_perfume(perfume)
+
+    def _sync_dynamic_filters(self) -> None:
+        all_tags = [t for p in self._all_shop for t in (p.user_tags or [])]
+        sync_dynamic_combo_items(self.tag_filter, all_tags, all_label="Tag: wszystkie", item_prefix="🏷 ")
+        all_kinds = [p.item_kind for p in self._all_shop if (p.item_kind or "").strip()]
+        sync_dynamic_combo_items(self.kind_filter, all_kinds, all_label="Forma: wszystkie")
 
     def update_perfumes_in_view(
         self,
@@ -630,6 +954,11 @@ class ShopTab(QWidget):
                 matched.append(updated)
         if not matched:
             return
+        for p in matched:
+            if p.id is not None:
+                pid = int(p.id)
+                self._haystack_cache.pop(pid, None)
+                self._taste_score_cache.pop(pid, None)
         self.shop_list.update_perfume_items(matched)
         cur_id = self.detail_panel.current_perfume_id()
         if update_detail and cur_id is not None and int(cur_id) in by_id:
@@ -650,11 +979,16 @@ class ShopTab(QWidget):
             self.gender_filter,
             self.kind_filter,
             self.status_filter,
+            self.tag_filter,
             self.sort_combo,
         ):
             combo.blockSignals(True)
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
+        if hasattr(self, "_max_p100_spin"):
+            self._max_p100_spin.blockSignals(True)
+            self._max_p100_spin.setValue(0.0)
+            self._max_p100_spin.blockSignals(False)
         self.apply_filter(emit_if_same_id=emit_if_same_id)
 
     def _get_owned_taste_vectors(self) -> tuple[dict[str, float], dict[str, float], float, float, float]:
@@ -666,8 +1000,8 @@ class ShopTab(QWidget):
         if self._taste_cache_val is not None and self._taste_cache_sig == sig:
             return self._taste_cache_val
         self._taste_score_cache.clear()
-        my_acc, _ = build_accord_vector(owned, weighted_by_preference=True)
-        my_notes, _ = build_note_vector(owned, weighted_by_preference=True)
+        my_acc, _ = build_collection_accord_vector(owned, weighted_by_preference=True)
+        my_notes, _ = build_collection_note_vector(owned, weighted_by_preference=True)
         my_acc_norm = math.sqrt(sum(v * v for v in my_acc.values())) if my_acc else 0.0
         max_acc = max(my_acc.values()) if my_acc else 1.0
         max_note = max(my_notes.values()) if my_notes else 1.0
@@ -720,8 +1054,28 @@ class ShopTab(QWidget):
                     p.rank_position,
                 ),
             )
+        if sort_key == "smart":
+            return sorted(
+                items,
+                key=lambda p: (
+                    (val := p.metrics.smart_community_score()) is not None,
+                    val if val is not None else 0.0,
+                    p.metrics.fragrantica_votes + p.metrics.parfumo_scent_votes,
+                ),
+                reverse=True,
+            )
         if sort_key == "fragrantica":
             return sorted(items, key=lambda p: p.metrics.fragrantica_rating or 0.0, reverse=True)
+        if sort_key == "parfumo":
+            return sorted(
+                items,
+                key=lambda p: (
+                    p.metrics.parfumo_scent is not None,
+                    p.metrics.parfumo_scent or 0.0,
+                    p.metrics.parfumo_scent_votes,
+                ),
+                reverse=True,
+            )
         if sort_key == "longevity":
             return sorted(items, key=lambda p: p.metrics.effective_longevity_10() or 0.0, reverse=True)
         if sort_key == "taste_match":
@@ -741,6 +1095,7 @@ class ShopTab(QWidget):
         _text=None,
         keep_selected_id: int | None = None,
         *,
+        keep_selected_ids: set[int] | None = None,
         emit_if_same_id: bool = False,
     ) -> None:
         q = self.search_edit.text().strip()
@@ -749,10 +1104,14 @@ class ShopTab(QWidget):
         gender_f = str(self.gender_filter.currentData() or "")
         kind_f = str(self.kind_filter.currentData() or "")
         status_f = str(self.status_filter.currentData() or "")
+        tag_f = str(self.tag_filter.currentData() or "")
         sort_key = str(self.sort_combo.currentData() or "")
+        max_p100 = float(self._max_p100_spin.value()) if hasattr(self, "_max_p100_spin") else 0.0
 
-        active_count = sum(1 for x in (q, season_f, time_f, gender_f, kind_f, status_f, sort_key) if x)
-        is_filtered = bool(q or season_f or time_f or gender_f or kind_f or status_f)
+        active_count = sum(1 for x in (q, season_f, time_f, gender_f, kind_f, status_f, tag_f, sort_key) if x)
+        if max_p100 > 0:
+            active_count += 1
+        is_filtered = bool(q or season_f or time_f or gender_f or kind_f or status_f or tag_f or max_p100 > 0)
         is_sorted = bool(sort_key)
         if active_count > 0:
             self._btn_clear_filters.setText(f"✕ Wyczyść ({active_count})")
@@ -772,9 +1131,10 @@ class ShopTab(QWidget):
                 gender_f=gender_f,
                 kind_f=kind_f,
                 status_f=base_status,
+                tag_f=tag_f,
                 haystack_cache=self._haystack_cache,
             )
-            if (q or season_f or time_f or gender_f or kind_f or base_status)
+            if (q or season_f or time_f or gender_f or kind_f or base_status or tag_f)
             else list(self._all_shop)
         )
 
@@ -786,18 +1146,15 @@ class ShopTab(QWidget):
             )
             filtered = [p for p in filtered if owned_idx.find_match(p.display_title, mode="smart") is None]
         elif status_f == "deals_ph":
-            deals: list[Perfume] = []
-            for p in filtered:
-                ph100 = p.metrics.perfumehub_price_per_100ml
-                own_pr = parse_price_pln(p.price)
-                own_vol = parse_volume_ml(p.volume)
-                if ph100 and ph100 > 0 and own_pr and own_vol and own_vol > 0:
-                    own100 = (own_pr / own_vol) * 100.0
-                    if own100 <= ph100 * 0.95:
-                        deals.append(p)
-            filtered = deals
+            filtered = [p for p in filtered if is_perfumehub_deal(p)]
         elif status_f == "has_price100":
             filtered = [p for p in filtered if _effective_price_per_100ml(p) is not None]
+        if max_p100 > 0:
+            filtered = [
+                p
+                for p in filtered
+                if (eff := _effective_price_per_100ml(p)) is not None and eff <= max_p100 + 1e-6
+            ]
 
         shown = self._sort_items(filtered, sort_key)
         self._last_shown = shown
@@ -832,21 +1189,30 @@ class ShopTab(QWidget):
         self._btn_down.setEnabled(can_reorder)
         self._btn_top.setEnabled(can_reorder)
 
+        p100_vals = [v for p in shown if (v := _effective_price_per_100ml(p)) is not None and v > 0]
+        deals_cnt = sum(1 for p in shown if is_perfumehub_deal(p))
+        stats_bits: list[str] = []
+        if deals_cnt:
+            stats_bits.append(f"🔥 okazji < PH: {deals_cnt}")
+        if p100_vals:
+            stats_bits.append(f"śr. {sum(p100_vals) / len(p100_vals):.0f} zł/100ml")
+        stats_suffix = f"  ·  {' · '.join(stats_bits)}" if stats_bits else ""
+
         if is_filtered or is_sorted:
             scope_txt = f"sklepu „{cur_shop.name}”" if cur_shop is not None else "wszystkich sklepów"
             self._hint_lbl.setText(
-                f"🔎 Wyświetlono {len(shown)}/{len(self._all_shop)} pozycji z {scope_txt}. "
+                f"🔎 Wyświetlono {len(shown)}/{len(self._all_shop)} pozycji z {scope_txt}{stats_suffix}. "
                 "Wyczyść filtry/sortowanie, aby ręcznie przestawiać kolejność."
             )
         elif is_all_view:
             self._hint_lbl.setText(
-                f"💡 Widok wszystkich sklepów ({len(self._all_shop)} poz. z {len(self._shops)} sklepów) — "
-                "porównuj ceny za 100 ml lub wpisz nazwę sprzedawcy w wyszukiwarce. Wybierz konkretny sklep, aby zmieniać kolejność."
+                f"💡 Widok wszystkich sklepów ({len(self._all_shop)} poz. z {len(self._shops)} sklepów){stats_suffix} — "
+                "porównuj ceny za 100 ml lub wpisz nazwę sprzedawcy w wyszukiwarce."
             )
         elif cur_shop is not None:
             self._hint_lbl.setText(
-                f"💡 Sklep „{cur_shop.name}” — dodawaj linki PerfumeHub do przeliczenia za 100 ml, "
-                "użyj Ctrl/Shift do akcji zbiorczych i przenoś wybrane na Listę Życzeń, do Kolekcji lub innego sklepu."
+                f"💡 Sklep „{cur_shop.name}” ({len(self._all_shop)} poz.){stats_suffix} — dodawaj linki PerfumeHub do przeliczenia za 100 ml, "
+                "użyj Ctrl/Shift do akcji zbiorczych."
             )
         else:
             self._hint_lbl.setText(
@@ -856,8 +1222,10 @@ class ShopTab(QWidget):
         self.shop_list.load_perfumes(
             shown,
             keep_selected_id=keep_selected_id,
+            keep_selected_ids=keep_selected_ids,
             emit_if_same_id=emit_if_same_id,
         )
+        self._refresh_shop_chip_highlights()
 
     def _copy_shown_offers(self) -> None:
         if not self._last_shown:
@@ -866,8 +1234,11 @@ class ShopTab(QWidget):
         for idx, p in enumerate(self._last_shown, start=1):
             vol = f" ({p.volume.strip()})" if p.volume.strip() else ""
             pr = f" — {p.price.strip()}" if p.price.strip() else ""
+            eff = _effective_price_per_100ml(p)
+            p100 = f" [{eff:.0f} zł/100ml]" if eff is not None else ""
             shop = f" [{p.shop_name}]" if p.shop_name else ""
-            lines.append(f"{idx}. {p.display_title}{vol}{pr}{shop}")
+            link = f" {p.primary_link}" if p.primary_link else ""
+            lines.append(f"{idx}. {p.display_title}{vol}{pr}{p100}{shop}{link}")
         from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
 
         copy_text_with_button_feedback(

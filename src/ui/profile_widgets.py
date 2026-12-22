@@ -15,8 +15,9 @@ from PySide6.QtWidgets import (
 )
 
 from src.models import UserProfile
+from src.text_utils import pl_plural
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import ensure_contrast_text_color, plain_label
+from src.ui.widgets import ensure_contrast_text_color, plain_label, plain_tooltip
 
 
 class ProfileAvatarWidget(QWidget):
@@ -149,6 +150,8 @@ class SidebarProfileCard(QFrame):
         lock = " 🔒" if profile.has_pin else ""
         shown_name = profile.name if len(profile.name) <= 16 else profile.name[:15] + "…"
         self._name_lbl.setText(f"{shown_name}{lock}")
+        base_tip = "Kliknij, aby przełączyć, edytować lub dodać profil domownika [Ctrl+Shift+P]"
+        self.setToolTip(plain_tooltip(f"{profile.name}\n{base_tip}") if len(profile.name) > 16 else base_tip)
         self._avatar.set_avatar(
             color=profile.avatar_color,
             icon=profile.avatar_icon,
@@ -194,7 +197,8 @@ class ProfileTileCard(QFrame):
         self._can_delete = can_delete
         self.setProperty("profileTile", True)
         self.setProperty("currentProfile", is_current)
-        self.setFixedSize(206, 214)
+        self.setMinimumSize(206, 228)
+        self.setMaximumWidth(220)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
@@ -222,7 +226,7 @@ class ProfileTileCard(QFrame):
         self._menu_btn = QPushButton("⋮")
         self._menu_btn.setProperty("variant", "ghost")
         self._menu_btn.setAutoDefault(False)
-        self._menu_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._menu_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._menu_btn.setFixedSize(26, 26)
         self._menu_btn.setStyleSheet("padding: 0px; font-size: 15px; font-weight: 700;")
         self._menu_btn.setToolTip("Edytuj lub usuń profil")
@@ -251,9 +255,10 @@ class ProfileTileCard(QFrame):
         else:
             stats_txt = f"{profile.owned_count} w kolekcji · {profile.wishlist_count} życzeń"
             if profile.shops_count > 1:
-                stats_txt += f" · {profile.shops_count} skl. ({profile.shop_count})"
+                shop_word = pl_plural(profile.shops_count, "sklep", "sklepy", "sklepów")
+                stats_txt += f" · {profile.shops_count} {shop_word} ({profile.shop_count})"
             elif profile.shop_count > 0:
-                stats_txt += f" · {profile.shop_count} sklep"
+                stats_txt += f" · {profile.shop_count} w sklepie"
         stats_lbl = plain_label(stats_txt)
         stats_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         stats_lbl.setWordWrap(True)
@@ -304,7 +309,8 @@ class AddProfileTileCard(QFrame):
         super().__init__(parent)
         self.setProperty("profileTile", True)
         self.setProperty("addTile", True)
-        self.setFixedSize(206, 214)
+        self.setMinimumSize(206, 228)
+        self.setMaximumWidth(220)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 

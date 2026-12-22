@@ -33,12 +33,26 @@ _FRAGRANTICA_COM_PERFUME_RE = re.compile(
 )
 
 
+_FRAGRANTICA_PL_PERFUME_RE = re.compile(
+    r"^https?://(?:www\.)?fragrantica\.pl/perfumy/([^?#]+)$",
+    re.IGNORECASE,
+)
+
+
 def to_fragrantica_pl_url(url: str) -> str:
     """Zamienia adres perfum fragrantica.com/perfume/... na odpowiednik fragrantica.pl/perfumy/..."""
     m = _FRAGRANTICA_COM_PERFUME_RE.match(url.strip())
     if not m:
         return ""
     return f"https://www.fragrantica.pl/perfumy/{m.group(1)}"
+
+
+def to_fragrantica_com_url(url: str) -> str:
+    """Zamienia adres perfum fragrantica.pl/perfumy/... na odpowiednik fragrantica.com/perfume/..."""
+    m = _FRAGRANTICA_PL_PERFUME_RE.match(url.strip())
+    if not m:
+        return ""
+    return f"https://www.fragrantica.com/perfume/{m.group(1)}"
 
 GENDER_KEYS = ("male", "male_unisex", "unisex", "female_unisex", "female")
 GENDER_LABELS = {
@@ -82,7 +96,7 @@ def _decode_ddg_href(href: str) -> str:
     if href.startswith("//"):
         href = "https:" + href
     parsed = safe_urlparse(href)
-    if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+    if host_matches_domain(parsed.hostname or "", "duckduckgo.com") and parsed.path.startswith("/l/"):
         qs = parse_qs(parsed.query)
         uddg = qs.get("uddg", [""])[0]
         if uddg:
@@ -94,7 +108,7 @@ def _decode_bing_href(href: str) -> str:
     if not href:
         return ""
     parsed = safe_urlparse(href)
-    if "bing.com" in parsed.netloc and parsed.path.startswith("/ck/a"):
+    if host_matches_domain(parsed.hostname or "", "bing.com") and parsed.path.startswith("/ck/a"):
         qs = parse_qs(parsed.query)
         u_val = qs.get("u", [""])[0]
         if u_val.startswith("a1"):
@@ -120,6 +134,14 @@ _NOTES_DESC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     ("base", re.compile(r"(?:nutami\s+bazy\s+są|nutą\s+bazy\s+jest|base\s+notes?\s+(?:are|is))\s+([^;.]+)", re.IGNORECASE)),
+    (
+        "general",
+        re.compile(
+            r"(?:(?:Perfumy|Kompozycja)\s+zawieraj[ąa]\s+taki[e]?\s+składnik[i]?,?\s+jak|"
+            r"The\s+fragrance\s+features|Fragrance\s+notes\s+(?:are|include))\s+([^;.]+)",
+            re.IGNORECASE,
+        ),
+    ),
 )
 _PERFUME_VOTES_RE = re.compile(r"""perfume-votes=(?:"([^"]+)"|'([^']+)')""")
 _URL_PARTS_RE = re.compile(r"/(?:perfumy|perfume)/([^/]+)/([^/]+)-(\d+)\.html", re.IGNORECASE)
@@ -155,6 +177,8 @@ def _parse_notes_from_description(desc: str) -> PerfumeNotes:
         return [p.strip(" .;") for p in parts if p.strip(" .;")]
 
     for attr, pat in _NOTES_DESC_PATTERNS:
+        if attr == "general" and notes.has_any():
+            continue
         m = pat.search(desc)
         if m:
             setattr(notes, attr, _split_list(m.group(1)))
@@ -436,46 +460,51 @@ def _parse_pyramid(soup: BeautifulSoup, desc: str) -> PerfumeNotes:
                 setattr(notes, attr, _extract_level_notes(lvl_el))
 
         if not notes.has_any():
+            flat_el = pyr.find("pyramid-level-new", attrs={"notes": "ingredients"}) or pyr.find("pyramid-level-new")
+            if flat_el:
+                notes.general = _extract_level_notes(flat_el)
+
+        if not notes.has_any():
             h4s = pyr.find_all("h4")
-            if h4s:
-                for h4 in h4s:
-                    htxt = h4.get_text(" ", strip=True).lower()
-                    nxt = h4.find_next_sibling()
-                    if not nxt:
-                        continue
-                    extracted = [
-                        t
-                        for child in nxt.find_all("a")
-                        if (
-                            t := (
-                                child.get_text(" ", strip=True)
-                                or (child.parent.get_text(" ", strip=True) if child.parent else "")
-                            )
+            for h4 in h4s:
+                htxt = h4.get_text(" ", strip=True).lower()
+                nxt = h4.find_next_sibling()
+                if not nxt:
+                    continue
+                extracted = [
+                    t
+                    for child in nxt.find_all("a")
+                    if (
+                        t := (
+                            child.get_text(" ", strip=True)
+                            or (child.parent.get_text(" ", strip=True) if child.parent else "")
                         )
-                    ]
-                    extracted = list(dict.fromkeys(extracted))
-                    if not extracted:
-                        raw_items = [x.strip() for x in nxt.get_text("|", strip=True).split("|") if x.strip()]
-                        extracted = [x for x in raw_items if 1 < len(x) < 40]
-                    if "głow" in htxt or "top" in htxt:
-                        notes.top = extracted
-                    elif "serc" in htxt or "middle" in htxt or "heart" in htxt:
-                        notes.middle = extracted
-                    elif "baz" in htxt or "base" in htxt:
-                        notes.base = extracted
-            else:
-                notes.general = list(
-                    dict.fromkeys(
-                        t
-                        for a in pyr.select('a[href*="/nuty/"], a[href*="/notes/"]')
-                        if (
-                            t := (
-                                a.get_text(" ", strip=True)
-                                or (a.parent.get_text(" ", strip=True) if a.parent else "")
-                            )
+                    )
+                ]
+                extracted = list(dict.fromkeys(extracted))
+                if not extracted:
+                    raw_items = [x.strip() for x in nxt.get_text("|", strip=True).split("|") if x.strip()]
+                    extracted = [x for x in raw_items if 1 < len(x) < 40]
+                if "głow" in htxt or "top" in htxt:
+                    notes.top = extracted
+                elif "serc" in htxt or "middle" in htxt or "heart" in htxt:
+                    notes.middle = extracted
+                elif "baz" in htxt or "base" in htxt:
+                    notes.base = extracted
+
+        if not notes.has_any():
+            notes.general = list(
+                dict.fromkeys(
+                    t
+                    for a in pyr.select('a[href*="/nuty/"], a[href*="/notes/"]')
+                    if (
+                        t := (
+                            a.get_text(" ", strip=True)
+                            or (a.parent.get_text(" ", strip=True) if a.parent else "")
                         )
                     )
                 )
+            )
 
     if not notes.has_any() and desc:
         notes = _parse_notes_from_description(desc)
@@ -686,11 +715,6 @@ def _fetch_brand_catalog_ex(http: HttpClient, slug: str) -> tuple[list[tuple[str
     return entries, host_failed, False
 
 
-def _fetch_brand_catalog(http: HttpClient, slug: str) -> list[tuple[str, str]]:
-    entries, _host_failed, _cancelled = _fetch_brand_catalog_ex(http, slug)
-    return entries
-
-
 def _get_catalog_haystacks(entries: list[tuple[str, str]]) -> list[str]:
     """Zwraca prekomputowane znormalizowane teksty wyszukiwania dla pozycji katalogu marki."""
     key = id(entries)
@@ -703,7 +727,7 @@ def _get_catalog_haystacks(entries: list[tuple[str, str]]) -> list[str]:
     with _BRAND_CACHE_LOCK:
         _CATALOG_HAYSTACK_CACHE[key] = (entries, haystacks)
         _CATALOG_HAYSTACK_CACHE.move_to_end(key)
-        while len(_CATALOG_HAYSTACK_CACHE) > 64:
+        while len(_CATALOG_HAYSTACK_CACHE) > 16:
             _CATALOG_HAYSTACK_CACHE.popitem(last=False)
     return haystacks
 
@@ -757,10 +781,17 @@ def _search_fragrantica_brand_catalog(
     if pf_q and pf_q.casefold() != query.casefold():
         alt_queries.append(pf_q)
 
-    is_cancelled_fn = getattr(http, "_is_cancelled", None)
+    trusted_slugs = set(
+        s.lower()
+        for s in _candidate_brand_slugs("", brand_hint=brand_hint, parfumo_url=parfumo_url)
+    )
+    found_trusted_catalog = False
+    is_cancelled_fn = getattr(http, "is_cancelled", None)
     for slug in ordered_slugs:
-        if callable(is_cancelled_fn) and is_cancelled_fn():
+        if (callable(is_cancelled_fn) and is_cancelled_fn()) or (is_cancelled_fn is True):
             return True
+        if found_trusted_catalog and slug.lower() not in trusted_slugs:
+            break
         entries, host_failed, cancelled = _fetch_brand_catalog_ex(http, slug)
         if cancelled:
             return True
@@ -768,6 +799,8 @@ def _search_fragrantica_brand_catalog(
             if host_failed:
                 break
             continue
+        if slug.lower() in trusted_slugs:
+            found_trusted_catalog = True
         haystacks = _get_catalog_haystacks(entries)
         distinct_fast, single_tokens = _build_prefilter_tokens(alt_queries, slug)
         single_re = (
@@ -790,17 +823,23 @@ def _search_fragrantica_brand_catalog(
             if url not in out or best_sc > out[url].score:
                 out[url] = CandidateLink(url=url, title=title, score=best_sc)
 
-        # Fallback przy literówce w nazwie (np. „Khamra” vs „Khamrah”): gdy prefiltr dał 0 trafień, sprawdź po prefiksach/pełnym katalogu
+        # Fallback przy literówce w nazwie (np. „Khamra” vs „Khamrah”): prefiksy wyłącznie z dystynktywnych tokenów (bez "eau"/"par")
         if not matched_any and (distinct_fast or single_re is not None):
-            prefixes = {tok[:3] for tok in distinct_fast if len(tok) >= 4}
-            for (url, title), hay_low in zip(entries, haystacks, strict=False):
-                if prefixes and len(entries) > 600 and not any(pref in hay_low for pref in prefixes):
-                    continue
-                best_sc = max(_score_candidate(q, title, url) for q in alt_queries)
-                if best_sc <= 0.0:
-                    continue
-                if url not in out or best_sc > out[url].score:
-                    out[url] = CandidateLink(url=url, title=title, score=best_sc)
+            non_conc_tokens = {
+                tok
+                for tok in distinct_fast
+                if tok not in ("eau", "parfum", "toilette", "cologne", "extrait", "perfume", "intense")
+            }
+            prefixes = {tok[:3] for tok in non_conc_tokens if len(tok) >= 4}
+            if prefixes or len(entries) <= 600:
+                for (url, title), hay_low in zip(entries, haystacks, strict=False):
+                    if prefixes and len(entries) > 600 and not any(pref in hay_low for pref in prefixes):
+                        continue
+                    best_sc = max(_score_candidate(q, title, url) for q in alt_queries)
+                    if best_sc <= 0.0:
+                        continue
+                    if url not in out or best_sc > out[url].score:
+                        out[url] = CandidateLink(url=url, title=title, score=best_sc)
 
         if out and max(c.score for c in out.values()) >= 0.60:
             break
@@ -861,9 +900,9 @@ def search_fragrantica_candidates(
         return sorted(candidates.values(), key=lambda c: c.score, reverse=True)
 
     steps = (
-        ("https://html.duckduckgo.com/html/", f"site:fragrantica.pl {query}", DEFAULT_HEADERS, "a.result__a", _decode_ddg_href, 0.0),
+        ("https://html.duckduckgo.com/html/", f"site:fragrantica.pl {query}", SEARCH_HEADERS, "a.result__a", _decode_ddg_href, 0.0),
         ("https://www.bing.com/search", f"site:fragrantica.pl {query}", SEARCH_HEADERS, "li.b_algo h2 a", _decode_bing_href, 0.72),
-        ("https://html.duckduckgo.com/html/", f"site:fragrantica.com {query}", DEFAULT_HEADERS, "a.result__a", _decode_ddg_href, 0.72),
+        ("https://html.duckduckgo.com/html/", f"site:fragrantica.com {query}", SEARCH_HEADERS, "a.result__a", _decode_ddg_href, 0.72),
         ("https://www.bing.com/search", f"site:fragrantica.com {query}", SEARCH_HEADERS, "li.b_algo h2 a", _decode_bing_href, 0.65),
     )
     failed_hosts: set[str] = set()

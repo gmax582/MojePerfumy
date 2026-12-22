@@ -8,9 +8,9 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication, QInputDialog, QLabel, QMenu, QMessageBox, QWidget
 
 from src.database import PerfumeDatabase
-from src.deduplicator import PerfumeMatchIndex
+from src.deduplicator import PerfumeMatchIndex, candidate_names_for_perfume
 from src.enrichment import open_external_url
-from src.models import VALID_TIERS, Perfume, Shop, UserProfile
+from src.models import REMAINING_PCT_PRESETS, VALID_TIERS, Perfume, Shop, UserProfile
 from src.ui.profile_dialogs import prompt_pin_if_needed
 from src.ui.theme import ThemePalette
 from src.ui.widgets import (
@@ -94,6 +94,11 @@ def copy_perfume_to_other_profile(
     """Kopiuje specyfikację perfuma (bez prywatnych notatek/ocen) do innego profilu po weryfikacji PIN-u i duplikatów."""
     if perfume.id is None or target_profile.id is None:
         return
+    fresh_target = db.get_profile(int(target_profile.id))
+    if fresh_target is None:
+        show_toast("Wybrany profil docelowy już nie istnieje.")
+        return
+    target_profile = fresh_target
     if not prompt_pin_if_needed(
         db,
         target_profile,
@@ -105,7 +110,29 @@ def copy_perfume_to_other_profile(
     ):
         return
 
-    target_shop_name = perfume.shop_name if (target_list == "shop" and perfume.list_type == "shop" and perfume.shop_name) else None
+    target_shop_name: str | None = (
+        perfume.shop_name if (target_list == "shop" and perfume.list_type == "shop" and perfume.shop_name) else None
+    )
+    if target_list == "shop" and not target_shop_name:
+        target_shops = db.list_shops(profile_id=target_profile.id)
+        if len(target_shops) == 1:
+            target_shop_name = target_shops[0].name
+        elif len(target_shops) > 1:
+            from PySide6.QtWidgets import QInputDialog  # noqa: PLC0415
+
+            labels = [f"{s.name} ({s.item_count})" for s in target_shops]
+            picked_lbl, ok = QInputDialog.getItem(
+                parent,
+                "Wybierz sklep docelowy",
+                f"Sklep w profilu „{target_profile.name}” dla kopiowanego zapachu:",
+                labels,
+                0,
+                False,
+            )
+            if not ok:
+                return
+            if picked_lbl in labels:
+                target_shop_name = target_shops[labels.index(picked_lbl)].name
     if target_list == "shop" and target_shop_name:
         existing_shop = db.get_shop_by_name(target_shop_name, profile_id=target_profile.id)
         existing_target = (
@@ -115,7 +142,13 @@ def copy_perfume_to_other_profile(
         )
     else:
         existing_target = db.list_perfumes(target_list, profile_id=target_profile.id)
-    hit = PerfumeMatchIndex(existing_target).find_match(perfume.display_title, mode="smart")
+    idx_target = PerfumeMatchIndex(existing_target)
+    hit = None
+    for cand in (*candidate_names_for_perfume(perfume), perfume.display_title):
+        if cand:
+            hit = idx_target.find_match(cand, mode="smart")
+            if hit is not None:
+                break
     if hit is not None:
         reply = show_plain_message(
             parent,
@@ -180,6 +213,7 @@ def build_perfume_context_menu(
     on_open_layering: Callable[[Perfume], None] | None = None,
     on_add_to_cart: Callable[[Perfume], None] | None = None,
     on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+    other_profiles: list[UserProfile] | None = None,
 ) -> QMenu:
     """Buduje menu kontekstowe PPM dla karty perfuma (Kolekcja, Lista Życzeń, Oferta sklepu)."""
     menu = QMenu(parent)
@@ -194,6 +228,9 @@ def build_perfume_context_menu(
     if perfume.perfumehub_url:
         act_ph = menu.addAction("↗ Otwórz PerfumeHub")
         act_ph.triggered.connect(lambda: open_external_url(perfume.perfumehub_url))
+    if perfume.scento_url:
+        act_sc = menu.addAction("↗ Otwórz Scento")
+        act_sc.triggered.connect(lambda: open_external_url(perfume.scento_url))
 
     if not menu.isEmpty():
         menu.addSeparator()
@@ -217,6 +254,9 @@ def build_perfume_context_menu(
     if perfume.perfumehub_url:
         act_cp_ph = copy_clip_menu.addAction("Link PerfumeHub")
         act_cp_ph.triggered.connect(lambda: _copy_to_clipboard(perfume.perfumehub_url, "link PerfumeHub", show_toast))
+    if perfume.scento_url:
+        act_cp_sc = copy_clip_menu.addAction("Link Scento")
+        act_cp_sc.triggered.connect(lambda: _copy_to_clipboard(perfume.scento_url, "link Scento", show_toast))
 
     if (
         on_log_application is not None
@@ -244,14 +284,7 @@ def build_perfume_context_menu(
             act_cart.triggered.connect(lambda: on_add_to_cart(perfume))
         if on_set_remaining_pct is not None and list_type == "owned":
             rem_menu = menu.addMenu("💧 Poziom flakonu")
-            for pct_val, pct_lbl in (
-                (100, "100% — Pełny"),
-                (75, "75%"),
-                (50, "50% — Połowa"),
-                (25, "25%"),
-                (10, "10% — Końcówka"),
-                (0, "0% — Pusty"),
-            ):
+            for pct_val, pct_lbl in REMAINING_PCT_PRESETS:
                 prefix = "✓ " if perfume.remaining_pct == pct_val else ""
                 act_p = rem_menu.addAction(f"{prefix}{pct_lbl}")
                 act_p.triggered.connect(lambda _=False, v=pct_val: on_set_remaining_pct(perfume, v))
@@ -259,6 +292,16 @@ def build_perfume_context_menu(
             prefix_none = "✓ " if perfume.remaining_pct is None else ""
             act_clr_rem = rem_menu.addAction(f"{prefix_none}✕ Nieśledzony")
             act_clr_rem.triggered.connect(lambda: on_set_remaining_pct(perfume, None))
+            rem_menu.addSeparator()
+
+            def _prompt_single_pct() -> None:
+                cur_val = int(perfume.remaining_pct) if perfume.remaining_pct is not None else 50
+                val, ok = QInputDialog.getInt(parent, "Własny poziom flakonu", "Pozostało (%):", cur_val, 0, 100, 1)
+                if ok:
+                    on_set_remaining_pct(perfume, val)
+
+            act_custom_rem = rem_menu.addAction("Własny %...")
+            act_custom_rem.triggered.connect(_prompt_single_pct)
 
     if target_list.dragEnabled() and target_list.count() > 1:
         menu.addSeparator()
@@ -312,13 +355,17 @@ def build_perfume_context_menu(
                 on_copy_target=lambda tgt, sid, p=perfume: copy_cb(p, tgt, sid),
             )
 
-    other_profiles = [pr for pr in db.list_profiles() if pr.id != current_profile_id]
-    if other_profiles:
-        profiles_by_id = {int(pr.id): pr for pr in other_profiles if pr.id is not None}
+    resolved_others = (
+        [pr for pr in other_profiles if pr.id != current_profile_id]
+        if other_profiles is not None
+        else [pr for pr in db.list_profiles() if pr.id != current_profile_id]
+    )
+    if resolved_others:
+        profiles_by_id = {int(pr.id): pr for pr in resolved_others if pr.id is not None}
         copy_menu = menu.addMenu("📤 Kopiuj do profilu...")
         populate_other_profiles_menu(
             copy_menu,
-            profiles=other_profiles,
+            profiles=resolved_others,
             shop_label="🛒 Do Oferty sklepu",
             on_copy_profile=lambda tid, tl, p=perfume: (
                 copy_perfume_to_other_profile(
@@ -368,6 +415,7 @@ def exec_perfume_context_menu(
     on_open_layering: Callable[[Perfume], None] | None = None,
     on_add_to_cart: Callable[[Perfume], None] | None = None,
     on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+    other_profiles: list[UserProfile] | None = None,
 ) -> None:
     """Buduje i wyświetla menu kontekstowe PPM dla karty perfuma (Kolekcja, Lista Życzeń, Oferta sklepu)."""
     menu = build_perfume_context_menu(
@@ -393,6 +441,7 @@ def exec_perfume_context_menu(
         on_open_layering=on_open_layering,
         on_add_to_cart=on_add_to_cart,
         on_set_remaining_pct=on_set_remaining_pct,
+        other_profiles=other_profiles,
     )
     menu.exec(global_pos)
 
@@ -414,11 +463,19 @@ def exec_batch_context_menu(
     on_delete: Callable[[], None],
     quick_tags: list[str],
     item_kinds: list[str],
+    on_set_volume: Callable[[str], None] | None = None,
+    on_set_remaining_pct: Callable[[int | None], None] | None = None,
+    on_remove_tag: Callable[[str], None] | None = None,
+    on_compare: Callable[[], None] | None = None,
+    on_send_to_arena: Callable[[], None] | None = None,
+    on_send_to_cart: Callable[[], None] | None = None,
     on_move_to_target: Callable[[str], None] | None = None,
     on_copy_to_target: Callable[[str, int | None], None] | None = None,
     available_shops: list[Shop] | None = None,
     current_shop_id: int | None = None,
     on_move_to_shop: Callable[[int], None] | None = None,
+    other_profiles: list[UserProfile] | None = None,
+    on_copy_names: Callable[[], None] | None = None,
 ) -> None:
     """Menu kontekstowe PPM dla wielokrotnego zaznaczenia (≥ 2 pozycji)."""
     menu = QMenu(parent)
@@ -434,7 +491,7 @@ def exec_batch_context_menu(
     act_clr_tier = tier_menu.addAction("✕ Wyczyść tier")
     act_clr_tier.triggered.connect(lambda: on_set_tier(""))
 
-    kind_menu = menu.addMenu("🧴 Ustaw formę")
+    kind_menu = menu.addMenu("🧴 Forma / Pojemność")
     for kind in item_kinds:
         if not kind:
             continue
@@ -443,15 +500,100 @@ def exec_batch_context_menu(
     kind_menu.addSeparator()
     act_clr_kind = kind_menu.addAction("✕ Wyczyść formę")
     act_clr_kind.triggered.connect(lambda: on_set_kind(""))
+    if on_set_volume is not None:
+        kind_menu.addSeparator()
 
-    tag_menu = menu.addMenu("🏷 Dodaj tag")
+        def _prompt_vol() -> None:
+            txt, ok = QInputDialog.getText(
+                parent,
+                "Ustaw pojemność zbiorczo",
+                f"Podaj pojemność dla {count} zaznaczonych pozycji (np. 100ml, 5ml, 2ml):",
+            )
+            if ok and txt.strip():
+                on_set_volume(txt.strip())
+
+        act_vol = kind_menu.addAction("📏 Ustaw pojemność...")
+        act_vol.triggered.connect(_prompt_vol)
+        vol_pre_sub = kind_menu.addMenu("📏 Szybka pojemność")
+        for vtxt in ("1ml", "2ml", "5ml", "10ml", "30ml", "50ml", "75ml", "100ml", "125ml", "200ml"):
+            vol_pre_sub.addAction(vtxt, lambda _=False, v=vtxt: on_set_volume(v))
+        act_clr_vol = kind_menu.addAction("✕ Wyczyść pojemność")
+        act_clr_vol.triggered.connect(lambda: on_set_volume(""))
+    if on_set_remaining_pct is not None and list_type == "owned":
+        kind_menu.addSeparator()
+        lvl_menu = kind_menu.addMenu("💧 Poziom flakonu")
+        for pct_val, pct_lbl in REMAINING_PCT_PRESETS:
+            act_p = lvl_menu.addAction(pct_lbl)
+            act_p.triggered.connect(lambda _=False, v=pct_val: on_set_remaining_pct(v))
+        lvl_menu.addSeparator()
+
+        def _prompt_batch_pct() -> None:
+            val, ok = QInputDialog.getInt(parent, "Własny poziom flakonu", f"Pozostało (%) dla {count} pozycji:", 50, 0, 100, 1)
+            if ok:
+                on_set_remaining_pct(val)
+
+        lvl_menu.addAction("Własny %...", _prompt_batch_pct)
+        act_clr_lvl = lvl_menu.addAction("✕ Wyczyść poziom")
+        act_clr_lvl.triggered.connect(lambda: on_set_remaining_pct(None))
+
+    tag_menu = menu.addMenu("🏷 Tagi")
+    add_sub = tag_menu.addMenu("＋ Dodaj tag")
     for tag in quick_tags:
-        act = tag_menu.addAction(escape_qt_mnemonic(tag))
+        act = add_sub.addAction(escape_qt_mnemonic(tag))
         act.triggered.connect(lambda _=False, tg=tag: on_add_tag(tg))
+    add_sub.addSeparator()
+
+    def _prompt_custom_add_tag() -> None:
+        txt, ok = QInputDialog.getText(
+            parent,
+            "Dodaj własny tag",
+            f"Nazwa tagu do dodania dla {count} zaznaczonych pozycji:",
+        )
+        if ok and txt.strip():
+            on_add_tag(txt.strip())
+
+    act_custom_add = add_sub.addAction("Własny tag...")
+    act_custom_add.triggered.connect(_prompt_custom_add_tag)
+    if on_remove_tag is not None:
+        rem_sub = tag_menu.addMenu("− Usuń tag")
+        for tag in quick_tags:
+            act = rem_sub.addAction(escape_qt_mnemonic(tag))
+            act.triggered.connect(lambda _=False, tg=tag: on_remove_tag(tg))
+        rem_sub.addSeparator()
+
+        def _prompt_custom_rem_tag() -> None:
+            txt, ok = QInputDialog.getText(
+                parent,
+                "Usuń tag zbiorczo",
+                f"Nazwa tagu do usunięcia z {count} zaznaczonych pozycji:",
+            )
+            if ok and txt.strip():
+                on_remove_tag(txt.strip())
+
+        act_custom_rem = rem_sub.addAction("Wpisz tag do usunięcia...")
+        act_custom_rem.triggered.connect(_prompt_custom_rem_tag)
 
     menu.addSeparator()
+    if on_copy_names is not None:
+        act_cp_sel = menu.addAction(f"📋 Kopiuj nazwy zaznaczonych ({count})")
+        act_cp_sel.triggered.connect(on_copy_names)
     act_ref = menu.addAction(f"🔄 Odśwież zaznaczone z sieci ({count})")
     act_ref.triggered.connect(on_refresh)
+
+    in_pair_range = 2 <= count <= 4
+    if on_compare is not None:
+        cmp_lbl = "⚖️ Porównaj obok siebie" if in_pair_range else f"⚖️ Porównaj (wybierz 2–4, masz {count})"
+        act_cmp = menu.addAction(cmp_lbl)
+        act_cmp.setEnabled(in_pair_range)
+        act_cmp.triggered.connect(on_compare)
+    if on_send_to_arena is not None and list_type in ("owned", "wishlist"):
+        ar_lbl = "⚔️ Wyślij na Arenę" if in_pair_range else f"⚔️ Wyślij na Arenę (wybierz 2–4, masz {count})"
+        act_ar = menu.addAction(ar_lbl)
+        act_ar.setEnabled(in_pair_range)
+        act_ar.triggered.connect(on_send_to_arena)
+    if on_send_to_cart is not None and list_type in ("shop", "wishlist"):
+        act_cart = menu.addAction(f"🛒 Do Koszyka zakupowego ({count})")
+        act_cart.triggered.connect(on_send_to_cart)
 
     batch_copy_cb = on_copy_to_target
     if list_type == "shop":
@@ -499,12 +641,16 @@ def exec_batch_context_menu(
                 on_copy_target=batch_copy_cb,
             )
 
-    other_profiles = [pr for pr in db.list_profiles() if pr.id != current_profile_id]
-    if other_profiles:
+    resolved_others = (
+        [pr for pr in other_profiles if pr.id != current_profile_id]
+        if other_profiles is not None
+        else [pr for pr in db.list_profiles() if pr.id != current_profile_id]
+    )
+    if resolved_others:
         copy_menu = menu.addMenu(f"📤 Kopiuj zaznaczone ({count}) do profilu...")
         populate_other_profiles_menu(
             copy_menu,
-            profiles=other_profiles,
+            profiles=resolved_others,
             shop_label="🛒 Do Oferty sklepu",
             on_copy_profile=on_copy_to_profile,
         )

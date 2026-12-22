@@ -36,6 +36,9 @@
 // @match        https://parfumo.net/s_perfumes_x.php*
 // @grant        GM_setClipboard
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
 // @connect      127.0.0.1
 // @run-at       document-idle
 // ==/UserScript==
@@ -44,6 +47,9 @@
     "use strict";
 
     const BRIDGE_BASE = "http://127.0.0.1:47621";
+    const SYNC_STORAGE_KEY = "mp_parfumo_sync_ctx";
+    const SYNC_TTL_MS = 10 * 60 * 1000;
+    const DEFAULT_BRIDGE_TIMEOUT_MS = 4500;
     const PARFUMO_HOST_RE = /(?:^|\.)parfumo\.(?:com|net|de)$/i;
 
     function isSafeParfumoUrl(rawUrl) {
@@ -63,7 +69,14 @@
         const active = params.get("mp_sync") === "1" && Boolean(token);
         const id = parseInt(params.get("mp_id") || "0", 10) || 0;
         const query = (params.get("mp_q") || "").trim();
-        return { active, id, token, query };
+        const rawFb = (params.get("mp_fb") || "").trim();
+        const fallbacks = rawFb ? rawFb.split("||").map((s) => s.trim()).filter(Boolean) : [];
+        return { active, id, token, query, fallbacks };
+    }
+
+    // === BEGIN SHARED: bridge_common ===
+    function sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
     function clearSyncHash() {
@@ -71,12 +84,120 @@
             if (window.location.hash && window.location.hash.includes("mp_sync")) {
                 history.replaceState(null, "", window.location.pathname + window.location.search);
             }
-        } catch (_err) {
+        } catch (_e) {
             // ignoruj ograniczenia historii
         }
     }
 
-    function bridgePost(path, bodyObj, timeoutMs = 4500) {
+    function isAuthExpiredError(err) {
+        return Boolean(err && err.status === 403);
+    }
+
+    const _TAB_NAME_PREFIX = "mp_sync_tab:";
+    const _GM_REDIRECT_TTL_MS = 25 * 1000;
+
+    function _ensureSyncTabMarker() {
+        try {
+            if (typeof window.name === "string" && window.name.startsWith(_TAB_NAME_PREFIX)) {
+                return window.name;
+            }
+            const marker = `${_TAB_NAME_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+            window.name = marker;
+            return marker;
+        } catch (_e) {
+            return "";
+        }
+    }
+
+    function _clearSyncTabMarker() {
+        try {
+            if (typeof window.name === "string" && window.name.startsWith(_TAB_NAME_PREFIX)) {
+                window.name = "";
+            }
+        } catch (_e) {
+            // ignoruj
+        }
+    }
+
+    function saveSyncContext(ctx) {
+        const tabId = _ensureSyncTabMarker();
+        const payload = { ...ctx, savedAt: Date.now(), tabId };
+        const raw = JSON.stringify(payload);
+        // Główny stan trzymamy per-karta (sessionStorage), żeby inna otwarta karta nie przejęła kolejki
+        try {
+            sessionStorage.setItem(SYNC_STORAGE_KEY, raw);
+        } catch (_e) {
+            // ignoruj brak dostępu do sessionStorage
+        }
+        // Krótkotrwały (25 s) fallback w GM_setValue wyłącznie na przekierowanie domenowe (np. .com -> .de)
+        try {
+            if (typeof GM_setValue === "function") {
+                GM_setValue(SYNC_STORAGE_KEY, raw);
+            }
+        } catch (_e) {
+            // ignoruj
+        }
+    }
+
+    function _isValidSyncRecord(parsed, maxTtlMs) {
+        if (!parsed || !parsed.active || !parsed.token) return false;
+        if (typeof parsed.savedAt !== "number" || !Number.isFinite(parsed.savedAt)) return false;
+        const age = Date.now() - parsed.savedAt;
+        return age >= 0 && age <= maxTtlMs;
+    }
+
+    function loadSyncContext() {
+        try {
+            const rawSess = sessionStorage.getItem(SYNC_STORAGE_KEY);
+            if (rawSess) {
+                const parsed = JSON.parse(rawSess);
+                if (_isValidSyncRecord(parsed, SYNC_TTL_MS)) {
+                    return parsed;
+                }
+                clearSyncContext();
+                return null;
+            }
+        } catch (_e) {
+            // spróbuj fallbacku GM poniżej
+        }
+        try {
+            const tabId =
+                typeof window.name === "string" && window.name.startsWith(_TAB_NAME_PREFIX) ? window.name : "";
+            const rawGm = typeof GM_getValue === "function" ? GM_getValue(SYNC_STORAGE_KEY, "") : "";
+            if (!rawGm) return null;
+            const parsed = JSON.parse(rawGm);
+            if (!_isValidSyncRecord(parsed, _GM_REDIRECT_TTL_MS)) {
+                clearSyncContext();
+                return null;
+            }
+            // Akceptuj fallback GM wyłącznie dla tej samej karty (przekierowanie zachowuje window.name)
+            if (parsed.tabId && tabId !== parsed.tabId) {
+                return null;
+            }
+            return parsed;
+        } catch (_e) {
+            clearSyncContext();
+            return null;
+        }
+    }
+
+    function clearSyncContext() {
+        try {
+            sessionStorage.removeItem(SYNC_STORAGE_KEY);
+        } catch (_e) {
+            // ignoruj
+        }
+        try {
+            if (typeof GM_deleteValue === "function") {
+                GM_deleteValue(SYNC_STORAGE_KEY);
+            }
+        } catch (_e) {
+            // ignoruj
+        }
+        _clearSyncTabMarker();
+    }
+
+    function bridgePost(path, bodyObj, timeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS) {
         const url = `${BRIDGE_BASE}${path}`;
         const bodyStr = JSON.stringify(bodyObj);
 
@@ -89,18 +210,21 @@
                     data: bodyStr,
                     timeout: timeoutMs,
                     onload: (res) => {
+                        let parsed = {};
+                        try {
+                            parsed = JSON.parse(res.responseText || "{}");
+                        } catch (_e) {}
                         if (res.status >= 200 && res.status < 300) {
-                            try {
-                                resolve(JSON.parse(res.responseText || "{}"));
-                            } catch (e) {
-                                reject(e);
-                            }
+                            resolve(parsed);
                         } else {
-                            reject(new Error(`HTTP ${res.status}`));
+                            const err = new Error(parsed.error || `HTTP ${res.status}`);
+                            err.status = res.status;
+                            reject(err);
                         }
                     },
-                    onerror: () => reject(new Error("Brak połączenia z MojePerfumy")),
+                    onerror: () => reject(new Error("Brak połączenia z lokalną aplikacją MojePerfumy")),
                     ontimeout: () => reject(new Error("Przekroczono czas odpowiedzi MojePerfumy")),
+                    onabort: () => reject(new Error("Żądanie zostało przerwane")),
                 });
             });
         }
@@ -113,54 +237,29 @@
             body: bodyStr,
             signal: ctrl ? ctrl.signal : undefined,
         })
-            .then((r) => {
-                if (timer) clearTimeout(timer);
-                if (!r.ok) throw new Error(`HTTP ${r.status}`);
-                return r.json();
+            .then(async (r) => {
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) {
+                    const err = new Error(data.error || `HTTP ${r.status}`);
+                    err.status = r.status;
+                    throw err;
+                }
+                return data;
             })
             .catch((err) => {
+                if (err && err.name === "AbortError") {
+                    throw new Error("Przekroczono czas odpowiedzi MojePerfumy");
+                }
+                if (err && typeof err.status === "number") {
+                    throw err;
+                }
+                throw new Error("Brak połączenia z lokalną aplikacją MojePerfumy");
+            })
+            .finally(() => {
                 if (timer) clearTimeout(timer);
-                throw err;
             });
     }
-
-    function sleep(ms) {
-        return new Promise((resolve) => setTimeout(resolve, ms));
-    }
-
-    const SYNC_STORAGE_KEY = "mp_parfumo_sync_ctx";
-    const SYNC_TTL_MS = 10 * 60 * 1000;
-
-    function saveSyncContext(ctx) {
-        try {
-            sessionStorage.setItem(SYNC_STORAGE_KEY, JSON.stringify({ ...ctx, savedAt: Date.now() }));
-        } catch (_e) {
-            // ignoruj brak dostępu do sessionStorage
-        }
-    }
-
-    function loadSyncContext() {
-        try {
-            const raw = sessionStorage.getItem(SYNC_STORAGE_KEY);
-            if (!raw) return null;
-            const parsed = JSON.parse(raw);
-            if (!parsed || !parsed.active || !parsed.savedAt || Date.now() - parsed.savedAt > SYNC_TTL_MS) {
-                sessionStorage.removeItem(SYNC_STORAGE_KEY);
-                return null;
-            }
-            return parsed;
-        } catch (_e) {
-            return null;
-        }
-    }
-
-    function clearSyncContext() {
-        try {
-            sessionStorage.removeItem(SYNC_STORAGE_KEY);
-        } catch (_e) {
-            // ignoruj
-        }
-    }
+    // === END SHARED: bridge_common ===
 
     let sync = parseSyncParams();
     if (sync.active) {
@@ -301,6 +400,8 @@
             .replace(/(\d)([.,])\s+(\d)(?!\d)/g, "$1.$3");
     }
 
+    const IGNORED_TEXT_CONTAINERS = ".review, .reviews, .comment, .comments, .statement, .statements, .modal";
+
     function readVisibleTextFast(root) {
         if (!root) return "";
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -309,6 +410,9 @@
                 if (!p) return NodeFilter.FILTER_REJECT;
                 const tag = p.tagName;
                 if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") {
+                    return NodeFilter.FILTER_REJECT;
+                }
+                if (p.closest && p.closest(IGNORED_TEXT_CONTAINERS)) {
                     return NodeFilter.FILTER_REJECT;
                 }
                 return NodeFilter.FILTER_ACCEPT;
@@ -323,9 +427,9 @@
         return chunks.join(" ");
     }
 
-    function getCombinedText(fastMode = false) {
+    function getCombinedText(_fastMode = false) {
         const root = document.querySelector("main, #main, .p_details_holder") || document.body;
-        const baseText = root ? (fastMode ? readVisibleTextFast(root) : root.innerText || readVisibleTextFast(root)) : "";
+        const baseText = root ? readVisibleTextFast(root) : "";
         const parts = [baseText];
         const extraEls = document.querySelectorAll(
             'svg text, svg tspan, [class*="chart"] [title], [class*="chart"] [aria-label]'
@@ -348,33 +452,51 @@
     }
 
     function extractPctWithMatcher(text, matcher) {
-        const mAfter = matcher.after.exec(text);
-        const mBefore = matcher.before.exec(text);
+        const flagsAfter = matcher.after.flags.includes("g") ? matcher.after.flags : `${matcher.after.flags}g`;
+        const flagsBefore = matcher.before.flags.includes("g") ? matcher.before.flags : `${matcher.before.flags}g`;
+        const rxAfter = new RegExp(matcher.after.source, flagsAfter);
+        const rxBefore = new RegExp(matcher.before.source, flagsBefore);
 
+        let mAfter = null;
         let afterVal = null;
         let afterHasColon = false;
-        if (mAfter) {
-            const afterEnd = mAfter.index + mAfter[0].length;
+        let candAfter;
+        while ((candAfter = rxAfter.exec(text)) !== null) {
+            const afterEnd = candAfter.index + candAfter[0].length;
             const tail = text.slice(afterEnd, afterEnd + 48);
             if (!NEXT_LABEL_RE.test(tail)) {
-                const val = parseFloat(mAfter[1]);
+                const val = parseFloat(candAfter[1]);
                 if (val >= 0 && val <= 100) {
+                    mAfter = candAfter;
                     afterVal = val;
-                    afterHasColon = mAfter[0].includes(":");
+                    afterHasColon = candAfter[0].includes(":");
+                    break;
                 }
             }
         }
 
+        let mBefore = null;
         let beforeVal = null;
         let beforeBelongsToPrev = false;
-        if (mBefore) {
-            const val = parseFloat(mBefore[1]);
+        let candBefore;
+        while ((candBefore = rxBefore.exec(text)) !== null) {
+            const val = parseFloat(candBefore[1]);
             if (val >= 0 && val <= 100) {
-                beforeVal = val;
-                const headStart = Math.max(0, mBefore.index - 32);
-                const leadOffset = /^\s/.test(mBefore[0]) ? 1 : 0;
-                const head = text.slice(headStart, mBefore.index + leadOffset);
-                beforeBelongsToPrev = PREV_LABEL_RE.test(head);
+                const headStart = Math.max(0, candBefore.index - 32);
+                const leadOffset = /^\s/.test(candBefore[0]) ? 1 : 0;
+                const head = text.slice(headStart, candBefore.index + leadOffset);
+                const belongsPrev = PREV_LABEL_RE.test(head);
+                if (!belongsPrev) {
+                    mBefore = candBefore;
+                    beforeVal = val;
+                    beforeBelongsToPrev = false;
+                    break;
+                }
+                if (beforeVal === null) {
+                    mBefore = candBefore;
+                    beforeVal = val;
+                    beforeBelongsToPrev = true;
+                }
             }
         }
 
@@ -856,7 +978,7 @@
                 await advanceAfterResponse(resp, banner);
             } catch (err) {
                 skipInFlight = false;
-                if (String(err && err.message || "").includes("403")) {
+                if (isAuthExpiredError(err)) {
                     clearSyncHash();
                     clearSyncContext();
                     banner.hideControls();
@@ -879,7 +1001,9 @@
         edt: ["eau", "de", "toilette"],
         edc: ["eau", "de", "cologne"],
         ext: ["extrait"],
+        extract: ["extrait"],
     };
+    const SEARCH_FILLER_TOKENS = new Set(["perfumes", "perfume", "fragrances", "fragrance", "cosmetics"]);
 
     function normalizeSearchTokens(s, expandConc = false) {
         const raw = String(s || "")
@@ -890,7 +1014,7 @@
             .replace(/[^a-z0-9]+/g, " ")
             .trim()
             .split(/\s+/)
-            .filter((t) => t.length >= 2);
+            .filter((t) => t.length >= 2 && !SEARCH_FILLER_TOKENS.has(t));
         if (!expandConc) return raw;
         const expanded = [];
         for (const tok of raw) {
@@ -940,7 +1064,10 @@
             const nameTokenSet = new Set(normalizeSearchTokens(segName.replace(/[_-]+/g, " "), true));
             const slugText = `${segBrand} ${segName}`.replace(/[_-]+/g, " ");
             const linkText = (a.textContent || "").replace(/\s+/g, " ").trim();
-            const candTokens = new Set(normalizeSearchTokens(`${slugText} ${linkText}`, true));
+            const cardEl = a.closest(".col, .p-box");
+            const concBadge = cardEl ? cardEl.querySelector(".label_a, .p_con") : null;
+            const concText = concBadge ? (concBadge.textContent || "").replace(/\s+/g, " ").trim() : "";
+            const candTokens = new Set(normalizeSearchTokens(`${slugText} ${linkText} ${concText}`, true));
 
             let score = 0;
             if (qTokens.length === 0) {
@@ -1004,6 +1131,15 @@
             if (banner.isStopped() || doSkip.isInFlight()) return;
             const frag = `mp_sync=1&mp_id=${syncCtx.id}&mp_token=${encodeURIComponent(syncCtx.token)}`;
             window.location.href = `${bestHref}#${frag}`;
+        } else if (Array.isArray(syncCtx.fallbacks) && syncCtx.fallbacks.length > 0) {
+            const [nextQuery, ...restFallbacks] = syncCtx.fallbacks;
+            banner.setStatus(`🔎 Brak trafień — próbuję „${nextQuery}”...`);
+            await sleep(650);
+            if (banner.isStopped() || doSkip.isInFlight()) return;
+            const nextQs = new URLSearchParams({ in: "1", filter: nextQuery }).toString();
+            const fbPart = restFallbacks.length > 0 ? `&mp_fb=${encodeURIComponent(restFallbacks.join("||"))}` : "";
+            const frag = `mp_sync=1&mp_id=${syncCtx.id}&mp_token=${encodeURIComponent(syncCtx.token)}&mp_q=${encodeURIComponent(syncCtx.query || "")}${fbPart}`;
+            window.location.href = `${window.location.origin}/s_perfumes_x.php?${nextQs}#${frag}`;
         } else {
             banner.setStatus("⚠ Brak dopasowania w wyszukiwarce Parfumo — pomijam...", "warn");
             await sleep(900);
@@ -1023,23 +1159,23 @@
         banner.onSkip = doSkip;
 
         // Sprawdź czy strona faktycznie wyrenderowała kartę Parfumo (nie stronę błędu/weryfikacji)
-        await sleep(350);
-        if (banner.isStopped() || doSkip.isInFlight()) return;
-        const hasParfumoContent = Boolean(
-            document.querySelector(".rating-item[data-type], .p_name_h1, h1") &&
-                !/just a moment|attention required|verify you are human/i.test(document.title || "")
-        );
-        if (!hasParfumoContent) {
-            banner.setStatus(
-                "⏸ Strona Parfumo wymaga uwagi (np. ładowanie lub weryfikacja). Po załadowaniu odśwież albo kliknij „Wyślij”.",
-                "warn"
-            );
-            return;
-        }
-
-        banner.setStatus("⏳ Doładowuję sekcję Audience & Style (Masculine / Modern %)...");
         activeAutoSyncInFlight = true;
         try {
+            await sleep(350);
+            if (banner.isStopped() || doSkip.isInFlight()) return;
+            const hasParfumoContent = Boolean(
+                document.querySelector(".rating-item[data-type], .p_name_h1, h1") &&
+                    !/just a moment|attention required|verify you are human/i.test(document.title || "")
+            );
+            if (!hasParfumoContent) {
+                banner.setStatus(
+                    "⏸ Strona Parfumo wymaga uwagi (np. ładowanie lub weryfikacja). Po załadowaniu odśwież albo kliknij „Wyślij”.",
+                    "warn"
+                );
+                return;
+            }
+
+            banner.setStatus("⏳ Doładowuję sekcję Audience & Style (Masculine / Modern %)...");
             await ensureAudienceLoaded({ isAborted: () => banner.isStopped() || doSkip.isInFlight() });
             if (banner.isStopped() || doSkip.isInFlight()) return;
 
@@ -1054,15 +1190,19 @@
             await advanceAfterResponse(resp, banner);
         } catch (err) {
             console.error("[MojePerfumy Auto-Sync]", err);
-            if (String(err && err.message || "").includes("403")) {
+            if (isAuthExpiredError(err)) {
                 clearSyncHash();
                 clearSyncContext();
                 banner.hideControls();
             } else {
                 banner.setSkipEnabled(true);
             }
+            const hint =
+                err && typeof err.status === "number"
+                    ? ""
+                    : " Upewnij się, że aplikacja jest otwarta.";
             banner.setStatus(
-                `⚠ Nie udało się połączyć z MojePerfumy (${err.message}). Upewnij się, że aplikacja jest otwarta.`,
+                `⚠ Błąd komunikacji z MojePerfumy (${err.message}).${hint}`,
                 "error"
             );
         } finally {
@@ -1145,17 +1285,24 @@
                 try {
                     bridgeResp = await bridgePost("/api/parfumo", payload, 2500);
                     sentDirect = Boolean(bridgeResp && bridgeResp.ok);
-                } catch (_err) {
+                } catch (err) {
                     sentDirect = false;
+                    if (resumingQueue && isAuthExpiredError(err)) {
+                        clearSyncHash();
+                        clearSyncContext();
+                        if (activeAutoSyncBanner) activeAutoSyncBanner.hideControls();
+                    }
                 }
 
-                // Skopiuj również do schowka jako zapas (bez tokenu sesyjnego)
+                // Kopiuj do schowka wyłącznie jako zapas, gdy nie udało się wysłać bezpośrednio do aplikacji
                 let copied = false;
-                try {
-                    await copyToClipboard(jsonStr);
-                    copied = true;
-                } catch (_err) {
-                    copied = false;
+                if (!sentDirect) {
+                    try {
+                        await copyToClipboard(jsonStr);
+                        copied = true;
+                    } catch (_err) {
+                        copied = false;
+                    }
                 }
 
                 console.debug("[MojePerfumy]", sentDirect ? "Wysłano bezpośrednio:" : (copied ? "Skopiowano:" : "Błąd zapisu:"), clipboardPayload);
@@ -1178,11 +1325,10 @@
                     btn.style.color = "#FFCDD2";
                 }
 
-                if (sentDirect) {
-                    clearSyncContext();
-                }
                 if (sentDirect && resumingQueue && activeAutoSyncBanner) {
                     await advanceAfterResponse(bridgeResp, activeAutoSyncBanner);
+                } else if (sentDirect && bridgeResp && !bridgeResp.sync_active) {
+                    clearSyncContext();
                 }
             } catch (err) {
                 console.error("[MojePerfumy]", err);

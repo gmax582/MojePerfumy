@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, QTimer
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -32,6 +34,7 @@ from src.models import (
     DuplicateMatch,
     Perfume,
     Shop,
+    UserProfile,
     validate_shop_name,
     validate_shop_notes,
 )
@@ -78,6 +81,8 @@ class ShopEditorDialog(QDialog):
         }
         self.saved_name: str = ""
         self.saved_notes: str = ""
+        self.saved_shipping_cost_pln: float = float(shop.shipping_cost_pln or 0.0) if shop else 0.0
+        self.saved_free_shipping_threshold_pln: float | None = shop.free_shipping_threshold_pln if shop else None
 
         is_edit = shop is not None
         self.setWindowTitle(f"Edytuj sklep „{shop.name}”" if is_edit and shop else "Nowy sklep / sprzedawca")
@@ -108,6 +113,30 @@ class ShopEditorDialog(QDialog):
         self.notes_edit.setPlaceholderText("np. Szkło 3 zł, InPost 11.50, kontakt Wykop/FB...")
         root.addWidget(lbl_notes)
         root.addWidget(self.notes_edit)
+
+        from PySide6.QtWidgets import QDoubleSpinBox  # noqa: PLC0415
+
+        ship_row = QHBoxLayout()
+        lbl_ship = QLabel("Wysyłka (PLN):")
+        lbl_ship.setProperty("muted", True)
+        self.shipping_spin = QDoubleSpinBox()
+        self.shipping_spin.setRange(0.0, 500.0)
+        self.shipping_spin.setDecimals(2)
+        self.shipping_spin.setSuffix(" zł")
+        self.shipping_spin.setValue(float(shop.shipping_cost_pln or 0.0) if shop else 0.0)
+        lbl_thr = QLabel("Gratis od:")
+        lbl_thr.setProperty("muted", True)
+        self.free_thr_spin = QDoubleSpinBox()
+        self.free_thr_spin.setRange(0.0, 5000.0)
+        self.free_thr_spin.setDecimals(0)
+        self.free_thr_spin.setSpecialValueText("brak")
+        self.free_thr_spin.setSuffix(" zł")
+        self.free_thr_spin.setValue(float(shop.free_shipping_threshold_pln or 0.0) if (shop and shop.free_shipping_threshold_pln) else 0.0)
+        ship_row.addWidget(lbl_ship)
+        ship_row.addWidget(self.shipping_spin)
+        ship_row.addWidget(lbl_thr)
+        ship_row.addWidget(self.free_thr_spin)
+        root.addLayout(ship_row)
 
         self._error_lbl = set_plain_text_format(QLabel(""))
         self._error_lbl.setProperty("tone", "danger")
@@ -146,8 +175,17 @@ class ShopEditorDialog(QDialog):
             self.name_edit.setFocus()
             self.name_edit.selectAll()
             return
+        try:
+            self.saved_notes = validate_shop_notes(self.notes_edit.text())
+        except ValueError as exc:
+            self._error_lbl.setText(str(exc))
+            self._error_lbl.show()
+            self.notes_edit.setFocus()
+            return
         self.saved_name = clean_name
-        self.saved_notes = validate_shop_notes(self.notes_edit.text())
+        self.saved_shipping_cost_pln = round(float(self.shipping_spin.value()), 2)
+        thr = float(self.free_thr_spin.value())
+        self.saved_free_shipping_threshold_pln = round(thr, 2) if thr > 0 else None
         self.accept()
 
 
@@ -231,6 +269,7 @@ class SaveToShopTargetDialog(QDialog):
         data = self.shop_combo.currentData()
         is_new = data == NEW_SHOP_SENTINEL
         self.new_name_edit.setVisible(is_new)
+        self.chk_replace.setChecked(False)
         self.chk_replace.setVisible(not is_new)
         if is_new:
             self.new_name_edit.setFocus()
@@ -289,6 +328,8 @@ class PasteShopOfferDialog(QDialog):
         shops: list[Shop] | None = None,
         active_shop_id: int | None = None,
         existing_shop_perfumes: list[Perfume] | None = None,
+        get_setting_cb: Callable[[str, str], str] | None = None,
+        set_setting_cb: Callable[[str, str], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -296,6 +337,8 @@ class PasteShopOfferDialog(QDialog):
         self._wishlist = wishlist_perfumes
         self._existing_shop_count = existing_shop_count
         self._existing_shop_perfumes: list[Perfume] = list(existing_shop_perfumes or [])
+        self._get_setting = get_setting_cb
+        self._set_setting = set_setting_cb
         self._has_shop_picker = shops is not None
         self._shops: list[Shop] = list(shops or [])
         self._shops_by_id: dict[int, Shop] = {int(s.id): s for s in self._shops if s.id is not None}
@@ -332,8 +375,8 @@ class PasteShopOfferDialog(QDialog):
         hdr = QLabel("Wklej listę perfum z oferty sklepu lub rozlewni")
         hdr.setProperty("sectionTitle", True)
         sub = QLabel(
-            "Program wyciągnie wyłącznie czyste nazwy perfum (pomijając notatki, linki i stawki typu „1.50/ml”). "
-            "Ceny za 100 ml pobierzesz przez link PerfumeHub.pl."
+            "Program wyciąga nazwy, pojemności, formy, ceny oraz linki (Fragrantica / Parfumo / PerfumeHub). "
+            "Zaznacz poniżej, czy pominąć duplikaty."
         )
         sub.setProperty("muted", True)
         sub.setWordWrap(True)
@@ -410,19 +453,20 @@ class PasteShopOfferDialog(QDialog):
         self._chk_replace.toggled.connect(self._recompute_preview)
 
         self._chk_skip_owned = QCheckBox("Pomiń perfumy, które już mam w Mojej Kolekcji")
-        self._chk_skip_owned.setChecked(True)
-        self._chk_skip_owned.toggled.connect(self._recompute_preview)
+        self._chk_skip_owned.setChecked(self._load_bool_pref("paste_shop_skip_owned", True))
+        self._chk_skip_owned.toggled.connect(self._on_pref_or_filter_changed)
 
         self._chk_skip_wishlist = QCheckBox("Pomiń też perfumy z mojej Listy Życzeń")
-        self._chk_skip_wishlist.setChecked(False)
-        self._chk_skip_wishlist.toggled.connect(self._recompute_preview)
+        self._chk_skip_wishlist.setChecked(self._load_bool_pref("paste_shop_skip_wl", False))
+        self._chk_skip_wishlist.toggled.connect(self._on_pref_or_filter_changed)
 
         self._chk_skip_internal = QCheckBox("Usuń powtórzenia wewnątrz wklejonej listy")
-        self._chk_skip_internal.setChecked(True)
-        self._chk_skip_internal.toggled.connect(self._recompute_preview)
+        self._chk_skip_internal.setChecked(self._load_bool_pref("paste_shop_skip_internal", True))
+        self._chk_skip_internal.toggled.connect(self._on_pref_or_filter_changed)
 
         self._chk_auto_enrich = QCheckBox("Automatycznie pobierz linki Fragrantica, nuty i parametry w tle")
-        self._chk_auto_enrich.setChecked(True)
+        self._chk_auto_enrich.setChecked(self._load_bool_pref("paste_shop_auto_enrich", True))
+        self._chk_auto_enrich.toggled.connect(self._save_prefs)
 
         ol.addWidget(self._chk_replace)
         ol.addWidget(self._chk_skip_owned)
@@ -471,10 +515,36 @@ class PasteShopOfferDialog(QDialog):
         dh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         dh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         dh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self._preview_split = QSplitter(Qt.Orientation.Horizontal)
+        self._kept_box = QFrame()
+        self._kept_box.setProperty("card", "subtle")
+        kbl = QVBoxLayout(self._kept_box)
+        kbl.setContentsMargins(10, 8, 10, 8)
+        kbl.setSpacing(6)
+        self._kept_hdr = set_plain_text_format(QLabel("✓ Pozycje do zapisania (0):"))
+        self._kept_hdr.setProperty("tone", "success")
+        self._kept_hdr.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
+        self._kept_table = QTableWidget(0, 4)
+        self._kept_table.setHorizontalHeaderLabels(["Nazwa", "Pojemność", "Forma", "Cena"])
+        self._kept_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._kept_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._kept_table.verticalHeader().setVisible(False)
+        self._kept_table.setMaximumHeight(185)
+        kh = self._kept_table.horizontalHeader()
+        kh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        kh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        kh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        kh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        kbl.addWidget(self._kept_hdr)
+        kbl.addWidget(self._kept_table)
+        self._kept_box.hide()
+        self._preview_split.addWidget(self._kept_box)
+
         self._dups_table.itemChanged.connect(self._on_dup_checkbox_changed)
         dl.addWidget(self._dups_table)
         self._dups_box.hide()
-        root.addWidget(self._dups_box)
+        self._preview_split.addWidget(self._dups_box)
+        root.addWidget(self._preview_split)
 
         self._summary_lbl = set_plain_text_format(QLabel("Wklej listę powyżej, aby zobaczyć podsumowanie."))
         self._summary_lbl.setProperty("muted", True)
@@ -497,6 +567,24 @@ class PasteShopOfferDialog(QDialog):
         if self._has_shop_picker:
             self._on_shop_target_changed()
 
+    def _load_bool_pref(self, key: str, default: bool) -> bool:
+        if self._get_setting is None:
+            return default
+        raw = self._get_setting(key, "1" if default else "0")
+        return raw == "1"
+
+    def _save_prefs(self) -> None:
+        if self._set_setting is None:
+            return
+        self._set_setting("paste_shop_skip_owned", "1" if self._chk_skip_owned.isChecked() else "0")
+        self._set_setting("paste_shop_skip_wl", "1" if self._chk_skip_wishlist.isChecked() else "0")
+        self._set_setting("paste_shop_skip_internal", "1" if self._chk_skip_internal.isChecked() else "0")
+        self._set_setting("paste_shop_auto_enrich", "1" if self._chk_auto_enrich.isChecked() else "0")
+
+    def _on_pref_or_filter_changed(self) -> None:
+        self._save_prefs()
+        self._recompute_preview()
+
     def _clear_shop_error(self) -> None:
         if self._shop_error_lbl is not None:
             self._shop_error_lbl.hide()
@@ -508,6 +596,7 @@ class PasteShopOfferDialog(QDialog):
         data = self._shop_target_combo.currentData()
         is_new = data == NEW_SHOP_SENTINEL
         self._new_shop_name_edit.setVisible(is_new)
+        self._manual_keep_keys.clear()
         self._chk_replace.blockSignals(True)
         self._chk_replace.setChecked(False)
         self._chk_replace.setVisible(not is_new)
@@ -543,6 +632,7 @@ class PasteShopOfferDialog(QDialog):
             self._manual_keep_keys.clear()
             self._total_input = 0
             self._render_duplicates_table()
+            self._render_kept_table()
             self._update_summary_counts()
             return
 
@@ -562,7 +652,21 @@ class PasteShopOfferDialog(QDialog):
         self._skip_flags = [self._match_key(m) not in self._manual_keep_keys for m in self._removed_matches]
         self._total_input = report.total_input
         self._render_duplicates_table()
+        self._render_kept_table()
         self._update_summary_counts()
+
+    def _render_kept_table(self) -> None:
+        if not hasattr(self, "_kept_table"):
+            return
+        kept = self._kept_entries
+        self._kept_box.setVisible(bool(kept))
+        self._kept_hdr.setText(f"✓ Pozycje do zapisania ({len(kept)}):")
+        self._kept_table.setRowCount(len(kept))
+        for row, entry in enumerate(kept):
+            self._kept_table.setItem(row, 0, QTableWidgetItem(entry.clean_name))
+            self._kept_table.setItem(row, 1, QTableWidgetItem(entry.extracted_volume or "—"))
+            self._kept_table.setItem(row, 2, QTableWidgetItem(entry.extracted_kind or "—"))
+            self._kept_table.setItem(row, 3, QTableWidgetItem(entry.extracted_price or "—"))
 
     def _render_duplicates_table(self) -> None:
         removed = self._removed_matches
@@ -693,7 +797,7 @@ class PasteShopOfferDialog(QDialog):
             data = self._shop_target_combo.currentData()
             if data == NEW_SHOP_SENTINEL:
                 clean_name, err_msg = validate_new_shop_name(
-                    self._new_shop_name_edit.text(), self._shops, allow_empty=True
+                    self._new_shop_name_edit.text(), self._shops, allow_empty=False
                 )
                 if err_msg:
                     if self._shop_error_lbl is not None:
@@ -721,3 +825,240 @@ class PasteShopOfferDialog(QDialog):
             new_shop_name=new_shop_name,
         )
         self.accept()
+
+    def done(self, result: int) -> None:
+        if self._timer.isActive():
+            self._timer.stop()
+        super().done(result)
+
+
+@dataclass
+class CopyShopToProfileResult:
+    """Wybrane ustawienia kopiowania sklepu do innego profilu."""
+
+    target_profile_id: int
+    target_shop_id: int | None
+    new_shop_name: str
+    mode: str  # "merge_skip_dups" | "merge_all" | "replace"
+    preserve_offer_fields: bool
+    preserve_shop_meta: bool
+
+
+class CopyShopToProfileDialog(QDialog):
+    """Okno kopiowania całego sklepu (wraz z pozycjami i opcjonalnie cenami/wysyłką) do innego profilu."""
+
+    def __init__(
+        self,
+        source_shop: Shop,
+        other_profiles: list[UserProfile],
+        *,
+        list_shops_cb: Callable[[int], list[Shop]] | None = None,
+        unlock_profile_cb: Callable[[UserProfile], bool] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._source_shop = source_shop
+        self._profiles = list(other_profiles)
+        self._list_shops_cb = list_shops_cb
+        self._unlock_profile_cb = unlock_profile_cb
+        self._unlocked_ids: set[int] = {int(p.id) for p in self._profiles if p.id is not None and not p.has_pin}
+        self._target_shops: list[Shop] = []
+        self._target_shops_by_id: dict[int, Shop] = {}
+        self.result_data: CopyShopToProfileResult | None = None
+
+        self.setWindowTitle(f"Kopiuj sklep „{source_shop.name}” do innego profilu")
+        self.setMinimumWidth(480)
+        self.setModal(True)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        hdr = QLabel(f"📤 Kopiuj sklep „{escape_qt_mnemonic(self._source_shop.name)}”")
+        hdr.setProperty("sectionTitle", True)
+        root.addWidget(hdr)
+
+        ship_txt = (
+            f" · wysyłka {self._source_shop.shipping_cost_pln:.2f} zł"
+            if self._source_shop.shipping_cost_pln > 0
+            else ""
+        )
+        sub = set_plain_text_format(
+            QLabel(f"Źródło: {self._source_shop.item_count} pozycji{ship_txt}. Prywatne notatki, oceny, tagi i tiery nie są kopiowane.")
+        )
+        sub.setProperty("muted", True)
+        sub.setWordWrap(True)
+        root.addWidget(sub)
+
+        lbl_prof = QLabel("Profil docelowy:")
+        lbl_prof.setProperty("muted", True)
+        root.addWidget(lbl_prof)
+
+        prof_row = QHBoxLayout()
+        self._profile_combo = QComboBox()
+        for prof in self._profiles:
+            if prof.id is None:
+                continue
+            lock = "🔒 " if prof.has_pin else ""
+            self._profile_combo.addItem(f"{lock}{prof.name}", int(prof.id))
+        self._profile_combo.currentIndexChanged.connect(self._on_profile_changed)
+        prof_row.addWidget(self._profile_combo, 1)
+
+        self._btn_unlock = QPushButton("🔓 Odblokuj sklepy")
+        self._btn_unlock.setToolTip("Zweryfikuj PIN wybranego profilu, aby wyświetlić listę jego sklepów")
+        self._btn_unlock.clicked.connect(self._on_unlock_clicked)
+        prof_row.addWidget(self._btn_unlock)
+        root.addLayout(prof_row)
+
+        lbl_shop = QLabel("Sklep w profilu docelowym:")
+        lbl_shop.setProperty("muted", True)
+        root.addWidget(lbl_shop)
+
+        self._shop_combo = QComboBox()
+        self._shop_combo.currentIndexChanged.connect(self._on_target_shop_changed)
+        root.addWidget(self._shop_combo)
+
+        self._new_name_edit = QLineEdit(self._source_shop.name)
+        self._new_name_edit.setMaxLength(MAX_SHOP_NAME_LEN)
+        self._new_name_edit.setPlaceholderText("Nazwa nowego sklepu w profilu docelowym...")
+        self._new_name_edit.textChanged.connect(lambda: self._err_lbl.hide())
+        root.addWidget(self._new_name_edit)
+
+        self._mode_lbl = QLabel("Gdy sklep już istnieje w profilu docelowym:")
+        self._mode_lbl.setProperty("muted", True)
+        self._mode_combo = QComboBox()
+        self._mode_combo.addItem("Scal (pomiń duplikaty — zalecane)", "merge_skip_dups")
+        self._mode_combo.addItem("Dodaj wszystkie pozycje (także duplikaty)", "merge_all")
+        self._mode_combo.addItem("Zastąp obecną ofertę docelowego sklepu", "replace")
+        root.addWidget(self._mode_lbl)
+        root.addWidget(self._mode_combo)
+
+        self._chk_preserve_offer = QCheckBox("Zachowaj ceny, pojemności i formę oferty (flakon / odlewka)")
+        self._chk_preserve_offer.setChecked(True)
+        root.addWidget(self._chk_preserve_offer)
+
+        self._chk_preserve_meta = QCheckBox("Zachowaj notatkę i koszty wysyłki sklepu (dla nowego sklepu)")
+        self._chk_preserve_meta.setChecked(True)
+        root.addWidget(self._chk_preserve_meta)
+
+        self._err_lbl = set_plain_text_format(QLabel(""))
+        self._err_lbl.setProperty("tone", "danger")
+        self._err_lbl.setWordWrap(True)
+        self._err_lbl.hide()
+        root.addWidget(self._err_lbl)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("Anuluj")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("📤 Kopiuj sklep")
+        btn_ok.setProperty("variant", "primary")
+        btn_ok.setDefault(True)
+        btn_ok.clicked.connect(self._on_accept)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        root.addLayout(btns)
+
+        self._on_profile_changed()
+
+    def _current_profile(self) -> UserProfile | None:
+        pid = self._profile_combo.currentData()
+        if not isinstance(pid, int):
+            return None
+        for prof in self._profiles:
+            if prof.id is not None and int(prof.id) == pid:
+                return prof
+        return None
+
+    def _on_unlock_clicked(self) -> None:
+        prof = self._current_profile()
+        if prof is None or prof.id is None or self._unlock_profile_cb is None:
+            return
+        if self._unlock_profile_cb(prof):
+            self._unlocked_ids.add(int(prof.id))
+            self._on_profile_changed()
+
+    def _on_profile_changed(self) -> None:
+        self._err_lbl.hide()
+        prof = self._current_profile()
+        unlocked = prof is not None and prof.id is not None and int(prof.id) in self._unlocked_ids
+        self._btn_unlock.setVisible(prof is not None and prof.has_pin and not unlocked)
+
+        self._target_shops = []
+        self._target_shops_by_id = {}
+        if unlocked and prof is not None and prof.id is not None and self._list_shops_cb is not None:
+            self._target_shops = list(self._list_shops_cb(int(prof.id)))
+            self._target_shops_by_id = {int(s.id): s for s in self._target_shops if s.id is not None}
+
+        self._shop_combo.blockSignals(True)
+        self._shop_combo.clear()
+        self._shop_combo.addItem("✨ Utwórz nowy sklep", NEW_SHOP_SENTINEL)
+        matching_idx = -1
+        src_cf = self._source_shop.name.strip().casefold()
+        for shop in self._target_shops:
+            if shop.id is None:
+                continue
+            self._shop_combo.addItem(f"{shop.name} ({shop.item_count} poz.)", int(shop.id))
+            if shop.name.strip().casefold() == src_cf:
+                matching_idx = self._shop_combo.count() - 1
+        self._shop_combo.setCurrentIndex(matching_idx if matching_idx >= 0 else 0)
+        self._shop_combo.blockSignals(False)
+        self._on_target_shop_changed()
+
+    def _on_target_shop_changed(self) -> None:
+        self._err_lbl.hide()
+        is_new = self._shop_combo.currentData() == NEW_SHOP_SENTINEL
+        self._new_name_edit.setVisible(is_new)
+        self._chk_preserve_meta.setVisible(is_new)
+        self._mode_lbl.setVisible(not is_new)
+        self._mode_combo.setVisible(not is_new)
+
+    def _on_accept(self) -> None:
+        prof = self._current_profile()
+        if prof is None or prof.id is None:
+            return
+        if int(prof.id) not in self._unlocked_ids and self._unlock_profile_cb is not None:
+            if not self._unlock_profile_cb(prof):
+                return
+            self._unlocked_ids.add(int(prof.id))
+            if self._list_shops_cb is not None:
+                self._target_shops = list(self._list_shops_cb(int(prof.id)))
+                self._target_shops_by_id = {int(s.id): s for s in self._target_shops if s.id is not None}
+
+        data = self._shop_combo.currentData()
+        mode = str(self._mode_combo.currentData() or "merge_skip_dups")
+        if data == NEW_SHOP_SENTINEL:
+            clean_name, err_msg = validate_new_shop_name(
+                self._new_name_edit.text(),
+                self._target_shops,
+                allow_empty=False,
+            )
+            if err_msg:
+                self._err_lbl.setText(err_msg)
+                self._err_lbl.show()
+                self._new_name_edit.setFocus()
+                return
+            target_shop_id: int | None = None
+            new_shop_name = clean_name
+            mode = "merge_all"
+        elif isinstance(data, int) and data in self._target_shops_by_id:
+            target_shop_id = data
+            new_shop_name = ""
+            shop = self._target_shops_by_id[data]
+            if mode == "replace" and not _confirm_replace_shop_offer(self, shop.name, shop.item_count):
+                return
+        else:
+            return
+
+        self.result_data = CopyShopToProfileResult(
+            target_profile_id=int(prof.id),
+            target_shop_id=target_shop_id,
+            new_shop_name=new_shop_name,
+            mode=mode,
+            preserve_offer_fields=self._chk_preserve_offer.isChecked(),
+            preserve_shop_meta=self._chk_preserve_meta.isChecked(),
+        )
+        self.accept()
+

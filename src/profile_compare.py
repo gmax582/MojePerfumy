@@ -53,6 +53,7 @@ class ProfileComparisonReport:
     taste_overlap_pct: float | None  # 0..100 lub None, gdy brak danych o akordach/nutach
     taste_overlap_basis: str  # "accords" | "notes" | ""
     shared_accords: list[str] = field(default_factory=list)
+    shared_notes: list[str] = field(default_factory=list)
     shared_owned: list[SharedPerfumeMatch] = field(default_factory=list)
     my_wishlist_they_own: list[SharedPerfumeMatch] = field(default_factory=list)
     recommendations_to_try: list[TestRecommendation] = field(default_factory=list)
@@ -109,7 +110,7 @@ def _perfume_preference_weight(perfume: Perfume, total_owned: int, *, rank_index
     return weight
 
 
-def build_accord_vector(
+def build_collection_accord_vector(
     perfumes: Iterable[Perfume],
     *,
     weighted_by_preference: bool = False,
@@ -133,7 +134,7 @@ def build_accord_vector(
     return vec, labels
 
 
-def build_note_vector(
+def build_collection_note_vector(
     perfumes: Iterable[Perfume],
     *,
     weighted_by_preference: bool = False,
@@ -233,26 +234,28 @@ def score_candidate_recommendation(
     elif note_sim is not None:
         taste_fit = note_sim
 
-    # Subtelny bonus jakościowy z oceny/tieru drugiego profilu oraz społeczności
+    # Subtelny bonus jakościowy z oceny/tieru drugiego profilu oraz społeczności (nie premiuj Tier D / bardzo niskich ocen)
     quality_bonus = 0.0
-    if cand.user_rating > 0:
-        quality_bonus = max(quality_bonus, min(1.0, cand.user_rating / 10.0))
-    if cand.tier == "S":
-        quality_bonus = max(quality_bonus, 0.95)
-    elif cand.tier == "A":
-        quality_bonus = max(quality_bonus, 0.80)
-    if cand.metrics.fragrantica_rating is not None:
-        quality_bonus = max(quality_bonus, min(1.0, cand.metrics.fragrantica_rating / 5.0) * 0.85)
+    is_disliked = cand.tier == "D" or (0.0 < cand.user_rating <= 3.5)
+    if not is_disliked:
+        if cand.user_rating > 0:
+            quality_bonus = max(quality_bonus, min(1.0, cand.user_rating / 10.0))
+        if cand.tier == "S":
+            quality_bonus = max(quality_bonus, 0.95)
+        elif cand.tier == "A":
+            quality_bonus = max(quality_bonus, 0.80)
+        if cand.metrics.fragrantica_rating is not None:
+            quality_bonus = max(quality_bonus, min(1.0, cand.metrics.fragrantica_rating / 5.0) * 0.85)
 
-    # Ściśle monotoniczna skala: dodatnia zbieżność (12..99%) > brak danych (0..18%) >= zero zbieżności (0..10%)
+    # Ściśle monotoniczna skala: dodatnia zbieżność (12..99%) > brak danych (0..10%) >= zero zbieżności (0..8%)
     if taste_fit is not None:
         if taste_fit > 0.0:
             scaled = min(1.0, math.sqrt(taste_fit) * 0.95)
             score = round(min(99.0, 12.0 + scaled * 78.0 + quality_bonus * 9.0))
         else:
-            score = round(quality_bonus * 10.0)
+            score = round(quality_bonus * 8.0)
     else:
-        score = round(quality_bonus * 18.0)
+        score = round(quality_bonus * 10.0)
 
     matched_accords = [lbl for _w, lbl in matched_acc_pairs[:3]]
     matched_notes = [lbl for _w, lbl in matched_note_pairs[:4]]
@@ -260,8 +263,10 @@ def score_candidate_recommendation(
 
 
 # Aliasy zachowujące kompatybilność wsteczną
-_build_accord_vector = build_accord_vector
-_build_note_vector = build_note_vector
+build_accord_vector = build_collection_accord_vector
+build_note_vector = build_collection_note_vector
+_build_accord_vector = build_collection_accord_vector
+_build_note_vector = build_collection_note_vector
 _score_candidate_recommendation = score_candidate_recommendation
 
 
@@ -341,17 +346,18 @@ def compare_profiles(
         )
 
     # 3. Zgodność gustu ważona preferencjami (z fallbackiem na równe wagi, jeśli np. wszystkie mają Tier D)
-    my_acc_pref, my_acc_labels = build_accord_vector(my_owned_list, weighted_by_preference=True)
-    other_acc_pref, other_acc_labels = build_accord_vector(other_owned_list, weighted_by_preference=True)
+    my_acc_pref, my_acc_labels = build_collection_accord_vector(my_owned_list, weighted_by_preference=True)
+    other_acc_pref, other_acc_labels = build_collection_accord_vector(other_owned_list, weighted_by_preference=True)
     if not my_acc_pref:
-        my_acc_pref, my_acc_labels = build_accord_vector(my_owned_list, weighted_by_preference=False)
+        my_acc_pref, my_acc_labels = build_collection_accord_vector(my_owned_list, weighted_by_preference=False)
     if not other_acc_pref:
-        other_acc_pref, other_acc_labels = build_accord_vector(other_owned_list, weighted_by_preference=False)
+        other_acc_pref, other_acc_labels = build_collection_accord_vector(other_owned_list, weighted_by_preference=False)
     acc_overlap = _cosine_similarity(my_acc_pref, other_acc_pref)
 
     taste_overlap_pct: float | None = None
     taste_overlap_basis = ""
     shared_accords: list[str] = []
+    shared_notes: list[str] = []
 
     my_note_ov: dict[str, float] | None = None
     if acc_overlap is not None:
@@ -364,25 +370,31 @@ def compare_profiles(
         )
         shared_accords = [my_acc_labels.get(k) or other_acc_labels.get(k, k) for k in ranked_acc[:5]]
     else:
-        my_note_ov, _ = build_note_vector(my_owned_list, weighted_by_preference=True)
-        other_note_ov, _ = build_note_vector(other_owned_list, weighted_by_preference=True)
+        my_note_ov, my_note_labels = build_collection_note_vector(my_owned_list, weighted_by_preference=True)
+        other_note_ov, other_note_labels = build_collection_note_vector(other_owned_list, weighted_by_preference=True)
         if not my_note_ov:
-            my_note_ov, _ = build_note_vector(my_owned_list, weighted_by_preference=False)
+            my_note_ov, my_note_labels = build_collection_note_vector(my_owned_list, weighted_by_preference=False)
         if not other_note_ov:
-            other_note_ov, _ = build_note_vector(other_owned_list, weighted_by_preference=False)
+            other_note_ov, other_note_labels = build_collection_note_vector(other_owned_list, weighted_by_preference=False)
         note_overlap = _cosine_similarity(my_note_ov, other_note_ov)
         if note_overlap is not None:
             taste_overlap_pct = round(note_overlap * 100.0, 1)
             taste_overlap_basis = "notes"
+            common_note_keys = my_note_ov.keys() & other_note_ov.keys()
+            ranked_notes = sorted(
+                common_note_keys,
+                key=lambda k: -(math.sqrt(my_note_ov[k] * other_note_ov[k])),
+            )
+            shared_notes = [my_note_labels.get(k) or other_note_labels.get(k, k) for k in ranked_notes[:5]]
 
     # 4. Rekomendacje „Co przetestować od [Profil B]” (używa już obliczonego my_acc_pref i my_note_ov)
     my_acc_rec = my_acc_pref
     if my_note_ov is not None:
         my_note_pref = my_note_ov
     else:
-        my_note_pref, _ = build_note_vector(my_owned_list, weighted_by_preference=True)
+        my_note_pref, _ = build_collection_note_vector(my_owned_list, weighted_by_preference=True)
         if not my_note_pref:
-            my_note_pref, _ = build_note_vector(my_owned_list, weighted_by_preference=False)
+            my_note_pref, _ = build_collection_note_vector(my_owned_list, weighted_by_preference=False)
     my_acc_norm = vector_norm(my_acc_rec)
     max_my_acc = (max(my_acc_rec.values()) or 1.0) if my_acc_rec else 1.0
     max_my_note = (max(my_note_pref.values()) or 1.0) if my_note_pref else 1.0
@@ -431,6 +443,7 @@ def compare_profiles(
         taste_overlap_pct=taste_overlap_pct,
         taste_overlap_basis=taste_overlap_basis,
         shared_accords=shared_accords,
+        shared_notes=shared_notes,
         shared_owned=shared_owned,
         my_wishlist_they_own=my_wishlist_they_own,
         recommendations_to_try=recommendations,
@@ -454,6 +467,14 @@ def format_gift_wishlist_text(other_profile_name: str, gifts: Iterable[GiftIdea]
             meta.append(p.volume)
         if p.tier:
             meta.append(f"Tier {p.tier}")
+        if p.price:
+            meta.append(p.price)
+        elif p.metrics.perfumehub_best_per_100ml:
+            meta.append(f"~{p.metrics.perfumehub_best_per_100ml:.0f} zł/100ml")
+        if p.user_rating > 0:
+            meta.append(f"ocena {p.user_rating:.1f}/10")
+        elif p.metrics.fragrantica_rating:
+            meta.append(f"★ {p.metrics.fragrantica_rating:.2f}/5")
         if meta:
             parts.append(f"({' · '.join(meta)})")
         if idea.i_own_it:

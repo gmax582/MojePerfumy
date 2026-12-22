@@ -1,0 +1,327 @@
+"""Dialog Wirtualnej Półki / Galerii Flakonów (grupowanie po Tier/Pora roku/Marka + eksport plakatu PNG)."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.collection_filter import normalize_search_text, parse_search_query
+from src.models import Perfume
+from src.ui.theme import DARK_PALETTE, ThemePalette
+from src.ui.widgets import clear_layout_widgets, set_plain_text_format
+
+_SEASON_LABELS = {"winter": "❄ Zima", "spring": "🌸 Wiosna", "summer": "☀ Lato", "autumn": "🍂 Jesień"}
+
+
+def _group_perfumes(perfumes: Sequence[Perfume], mode: str) -> list[tuple[str, list[Perfume]]]:
+    buckets: dict[str, list[Perfume]] = defaultdict(list)
+    for p in perfumes:
+        if mode == "season":
+            if p.metrics.seasons:
+                top_s = max(p.metrics.seasons.items(), key=lambda kv: float(kv[1] or 0.0))[0]
+                key = _SEASON_LABELS.get(top_s, top_s)
+            else:
+                key = "Brak danych sezonowych"
+        elif mode == "brand":
+            key = p.brand.strip() or "Inna marka"
+        else:
+            key = f"Tier {p.tier}" if p.tier else "Bez Tieru"
+        buckets[key].append(p)
+    order = {
+        "Tier S": 0,
+        "Tier A": 1,
+        "Tier B": 2,
+        "Tier C": 3,
+        "Tier D": 4,
+        "Bez Tieru": 5,
+        "❄ Zima": 10,
+        "🌸 Wiosna": 11,
+        "☀ Lato": 12,
+        "🍂 Jesień": 13,
+        "Brak danych sezonowych": 14,
+    }
+    return sorted(buckets.items(), key=lambda kv: (order.get(kv[0], 99), kv[0].casefold()))
+
+
+def render_shelf_poster_png(
+    perfumes: Sequence[Perfume],
+    *,
+    group_by: str = "tier",
+    palette: ThemePalette = DARK_PALETTE,
+) -> QImage:
+    """Renderuje plakat całej wirtualnej półki w PNG (QPainter)."""
+    groups = _group_perfumes(perfumes, group_by)
+    cols = 6
+    tile_w, tile_h = 150, 175
+    pad = 24
+    w = pad * 2 + cols * tile_w + (cols - 1) * 14
+    total_h = 90
+    for _lbl, items in groups:
+        rows = max(1, (len(items) + cols - 1) // cols)
+        total_h += 42 + rows * (tile_h + 12)
+    img = QImage(w, max(240, total_h + 24), QImage.Format.Format_ARGB32)
+    img.fill(QColor(palette.bg))
+    painter = QPainter(img)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setFont(QFont("Segoe UI", 22, QFont.Weight.Bold))
+        painter.setPen(QColor(palette.accent))
+        painter.drawText(QRect(pad, 20, w - 2 * pad, 42), Qt.AlignmentFlag.AlignLeft, "🪞 Moja Wirtualna Półka — MojePerfumy")
+        y = 82
+        for lbl, items in groups:
+            painter.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
+            painter.setPen(QColor(palette.text))
+            painter.drawText(QRect(pad, y, w - 2 * pad, 28), Qt.AlignmentFlag.AlignLeft, f"{lbl} ({len(items)})")
+            y += 38
+            for idx, p in enumerate(items):
+                r, c = divmod(idx, cols)
+                x = pad + c * (tile_w + 14)
+                ty = y + r * (tile_h + 12)
+                painter.setBrush(QColor(palette.card_bg))
+                painter.setPen(QPen(QColor(palette.border_strong), 1))
+                painter.drawRoundedRect(QRect(x, ty, tile_w, tile_h), 10, 10)
+                if p.image_local_path and Path(p.image_local_path).exists():
+                    pm = QImage(p.image_local_path)
+                    if not pm.isNull():
+                        scaled = pm.scaled(tile_w - 20, 104, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                        painter.drawImage(x + (tile_w - scaled.width()) // 2, ty + 8, scaled)
+                painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+                painter.setPen(QColor(palette.text))
+                elided = painter.fontMetrics().elidedText(p.display_title, Qt.TextElideMode.ElideRight, tile_w - 14)
+                painter.drawText(QRect(x + 7, ty + 120, tile_w - 14, 24), Qt.AlignmentFlag.AlignCenter, elided)
+                pct = 100 if p.remaining_pct is None else max(0, min(100, int(p.remaining_pct)))
+                painter.fillRect(QRect(x + 12, ty + 150, tile_w - 24, 6), QColor(palette.border))
+                painter.fillRect(QRect(x + 12, ty + 150, int((tile_w - 24) * pct / 100.0), 6), QColor(palette.accent))
+            rows = max(1, (len(items) + cols - 1) // cols)
+            y += rows * (tile_h + 12) + 8
+    finally:
+        painter.end()
+    return img
+
+
+class ShelfGalleryDialog(QDialog):
+    """Kafelkowa galeria / wirtualna półka flakonów z paskiem cieczy i kolorami akordów."""
+
+    def __init__(
+        self,
+        owned_perfumes: Sequence[Perfume],
+        *,
+        on_jump_perfume: Callable[[int], None] | None = None,
+        palette: ThemePalette = DARK_PALETTE,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("🪞 Wirtualna Półka / Galeria Flakonów")
+        self.resize(940, 640)
+        self._owned = list(owned_perfumes)
+        self._on_jump = on_jump_perfume
+        self._palette = palette
+        self._last_cols = 0
+        self._build_ui()
+        self._render_shelves()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        top = QHBoxLayout()
+        hdr = QLabel("🪞 Wirtualna Półka / Galeria Flakonów")
+        hdr.setProperty("sectionTitle", True)
+        self._group_combo = QComboBox()
+        self._group_combo.addItem("Grupuj: Tier S–D", "tier")
+        self._group_combo.addItem("Grupuj: Pora roku", "season")
+        self._group_combo.addItem("Grupuj: Marka", "brand")
+        self._group_combo.currentIndexChanged.connect(self._render_shelves)
+        self._zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self._zoom_slider.setRange(110, 190)
+        self._zoom_slider.setValue(140)
+        self._zoom_slider.setFixedWidth(120)
+        self._zoom_slider.valueChanged.connect(self._render_shelves)
+        btn_png = QPushButton("🖼️ Eksportuj plakat PNG...")
+        btn_png.setProperty("variant", "primary")
+        btn_png.clicked.connect(self._on_export_poster)
+        top.addWidget(hdr, 1)
+        top.addWidget(self._group_combo)
+        top.addWidget(QLabel("Rozmiar:"))
+        top.addWidget(self._zoom_slider)
+        top.addWidget(btn_png)
+        root.addLayout(top)
+
+        flt = QHBoxLayout()
+        self._search_edit = QLineEdit()
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.setPlaceholderText("🔎 Szukaj flakonu po nazwie lub marce...")
+        self._search_edit.textChanged.connect(self._render_shelves)
+        self._sort_combo = QComboBox()
+        self._sort_combo.addItem("Sortuj: domyślnie", "")
+        self._sort_combo.addItem("Nazwa A→Z", "alpha")
+        self._sort_combo.addItem("Ocena malejąco", "rating_desc")
+        self._sort_combo.addItem("Poziom płynu rosnąco", "rem_asc")
+        self._sort_combo.currentIndexChanged.connect(self._render_shelves)
+        flt.addWidget(self._search_edit, 1)
+        flt.addWidget(self._sort_combo)
+        root.addLayout(flt)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        holder = QWidget()
+        self._shelves_layout = QVBoxLayout(holder)
+        self._shelves_layout.setSpacing(14)
+        self._scroll.setWidget(holder)
+        root.addWidget(self._scroll, 1)
+
+        btns = QHBoxLayout()
+        self._status_lbl = set_plain_text_format(QLabel(""))
+        self._status_lbl.setProperty("muted", True)
+        btns.addWidget(self._status_lbl, 1)
+        btn_close = QPushButton("Zamknij")
+        btn_close.clicked.connect(self.accept)
+        btns.addWidget(btn_close)
+        root.addLayout(btns)
+
+    def _compute_cols(self, tile_w: int) -> int:
+        avail = self._scroll.viewport().width() if hasattr(self, "_scroll") else self.width() - 56
+        return max(2, max(avail - 24, 300) // (tile_w + 14))
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if hasattr(self, "_zoom_slider"):
+            cols = self._compute_cols(self._zoom_slider.value())
+            if cols != self._last_cols:
+                self._render_shelves()
+
+    def _filtered_items(self) -> list[Perfume]:
+        inc, exc = parse_search_query(self._search_edit.text()) if hasattr(self, "_search_edit") else ([], [])
+        out: list[Perfume] = []
+        for p in self._owned:
+            if inc or exc:
+                hay = normalize_search_text(f"{p.display_title} {p.brand}")
+                if any(t not in hay for t in inc) or any(t in hay for t in exc):
+                    continue
+            out.append(p)
+        sort_key = str(self._sort_combo.currentData() or "") if hasattr(self, "_sort_combo") else ""
+        if sort_key == "alpha":
+            out.sort(key=lambda p: normalize_search_text(p.display_title))
+        elif sort_key == "rating_desc":
+            out.sort(key=lambda p: -(float(p.user_rating or 0.0)))
+        elif sort_key == "rem_asc":
+            out.sort(key=lambda p: (p.remaining_pct is None, int(p.remaining_pct or 100)))
+        return out
+
+    def _render_shelves(self) -> None:
+        clear_layout_widgets(self._shelves_layout)
+        mode = str(self._group_combo.currentData() or "tier")
+        tile_w = self._zoom_slider.value()
+        cols = self._compute_cols(tile_w)
+        self._last_cols = cols
+        filtered = self._filtered_items()
+        if not filtered:
+            empty = QLabel("Brak flakonów pasujących do filtra.")
+            empty.setProperty("muted", True)
+            self._shelves_layout.addWidget(empty)
+            self._shelves_layout.addStretch()
+            return
+        for grp_name, items in _group_perfumes(filtered, mode):
+            g_hdr = QLabel(f"{grp_name} ({len(items)})")
+            g_hdr.setStyleSheet("font-size: 13.5px; font-weight: 700;")
+            self._shelves_layout.addWidget(g_hdr)
+            grid = QGridLayout()
+            grid.setSpacing(10)
+            for idx, p in enumerate(items):
+                card = QFrame()
+                card.setProperty("card", "subtle")
+                card.setFixedWidth(tile_w)
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(8, 8, 8, 8)
+                cl.setSpacing(4)
+                img_lbl = QLabel()
+                img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                img_lbl.setFixedHeight(92)
+                if p.image_local_path and Path(p.image_local_path).exists():
+                    pm = QPixmap(p.image_local_path)
+                    if not pm.isNull():
+                        img_lbl.setPixmap(pm.scaled(tile_w - 20, 88, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                else:
+                    img_lbl.setText("🧴")
+                cl.addWidget(img_lbl)
+                name_lbl = set_plain_text_format(QLabel(p.display_title))
+                name_lbl.setWordWrap(True)
+                name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                name_lbl.setStyleSheet("font-size: 10.5px; font-weight: 600; background: transparent;")
+                cl.addWidget(name_lbl)
+                if p.remaining_pct is not None:
+                    pct = max(0, min(100, int(p.remaining_pct)))
+                    bar_bg = QFrame()
+                    bar_bg.setFixedHeight(6)
+                    bar_bg.setStyleSheet(f"background-color: {self._palette.border}; border-radius: 3px;")
+                    bar_row = QHBoxLayout(bar_bg)
+                    bar_row.setContentsMargins(0, 0, 0, 0)
+                    bar_row.setSpacing(0)
+                    fill_col = (
+                        self._palette.danger
+                        if pct == 0
+                        else (self._palette.warning if pct <= 20 else self._palette.accent)
+                    )
+                    bar_fill = QFrame()
+                    bar_fill.setFixedHeight(6)
+                    bar_fill.setStyleSheet(f"background-color: {fill_col}; border-radius: 3px;")
+                    bar_row.addWidget(bar_fill, pct)
+                    if pct < 100:
+                        bar_row.addStretch(100 - pct)
+                    cl.addWidget(bar_bg)
+                    rem_lbl = QLabel(f"{pct}% płynu")
+                    rem_lbl.setProperty("muted", True)
+                    rem_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    rem_lbl.setStyleSheet("font-size: 9.5px; background: transparent;")
+                    cl.addWidget(rem_lbl)
+                if p.id is not None and self._on_jump is not None:
+                    btn = QPushButton("Pokaż")
+                    btn.setStyleSheet("font-size: 10px; padding: 2px 6px;")
+                    btn.clicked.connect(lambda _=False, pid=int(p.id): self._jump(pid))
+                    cl.addWidget(btn)
+                r, c = divmod(idx, cols)
+                grid.addWidget(card, r, c)
+            wrap = QWidget()
+            wrap.setLayout(grid)
+            self._shelves_layout.addWidget(wrap)
+        self._shelves_layout.addStretch()
+
+    def _jump(self, pid: int) -> None:
+        if self._on_jump is not None:
+            self._on_jump(pid)
+            self.accept()
+
+    def _on_export_poster(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Zapisz plakat półki PNG", "moja_polka.png", "PNG (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path = f"{path}.png"
+        mode = str(self._group_combo.currentData() or "tier")
+        items = self._filtered_items()
+        img = render_shelf_poster_png(items, group_by=mode, palette=self._palette)
+        ok = img.save(path, "PNG")
+        if hasattr(self, "_status_lbl"):
+            self._status_lbl.setText(
+                f"✓ Zapisano plakat PNG: {Path(path).name} ({len(items)} poz.)" if ok else "⚠ Nie udało się zapisać pliku PNG."
+            )

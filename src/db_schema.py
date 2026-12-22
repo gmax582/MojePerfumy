@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sqlite3
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -209,6 +210,8 @@ SCHEMA_DDL: tuple[str, ...] = (
         profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
         name TEXT NOT NULL,
         notes TEXT NOT NULL DEFAULT '',
+        shipping_cost_pln REAL NOT NULL DEFAULT 0.0,
+        free_shipping_threshold_pln REAL DEFAULT NULL,
         created_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT ''
     )
@@ -310,6 +313,176 @@ SCHEMA_DDL: tuple[str, ...] = (
         recorded_at TEXT NOT NULL DEFAULT ''
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        perfume_id INTEGER DEFAULT NULL REFERENCES perfumes(id) ON DELETE SET NULL,
+        shop_id INTEGER DEFAULT NULL REFERENCES shops(id) ON DELETE SET NULL,
+        perfume_name_snapshot TEXT NOT NULL DEFAULT '',
+        tx_type TEXT NOT NULL DEFAULT 'buy',
+        status TEXT NOT NULL DEFAULT 'completed',
+        amount_pln REAL NOT NULL DEFAULT 0.0,
+        volume_ml REAL DEFAULT NULL,
+        tx_date TEXT NOT NULL DEFAULT '',
+        batch_code TEXT NOT NULL DEFAULT '',
+        tracking_note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS price_alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        perfume_id INTEGER NOT NULL REFERENCES perfumes(id) ON DELETE CASCADE,
+        target_per_100ml REAL DEFAULT NULL,
+        min_drop_pct REAL NOT NULL DEFAULT 10.0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_triggered_at TEXT NOT NULL DEFAULT '',
+        UNIQUE(profile_id, perfume_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS decant_offers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        perfume_id INTEGER NOT NULL REFERENCES perfumes(id) ON DELETE CASCADE,
+        price_per_ml REAL NOT NULL DEFAULT 0.0,
+        keep_ml REAL NOT NULL DEFAULT 0.0,
+        active INTEGER NOT NULL DEFAULT 1,
+        note TEXT NOT NULL DEFAULT '',
+        UNIQUE(profile_id, perfume_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS decant_reservations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        offer_id INTEGER NOT NULL REFERENCES decant_offers(id) ON DELETE CASCADE,
+        buyer_name TEXT NOT NULL DEFAULT '',
+        volume_ml REAL NOT NULL DEFAULT 0.0,
+        glass_cost_pln REAL NOT NULL DEFAULT 0.0,
+        total_pln REAL NOT NULL DEFAULT 0.0,
+        status TEXT NOT NULL DEFAULT 'reserved',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS capsules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        name TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'monthly_tray',
+        season TEXT NOT NULL DEFAULT '',
+        days INTEGER NOT NULL DEFAULT 30,
+        max_total_ml REAL DEFAULT NULL,
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS capsule_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        capsule_id INTEGER NOT NULL REFERENCES capsules(id) ON DELETE CASCADE,
+        perfume_id INTEGER NOT NULL REFERENCES perfumes(id) ON DELETE CASCADE,
+        role_label TEXT NOT NULL DEFAULT '',
+        UNIQUE(capsule_id, perfume_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tournaments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        name TEXT NOT NULL DEFAULT '',
+        size INTEGER NOT NULL DEFAULT 8,
+        seeding TEXT NOT NULL DEFAULT 'bt',
+        champion_id INTEGER DEFAULT NULL REFERENCES perfumes(id) ON DELETE SET NULL,
+        feed_arena INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tournament_matches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+        round_index INTEGER NOT NULL DEFAULT 0,
+        match_index INTEGER NOT NULL DEFAULT 0,
+        perfume_a_id INTEGER DEFAULT NULL REFERENCES perfumes(id) ON DELETE SET NULL,
+        perfume_b_id INTEGER DEFAULT NULL REFERENCES perfumes(id) ON DELETE SET NULL,
+        winner_id INTEGER DEFAULT NULL REFERENCES perfumes(id) ON DELETE SET NULL,
+        UNIQUE(tournament_id, round_index, match_index)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS wear_weather (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        note_id INTEGER NOT NULL REFERENCES perfume_notes(id) ON DELETE CASCADE,
+        temp_c REAL NOT NULL DEFAULT 0.0,
+        humidity_pct REAL DEFAULT NULL,
+        condition TEXT NOT NULL DEFAULT '',
+        location_name TEXT NOT NULL DEFAULT '',
+        UNIQUE(note_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS batch_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        perfume_id INTEGER NOT NULL REFERENCES perfumes(id) ON DELETE CASCADE,
+        batch_code TEXT NOT NULL DEFAULT '',
+        produced_date TEXT NOT NULL DEFAULT '',
+        opened_date TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'resting',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS maceration_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        batch_id INTEGER NOT NULL REFERENCES batch_records(id) ON DELETE CASCADE,
+        logged_at TEXT NOT NULL DEFAULT '',
+        longevity_hours REAL DEFAULT NULL,
+        scent_note TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS layering_recipes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        name TEXT NOT NULL DEFAULT '',
+        rating REAL NOT NULL DEFAULT 0.0,
+        measured_hours REAL DEFAULT NULL,
+        occasion_tag TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS layering_recipe_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipe_id INTEGER NOT NULL REFERENCES layering_recipes(id) ON DELETE CASCADE,
+        perfume_id INTEGER NOT NULL REFERENCES perfumes(id) ON DELETE CASCADE,
+        layer_order INTEGER NOT NULL DEFAULT 0,
+        sprays INTEGER NOT NULL DEFAULT 2,
+        zone_label TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gift_recipients (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL DEFAULT 1 REFERENCES profiles(id) ON DELETE CASCADE,
+        name TEXT NOT NULL DEFAULT '',
+        liked_keywords TEXT NOT NULL DEFAULT '',
+        avoided_keywords TEXT NOT NULL DEFAULT '',
+        gender_pref TEXT NOT NULL DEFAULT '',
+        budget_pln REAL DEFAULT NULL,
+        history_notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    )
+    """,
 )
 
 INDEX_DDL: tuple[str, ...] = (
@@ -327,19 +500,77 @@ INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_perfume_notes_profile_perfume ON perfume_notes(profile_id, perfume_id, created_at DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_perfume_notes_profile_created ON perfume_notes(profile_id, created_at ASC, id ASC)",
     "CREATE INDEX IF NOT EXISTS idx_perfume_notes_session ON perfume_notes(session_id) WHERE session_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_price_history_perfume ON price_history(perfume_id)",
     "CREATE INDEX IF NOT EXISTS idx_price_history_perfume_ts ON price_history(profile_id, perfume_id, recorded_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_profile_date ON transactions(profile_id, tx_date DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_perfume ON transactions(perfume_id) WHERE perfume_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_price_alerts_profile ON price_alerts(profile_id, enabled)",
+    "CREATE INDEX IF NOT EXISTS idx_decant_offers_profile ON decant_offers(profile_id, active)",
+    "CREATE INDEX IF NOT EXISTS idx_decant_res_offer ON decant_reservations(offer_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_capsules_profile ON capsules(profile_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_tournaments_profile ON tournaments(profile_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_tournament_matches_tid ON tournament_matches(tournament_id, round_index, match_index)",
+    "CREATE INDEX IF NOT EXISTS idx_wear_weather_profile ON wear_weather(profile_id, note_id)",
+    "CREATE INDEX IF NOT EXISTS idx_batch_records_profile ON batch_records(profile_id, perfume_id)",
+    "CREATE INDEX IF NOT EXISTS idx_maceration_logs_batch ON maceration_logs(batch_id, logged_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_layering_recipes_profile ON layering_recipes(profile_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_gift_recipients_profile ON gift_recipients(profile_id, id DESC)",
 )
 
 REQUIRED_TABLE_COLUMNS: dict[str, frozenset[str]] = {
     "perfumes": frozenset(PERFUME_INSERT_COLUMNS) | {"id"},
     "profiles": frozenset({"id", "name", "avatar_icon", "avatar_color", "theme", "pin_hash", "pin_hint", "created_at", "last_used_at"}),
-    "shops": frozenset({"id", "profile_id", "name", "notes", "created_at", "updated_at"}),
+    "shops": frozenset(
+        {"id", "profile_id", "name", "notes", "shipping_cost_pln", "free_shipping_threshold_pln", "created_at", "updated_at"}
+    ),
     "ranking_sessions": frozenset(
         {"id", "profile_id", "status", "group_size", "mode", "filter_label", "notes", "created_at", "completed_at"}
     ),
     "ranking_session_items": frozenset({"id", "session_id", "perfume_id", "slot_index", "spot_label", "rank_place", "note"}),
     "perfume_notes": frozenset({"id", "profile_id", "perfume_id", "session_id", "entry_type", "content", "created_at"}),
     "price_history": frozenset({"id", "profile_id", "perfume_id", "price_pln", "volume_ml", "per_100ml", "recorded_at"}),
+    "transactions": frozenset(
+        {
+            "id",
+            "profile_id",
+            "perfume_id",
+            "shop_id",
+            "perfume_name_snapshot",
+            "tx_type",
+            "status",
+            "amount_pln",
+            "volume_ml",
+            "tx_date",
+            "batch_code",
+            "tracking_note",
+            "created_at",
+        }
+    ),
+    "price_alerts": frozenset(
+        {"id", "profile_id", "perfume_id", "target_per_100ml", "min_drop_pct", "enabled", "last_triggered_at"}
+    ),
+    "decant_offers": frozenset({"id", "profile_id", "perfume_id", "price_per_ml", "keep_ml", "active", "note"}),
+    "decant_reservations": frozenset(
+        {"id", "profile_id", "offer_id", "buyer_name", "volume_ml", "glass_cost_pln", "total_pln", "status", "note", "created_at"}
+    ),
+    "capsules": frozenset({"id", "profile_id", "name", "kind", "season", "days", "max_total_ml", "created_at"}),
+    "capsule_items": frozenset({"id", "capsule_id", "perfume_id", "role_label"}),
+    "tournaments": frozenset({"id", "profile_id", "name", "size", "seeding", "champion_id", "feed_arena", "created_at"}),
+    "tournament_matches": frozenset(
+        {"id", "tournament_id", "round_index", "match_index", "perfume_a_id", "perfume_b_id", "winner_id"}
+    ),
+    "wear_weather": frozenset({"id", "profile_id", "note_id", "temp_c", "humidity_pct", "condition", "location_name"}),
+    "batch_records": frozenset(
+        {"id", "profile_id", "perfume_id", "batch_code", "produced_date", "opened_date", "status", "notes", "created_at"}
+    ),
+    "maceration_logs": frozenset({"id", "profile_id", "batch_id", "logged_at", "longevity_hours", "scent_note"}),
+    "layering_recipes": frozenset(
+        {"id", "profile_id", "name", "rating", "measured_hours", "occasion_tag", "notes", "created_at"}
+    ),
+    "layering_recipe_items": frozenset({"id", "recipe_id", "perfume_id", "layer_order", "sprays", "zone_label"}),
+    "gift_recipients": frozenset(
+        {"id", "profile_id", "name", "liked_keywords", "avoided_keywords", "gender_pref", "budget_pln", "history_notes", "created_at"}
+    ),
     "app_settings": frozenset({"key", "value"}),
 }
 
@@ -410,10 +641,32 @@ def migrate_connection_schema(
             conn.execute("ALTER TABLE perfumes ADD COLUMN remaining_pct INTEGER DEFAULT NULL")
         _log.info("Dodano kolumnę remaining_pct do tabeli perfumes (poziom zużycia flakonu).")
 
+    shop_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(shops)").fetchall()}
+    if "shipping_cost_pln" not in shop_cols:
+        with conn:
+            conn.execute("ALTER TABLE shops ADD COLUMN shipping_cost_pln REAL NOT NULL DEFAULT 0.0")
+        _log.info("Dodano kolumnę shipping_cost_pln do tabeli shops.")
+    if "free_shipping_threshold_pln" not in shop_cols:
+        with conn:
+            conn.execute("ALTER TABLE shops ADD COLUMN free_shipping_threshold_pln REAL DEFAULT NULL")
+        _log.info("Dodano kolumnę free_shipping_threshold_pln do tabeli shops.")
+
     # Przypisz osierocone pozycje sklepowe przed założeniem indeksów / sprawdzeniem FK
     migrated_shops: list[tuple[int, int]] = []
     with conn:
         conn.execute("UPDATE perfumes SET shop_id = NULL WHERE list_type != 'shop' AND shop_id IS NOT NULL")
+        if strict_profiles:
+            cross_shop_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM perfumes p "
+                    "JOIN shops s ON s.id = p.shop_id "
+                    "WHERE p.list_type = 'shop' AND p.shop_id IS NOT NULL AND p.profile_id != s.profile_id"
+                ).fetchone()[0]
+            )
+            if cross_shop_cnt > 0:
+                raise ValueError(
+                    f"Plik kopii zawiera pozycje sklepowe przypisane do sklepu innego profilu ({cross_shop_cnt})."
+                )
         orphan_profiles = conn.execute(
             """
             SELECT DISTINCT p.profile_id
@@ -462,6 +715,37 @@ def migrate_connection_schema(
     return migrated_shops
 
 
+def atomic_sqlite_backup(
+    src_conn: sqlite3.Connection,
+    dest_path: Path | str,
+    *,
+    prefix_prefix: str = ".",
+    suffix: str = ".tmp",
+) -> Path:
+    """Atomowo zapisuje spójną kopię bazy SQLite metodą backup() przez plik tymczasowy i os.replace()."""
+    out = Path(dest_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{prefix_prefix}{out.name}.", suffix=suffix, dir=str(out.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    dst_conn: sqlite3.Connection | None = None
+    try:
+        dst_conn = sqlite3.connect(str(tmp_path))
+        src_conn.backup(dst_conn)
+        dst_conn.close()
+        dst_conn = None
+        os.replace(tmp_path, out)
+        return out
+    except Exception:
+        if dst_conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                dst_conn.close()
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def create_pre_migration_backup(conn: sqlite3.Connection, db_path: Path, tag: str = "pre_profiles") -> Path | None:
     """Atomowo tworzy kopię zapasową bazy dyskowej przed migracją (bez zostawiania 0-bajtowego .bak przy błędzie)."""
     if str(db_path) == ":memory:" or not db_path.exists():
@@ -469,24 +753,10 @@ def create_pre_migration_backup(conn: sqlite3.Connection, db_path: Path, tag: st
     backup_path = db_path.with_name(f"{db_path.name}.{tag}.bak")
     if backup_path.exists() and backup_path.stat().st_size > 0:
         return backup_path
-    tmp_path = db_path.with_name(f"{db_path.name}.{tag}.bak.tmp")
-    backup_conn: sqlite3.Connection | None = None
     try:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        backup_conn = sqlite3.connect(str(tmp_path))
-        conn.backup(backup_conn)
-        backup_conn.close()
-        backup_conn = None
-        os.replace(tmp_path, backup_path)
-        _log.info("Utworzono kopię zapasową bazy przed migracją: %s", backup_path)
-        return backup_path
+        saved = atomic_sqlite_backup(conn, backup_path, suffix=".bak.tmp")
+        _log.info("Utworzono kopię zapasową bazy przed migracją: %s", saved)
+        return saved
     except (sqlite3.Error, OSError) as exc:
         _log.warning("Nie udało się utworzyć kopii zapasowej %s: %s", backup_path, exc)
-        if backup_conn is not None:
-            with contextlib.suppress(sqlite3.Error):
-                backup_conn.close()
-        with contextlib.suppress(OSError):
-            if tmp_path.exists():
-                tmp_path.unlink()
         return None

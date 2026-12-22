@@ -455,16 +455,16 @@ def test_discovery_tab_and_mainwindow_integration(tmp_path) -> None:
     tab = DiscoveryTab()
     crit_default = tab.build_criteria()
     assert crit_default.min_price_per_100ml_pln == 60.0
-    assert crit_default.max_price_per_100ml_pln == 300.0
-    assert crit_default.max_results == 1000
-    assert crit_default.max_checked == 10000
+    assert crit_default.max_price_per_100ml_pln == 500.0
+    assert crit_default.max_results == 5000
+    assert crit_default.max_checked == 50000
 
     tab._min_price_100ml_spin.setValue(200.0)
     tab._max_price_100ml_spin.setValue(800.0)
     crit = tab.build_criteria()
-    assert crit.min_rating == 4.25
-    assert crit.min_votes == 100
-    assert crit.min_decant_ml == 2.0
+    assert crit.min_rating == 4.00
+    assert crit.min_votes == 50
+    assert crit.min_decant_ml == 1.0
     assert crit.require_bottle is True
     assert crit.min_bottle_ml == 50.0
     assert crit.min_price_per_100ml_pln == 200.0

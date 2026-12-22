@@ -29,11 +29,20 @@ def get_log_file_path(fallback_dir: Path | None = None) -> Path:
 class _SafeRotatingFileHandler(RotatingFileHandler):
     """RotatingFileHandler odporny na chwilowe blokady pliku na Windows (PermissionError przy rotacji)."""
 
+    _last_rollover_fail: float = 0.0
+
     def doRollover(self) -> None:
+        import time as _time  # noqa: PLC0415
+
+        now = _time.monotonic()
+        if self._last_rollover_fail > 0.0 and (now - self._last_rollover_fail) < 60.0:
+            return
         try:
             super().doRollover()
+            self._last_rollover_fail = 0.0
         except OSError:
-            # Na Windows antywirus/indeksator potrafi chwilowo zablokować plik — nie przerywaj aplikacji
+            # Na Windows antywirus/indeksator potrafi chwilowo zablokować plik — nie przerywaj aplikacji ani nie powtarzaj w pętli
+            self._last_rollover_fail = now
             with contextlib.suppress(OSError):
                 if self.stream is not None:
                     self.stream.close()

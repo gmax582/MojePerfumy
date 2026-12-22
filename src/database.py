@@ -8,15 +8,24 @@ import json
 import math
 import sqlite3
 import tempfile
-import time
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from src.db_backup_mixin import BackupDatabaseMixin
+from src.db_alerts_mixin import AlertsDatabaseMixin
+from src.db_backup_mixin import (
+    BackupDatabaseMixin,
+    remove_orphan_image_files,
+)
+from src.db_batches_mixin import BatchesDatabaseMixin
+from src.db_capsules_mixin import CapsulesDatabaseMixin
+from src.db_decant_studio_mixin import DecantStudioDatabaseMixin
+from src.db_gifts_mixin import GiftsDatabaseMixin
+from src.db_import_mixin import ImportDatabaseMixin
+from src.db_layering_mixin import LayeringDatabaseMixin
 from src.db_notes_mixin import NotesDatabaseMixin
+from src.db_prices_mixin import PricesDatabaseMixin
+from src.db_profiles_mixin import ProfilesDatabaseMixin
 from src.db_ranking_mixin import RankingDatabaseMixin
 from src.db_schema import (
     PERFUME_INSERT_COLUMNS,
@@ -24,47 +33,39 @@ from src.db_schema import (
     PERFUME_SELECT_SQL,
     PERFUME_UPDATE_COLUMNS,
     PERFUME_UPDATE_SQL,
-    SCHEMA_DDL,
     create_pre_migration_backup,
     extract_perfume_column_values,
     iter_chunks,
     migrate_connection_schema,
-    row_to_note,
     sanitize_rating,
     sanitize_tier,
     utc_now_iso,
 )
 from src.db_shops_mixin import ShopDatabaseMixin
+from src.db_tournaments_mixin import TournamentsDatabaseMixin
+from src.db_transactions_mixin import TransactionsDatabaseMixin
+from src.db_undo_mixin import DeletedPerfumeSnapshot, UndoDatabaseMixin
+from src.db_weather_mixin import WeatherDatabaseMixin
+
+__all__ = ["DeletedPerfumeSnapshot", "PerfumeDatabase"]
 from src.logging_config import get_logger
 from src.models import (
-    DEFAULT_SHOP_NAME,
     VALID_LIST_TYPES,
     VALID_TIERS,
     Accord,
     PerformanceMetrics,
     Perfume,
-    PerfumeNoteEntry,
     PerfumeNotes,
-    UserProfile,
-    validate_shop_name,
-    validate_shop_notes,
 )
 from src.profiles import (
     DEFAULT_AVATAR_COLOR,
     DEFAULT_PROFILE_NAME,
-    hash_pin,
-    validate_avatar_color,
-    validate_avatar_icon,
-    validate_pin_hint,
-    validate_profile_name,
     validate_theme,
-    verify_pin,
 )
 from src.url_utils import bottle_image_path, normalize_http_url
 
 if TYPE_CHECKING:
-    from src.backup_merge import BackupImportPlan
-    from src.ranking_engine import RankingSession
+    pass
 
 _log = get_logger("database")
 _PIN_BACKOFF_STEPS: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
@@ -100,17 +101,25 @@ def _path_basename_lower(path_str: str) -> str:
     return path_str.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
-@dataclass
-class DeletedPerfumeSnapshot:
-    """Pełny snapshot usuniętego perfuma (pozycja w rankingu, notatki z session_id, wpisy Areny i historia cen)."""
-
-    perfume: Perfume
-    notes: list[PerfumeNoteEntry] = field(default_factory=list)
-    ranking_items: list[tuple[int, int, str, int | None, str]] = field(default_factory=list)
-    price_history: list[tuple[float, float, float, str]] = field(default_factory=list)
-
-
-class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMixin, NotesDatabaseMixin):
+class PerfumeDatabase(
+    BackupDatabaseMixin,
+    ShopDatabaseMixin,
+    RankingDatabaseMixin,
+    NotesDatabaseMixin,
+    ProfilesDatabaseMixin,
+    ImportDatabaseMixin,
+    UndoDatabaseMixin,
+    PricesDatabaseMixin,
+    TransactionsDatabaseMixin,
+    AlertsDatabaseMixin,
+    DecantStudioDatabaseMixin,
+    CapsulesDatabaseMixin,
+    TournamentsDatabaseMixin,
+    WeatherDatabaseMixin,
+    BatchesDatabaseMixin,
+    LayeringDatabaseMixin,
+    GiftsDatabaseMixin,
+):
     """Zarządza lokalną bazą SQLite profili domowników, kolekcji, listy życzeń, Areny Testów i Dziennika notatek."""
 
     def __init__(
@@ -161,11 +170,6 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                 self._temp_images_dir = None
             raise
 
-    def _init_schema(self) -> None:
-        with self._conn:
-            for ddl in SCHEMA_DDL:
-                self._conn.execute(ddl)
-
     def _create_pre_migration_backup(self, tag: str = "pre_profiles") -> Path | None:
         """Tworzy spójną, atomową kopię zapasową bazy dyskowej przed migracją (obsługuje tryb WAL)."""
         return create_pre_migration_backup(self._conn, self.db_path, tag=tag)
@@ -174,18 +178,6 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         migrated_shops = migrate_connection_schema(
             self._conn,
             create_backup_cb=self._create_pre_migration_backup,
-            ensure_default_profile_cb=self._ensure_default_profile,
-            strict_profiles=False,
-        )
-        if migrated_shops:
-            with self._conn:
-                for pid, sid in migrated_shops:
-                    self._reindex_in_tx("shop", pid, shop_id=sid)
-
-    def _migrate_orphan_shop_perfumes(self) -> None:
-        """Przypisuje dotychczasowe pozycje list_type='shop' bez shop_id do domyślnego sklepu danego profilu."""
-        migrated_shops = migrate_connection_schema(
-            self._conn,
             ensure_default_profile_cb=self._ensure_default_profile,
             strict_profiles=False,
         )
@@ -229,7 +221,7 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         if requested_id is not None and self._profile_exists(requested_id):
             return int(requested_id)
         last_raw = self.get_setting("last_profile_id", "")
-        if last_raw.isdigit():
+        if last_raw.isascii() and last_raw.isdigit():
             last_id = int(last_raw)
             if self._profile_exists(last_id):
                 return last_id
@@ -248,10 +240,13 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         self.close()
 
     def close(self) -> None:
-        self._conn.close()
-        if self._temp_images_dir is not None:
-            self._temp_images_dir.cleanup()
-            self._temp_images_dir = None
+        try:
+            self._conn.close()
+        finally:
+            if self._temp_images_dir is not None:
+                with contextlib.suppress(OSError):
+                    self._temp_images_dir.cleanup()
+                self._temp_images_dir = None
 
     # ------------------------------------------------------------------
     # Zarządzanie profilami użytkowników (CRUD + PIN)
@@ -259,453 +254,6 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
     @property
     def active_profile_id(self) -> int:
         return self._active_profile_id
-
-    @staticmethod
-    def _row_to_profile(row: sqlite3.Row) -> UserProfile:
-        keys = set(row.keys())
-        return UserProfile(
-            id=int(row["id"]),
-            name=str(row["name"]),
-            avatar_icon=str(row["avatar_icon"] or ""),
-            avatar_color=validate_avatar_color(row["avatar_color"]),
-            theme=validate_theme(row["theme"]),
-            has_pin=bool(row["pin_hash"]),
-            pin_hint=str(row["pin_hint"] or ""),
-            created_at=str(row["created_at"] or ""),
-            last_used_at=str(row["last_used_at"] or ""),
-            owned_count=int(row["owned_count"]) if "owned_count" in keys else 0,
-            wishlist_count=int(row["wishlist_count"]) if "wishlist_count" in keys else 0,
-            shop_count=int(row["shop_count"]) if "shop_count" in keys else 0,
-            shops_count=int(row["shops_count"]) if "shops_count" in keys else 0,
-        )
-
-    def _assert_unique_profile_name(self, clean_name: str, *, exclude_id: int | None = None) -> None:
-        target_cf = clean_name.casefold()
-        for row in self._conn.execute("SELECT id, name FROM profiles").fetchall():
-            if exclude_id is not None and int(row["id"]) == exclude_id:
-                continue
-            if str(row["name"]).casefold() == target_cf:
-                raise ValueError(f"Profil o nazwie „{clean_name}” już istnieje.")
-
-    def list_profiles(self) -> list[UserProfile]:
-        cur = self._conn.execute(
-            """
-            SELECT
-                pr.*,
-                COALESCE(SUM(CASE WHEN p.list_type = 'owned' THEN 1 ELSE 0 END), 0) AS owned_count,
-                COALESCE(SUM(CASE WHEN p.list_type = 'wishlist' THEN 1 ELSE 0 END), 0) AS wishlist_count,
-                COALESCE(SUM(CASE WHEN p.list_type = 'shop' THEN 1 ELSE 0 END), 0) AS shop_count,
-                (SELECT COUNT(*) FROM shops s WHERE s.profile_id = pr.id) AS shops_count
-            FROM profiles pr
-            LEFT JOIN perfumes p ON p.profile_id = pr.id
-            GROUP BY pr.id
-            ORDER BY pr.id ASC
-            """
-        )
-        return [self._row_to_profile(r) for r in cur.fetchall()]
-
-    def get_profile(self, profile_id: int) -> UserProfile | None:
-        cur = self._conn.execute(
-            """
-            SELECT
-                pr.*,
-                COALESCE(SUM(CASE WHEN p.list_type = 'owned' THEN 1 ELSE 0 END), 0) AS owned_count,
-                COALESCE(SUM(CASE WHEN p.list_type = 'wishlist' THEN 1 ELSE 0 END), 0) AS wishlist_count,
-                COALESCE(SUM(CASE WHEN p.list_type = 'shop' THEN 1 ELSE 0 END), 0) AS shop_count,
-                (SELECT COUNT(*) FROM shops s WHERE s.profile_id = pr.id) AS shops_count
-            FROM profiles pr
-            LEFT JOIN perfumes p ON p.profile_id = pr.id
-            WHERE pr.id = ?
-            GROUP BY pr.id
-            """,
-            (int(profile_id),),
-        )
-        row = cur.fetchone()
-        return self._row_to_profile(row) if row else None
-
-    def get_active_profile(self) -> UserProfile:
-        profile = self.get_profile(self._active_profile_id)
-        if profile is None:
-            self._ensure_default_profile()
-            self._active_profile_id = self._resolve_initial_profile_id(None)
-            profile = self.get_profile(self._active_profile_id)
-        if profile is None:
-            raise RuntimeError("Nie można załadować aktywnego profilu.")
-        return profile
-
-    def get_last_or_default_profile(self) -> UserProfile:
-        last_raw = self.get_setting("last_profile_id", "")
-        if last_raw.isdigit():
-            found = self.get_profile(int(last_raw))
-            if found is not None:
-                return found
-        return self.get_active_profile()
-
-    def set_active_profile(self, profile_id: int) -> UserProfile:
-        profile = self.get_profile(profile_id)
-        if profile is None:
-            raise ValueError(f"Profil o ID {profile_id} nie istnieje.")
-        now = _now_iso()
-        with self._conn:
-            self._conn.execute(
-                "UPDATE profiles SET last_used_at = ? WHERE id = ?",
-                (now, int(profile_id)),
-            )
-            self._conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES ('last_profile_id', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(int(profile_id)),),
-            )
-        self._active_profile_id = int(profile_id)
-        profile.last_used_at = now
-        return profile
-
-    def create_profile(
-        self,
-        name: str,
-        *,
-        avatar_icon: str = "",
-        avatar_color: str = DEFAULT_AVATAR_COLOR,
-        theme: str = "dark",
-        pin: str = "",
-        pin_hint: str = "",
-    ) -> UserProfile:
-        clean_name = validate_profile_name(name)
-        clean_icon = validate_avatar_icon(avatar_icon)
-        clean_color = validate_avatar_color(avatar_color)
-        clean_theme = validate_theme(theme)
-        hashed = hash_pin(pin)
-        clean_hint = validate_pin_hint(pin_hint) if hashed else ""
-        now = _now_iso()
-        with self._conn:
-            self._assert_unique_profile_name(clean_name)
-            cur = self._conn.execute(
-                """
-                INSERT INTO profiles (
-                    name, avatar_icon, avatar_color, theme, pin_hash, pin_hint, created_at, last_used_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (clean_name, clean_icon, clean_color, clean_theme, hashed, clean_hint, now, now),
-            )
-            new_id = int(cur.lastrowid)
-        created = self.get_profile(new_id)
-        if created is None:
-            raise RuntimeError("Nie udało się odczytać nowo utworzonego profilu.")
-        return created
-
-    def update_profile(
-        self,
-        profile_id: int,
-        *,
-        name: str | None = None,
-        avatar_icon: str | None = None,
-        avatar_color: str | None = None,
-        theme: str | None = None,
-        new_pin: str | None = None,
-        clear_pin: bool = False,
-        pin_hint: str | None = None,
-    ) -> UserProfile:
-        pid = int(profile_id)
-        pin_modified = False
-        with self._conn:
-            row = self._conn.execute("SELECT pin_hash FROM profiles WHERE id = ?", (pid,)).fetchone()
-            if row is None:
-                raise ValueError(f"Profil o ID {profile_id} nie istnieje.")
-            has_pin_now = bool(row["pin_hash"])
-
-            fields: list[str] = []
-            values: list[object] = []
-
-            if name is not None:
-                clean_name = validate_profile_name(name)
-                self._assert_unique_profile_name(clean_name, exclude_id=pid)
-                fields.append("name = ?")
-                values.append(clean_name)
-            if avatar_icon is not None:
-                fields.append("avatar_icon = ?")
-                values.append(validate_avatar_icon(avatar_icon))
-            if avatar_color is not None:
-                fields.append("avatar_color = ?")
-                values.append(validate_avatar_color(avatar_color))
-            if theme is not None:
-                fields.append("theme = ?")
-                values.append(validate_theme(theme))
-
-            if clear_pin:
-                fields.append("pin_hash = ?")
-                values.append("")
-                fields.append("pin_hint = ?")
-                values.append("")
-                pin_modified = True
-            elif new_pin is not None and new_pin != "":
-                fields.append("pin_hash = ?")
-                values.append(hash_pin(new_pin))
-                if pin_hint is not None:
-                    fields.append("pin_hint = ?")
-                    values.append(validate_pin_hint(pin_hint))
-                pin_modified = True
-            elif pin_hint is not None:
-                # Podpowiedź zapisujemy tylko jeśli profil ma aktywny PIN
-                fields.append("pin_hint = ?")
-                values.append(validate_pin_hint(pin_hint) if has_pin_now else "")
-
-            if fields:
-                values.append(pid)
-                self._conn.execute(f"UPDATE profiles SET {', '.join(fields)} WHERE id = ?", values)
-            if pin_modified:
-                self._conn.execute("DELETE FROM app_settings WHERE key = ?", (f"pin_lockout_{pid}",))
-
-        if pin_modified:
-            self._pin_failures.pop(pid, None)
-
-        updated = self.get_profile(pid)
-        if updated is None:
-            raise RuntimeError("Nie udało się odczytać zaktualizowanego profilu.")
-        return updated
-
-    def _load_persisted_pin_lockouts(self) -> None:
-        """Odtwarza stan blokad PIN z app_settings (ochrona przed resetem licznika przez restart aplikacji)."""
-        now_wall = time.time()
-        now_mono = time.monotonic()
-        rows = self._conn.execute(
-            "SELECT key, value FROM app_settings WHERE key LIKE 'pin_lockout_%'"
-        ).fetchall()
-        for r in rows:
-            key = str(r["key"] or "")
-            suffix = key.removeprefix("pin_lockout_")
-            if not suffix.isdigit():
-                continue
-            pid = int(suffix)
-            try:
-                data = json.loads(str(r["value"] or "{}"))
-                fails = int(data.get("fails", 0))
-                locked_until_wall = float(data.get("locked_until_utc", 0.0))
-            except (json.JSONDecodeError, ValueError, TypeError):
-                continue
-            if fails <= 0:
-                continue
-            rem = min(max(0.0, locked_until_wall - now_wall), _PIN_BACKOFF_STEPS[-1])
-            self._pin_failures[pid] = (fails, now_mono + rem if rem > 0.0 else 0.0)
-
-    def _save_pin_lockout(self, pid: int, fails: int, delay_sec: float) -> None:
-        key = f"pin_lockout_{pid}"
-        with self._conn:
-            if fails <= 0:
-                self._conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
-            else:
-                payload = json.dumps({"fails": fails, "locked_until_utc": time.time() + max(0.0, delay_sec)})
-                self._conn.execute(
-                    "INSERT INTO app_settings (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (key, payload),
-                )
-
-    def pin_lockout_remaining(self, profile_id: int) -> float:
-        """Zwraca liczbę sekund pozostałej blokady PIN-u po wielokrotnych błędnych próbach (0.0 = brak blokady)."""
-        info = self._pin_failures.get(int(profile_id))
-        if not info:
-            return 0.0
-        _fails, locked_until = info
-        return max(0.0, locked_until - time.monotonic())
-
-    def verify_profile_pin(self, profile_id: int, pin: str) -> bool:
-        pid = int(profile_id)
-        if self.pin_lockout_remaining(pid) > 0.0:
-            return False
-        row = self._conn.execute(
-            "SELECT pin_hash FROM profiles WHERE id = ?",
-            (pid,),
-        ).fetchone()
-        if row is None:
-            return False
-        stored_hash = str(row["pin_hash"] or "")
-        if not stored_hash:
-            self._pin_failures.pop(pid, None)
-            self._save_pin_lockout(pid, 0, 0.0)
-            return True
-        ok = verify_pin(pin, stored_hash)
-        if ok:
-            self._pin_failures.pop(pid, None)
-            self._save_pin_lockout(pid, 0, 0.0)
-            return True
-        prev_fails = self._pin_failures.get(pid, (0, 0.0))[0]
-        new_fails = prev_fails + 1
-        delay = _PIN_BACKOFF_STEPS[min(new_fails - 3, len(_PIN_BACKOFF_STEPS) - 1)] if new_fails >= 3 else 0.0
-        self._pin_failures[pid] = (new_fails, time.monotonic() + delay)
-        self._save_pin_lockout(pid, new_fails, delay)
-        return False
-
-    def delete_profile(self, profile_id: int) -> None:
-        pid = int(profile_id)
-        next_active_id = self._active_profile_id
-        with self._conn:
-            if not self._profile_exists(pid):
-                raise ValueError(f"Profil o ID {pid} nie istnieje.")
-            total = int(self._conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0])
-            if total <= 1:
-                raise ValueError("Nie można usunąć jedynego profilu w aplikacji.")
-            candidate_images = [
-                str(r["image_local_path"])
-                for r in self._conn.execute(
-                    "SELECT image_local_path FROM perfumes WHERE profile_id = ? AND image_local_path != ''",
-                    (pid,),
-                ).fetchall()
-                if r["image_local_path"]
-            ]
-            self._conn.execute("DELETE FROM perfume_notes WHERE profile_id = ?", (pid,))
-            self._conn.execute("DELETE FROM ranking_sessions WHERE profile_id = ?", (pid,))
-            self._conn.execute("DELETE FROM perfumes WHERE profile_id = ?", (pid,))
-            self._conn.execute("DELETE FROM shops WHERE profile_id = ?", (pid,))
-            self._conn.execute("DELETE FROM app_settings WHERE key = ?", (f"last_shop_id_{pid}",))
-            self._conn.execute("DELETE FROM app_settings WHERE key = ?", (f"ranking_excluded_ids_{pid}",))
-            self._conn.execute("DELETE FROM app_settings WHERE key = ?", (f"pin_lockout_{pid}",))
-            self._conn.execute("DELETE FROM profiles WHERE id = ?", (pid,))
-            if next_active_id == pid:
-                next_row = self._conn.execute(
-                    "SELECT id FROM profiles ORDER BY last_used_at DESC, id ASC LIMIT 1"
-                ).fetchone()
-                if next_row is None:
-                    raise RuntimeError("Brak pozostałego profilu po usunięciu.")
-                next_active_id = int(next_row["id"])
-            last_row = self._conn.execute(
-                "SELECT value FROM app_settings WHERE key = 'last_profile_id'"
-            ).fetchone()
-            if last_row is not None and str(last_row["value"]) == str(pid):
-                self._conn.execute(
-                    "INSERT INTO app_settings (key, value) VALUES ('last_profile_id', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (str(next_active_id),),
-                )
-                self._conn.execute(
-                    "INSERT INTO app_settings (key, value) VALUES ('auto_login', '0') "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-                )
-        # Mutacja stanu w pamięci dopiero PO udanym commicie transakcji
-        self._active_profile_id = next_active_id
-        self._pin_failures.pop(pid, None)
-        if candidate_images:
-            self.cleanup_orphan_images(only_names=candidate_images)
-
-    @staticmethod
-    def _clone_perfume_for_profile(
-        src: Perfume,
-        target_profile_id: int,
-        *,
-        target_list_type: str | None = None,
-        target_shop_name: str | None = None,
-    ) -> Perfume:
-        clone = copy.deepcopy(src)
-        clone.id = None
-        clone.profile_id = int(target_profile_id)
-        clone.list_type = target_list_type if target_list_type in VALID_LIST_TYPES else src.list_type
-        clone.shop_id = None
-        if clone.list_type == "shop":
-            if target_shop_name is not None:
-                clone.shop_name = target_shop_name.strip()
-            elif src.list_type != "shop":
-                clone.shop_name = ""
-        else:
-            clone.shop_name = ""
-        clone.rank_position = 0
-        clone.tier = ""
-        clone.user_notes = ""
-        clone.user_rating = 0.0
-        clone.volume = ""
-        clone.item_kind = ""
-        clone.price = ""
-        clone.remaining_pct = None
-        clone.user_tags = []
-        clone.raw_input = src.name or src.display_title
-        clone.created_at = ""
-        clone.updated_at = ""
-        if clone.enrichment_status == "fetching":
-            clone.enrichment_status = "done" if clone.enrichment_sources else "pending"
-        return clone
-
-    def copy_perfume_to_profile(
-        self,
-        perfume_id: int,
-        target_profile_id: int,
-        *,
-        target_list_type: str | None = None,
-        target_shop_id: int | None = None,
-        target_shop_name: str | None = None,
-        source_profile_id: int | None = None,
-    ) -> Perfume:
-        """Kopiuje specyfikację perfuma (bez prywatnych notatek, oceny, tieru i tagów) do innego profilu."""
-        src = self.get_perfume(perfume_id, profile_id=source_profile_id)
-        if src is None:
-            raise ValueError(f"Perfum o ID {perfume_id} nie istnieje w bieżącym profilu.")
-        if not self._profile_exists(target_profile_id):
-            raise ValueError(f"Docelowy profil o ID {target_profile_id} nie istnieje.")
-
-        clone = self._clone_perfume_for_profile(
-            src,
-            int(target_profile_id),
-            target_list_type=target_list_type,
-            target_shop_name=target_shop_name,
-        )
-        return self.add_perfume(
-            clone,
-            profile_id=int(target_profile_id),
-            shop_id=target_shop_id if clone.list_type == "shop" else None,
-        )
-
-    def _get_perfumes_by_ids(self, perfume_ids: list[int], *, profile_id: int) -> dict[int, Perfume]:
-        """Pobiera wiele perfum paczkami IN (...) zamiast zapytań N+1."""
-        found: dict[int, Perfume] = {}
-        for chunk in iter_chunks(perfume_ids):
-            placeholders = ",".join("?" for _ in chunk)
-            rows = self._conn.execute(
-                f"{self._PERFUME_SELECT} WHERE p.profile_id = ? AND p.id IN ({placeholders})",
-                [profile_id, *chunk],
-            ).fetchall()
-            for r in rows:
-                p = self._row_to_perfume(r)
-                if p.id is not None:
-                    found[p.id] = p
-        return found
-
-    def bulk_copy_perfumes_to_profile(
-        self,
-        perfume_ids: Iterable[int],
-        target_profile_id: int,
-        *,
-        target_list_type: str | None = None,
-        target_shop_id: int | None = None,
-        target_shop_name: str | None = None,
-        source_profile_id: int | None = None,
-    ) -> list[Perfume]:
-        """Kopiuje specyfikację wielu perfum (bez prywatnych pól) do innego profilu w jednej transakcji."""
-        ids = list(dict.fromkeys(int(pid) for pid in perfume_ids))
-        if not ids:
-            return []
-        if not self._profile_exists(target_profile_id):
-            raise ValueError(f"Docelowy profil o ID {target_profile_id} nie istnieje.")
-        src_pid = self._resolve_profile_id(source_profile_id)
-        by_id = self._get_perfumes_by_ids(ids, profile_id=src_pid)
-        clones: list[Perfume] = []
-        for item_id in ids:
-            src = by_id.get(item_id)
-            if src is None:
-                continue
-            clone = self._clone_perfume_for_profile(
-                src,
-                int(target_profile_id),
-                target_list_type=target_list_type,
-                target_shop_name=target_shop_name,
-            )
-            if clone.list_type == "shop" and target_shop_id is not None:
-                clone.shop_id = int(target_shop_id)
-            clones.append(clone)
-        if not clones:
-            return []
-        has_shop_clones = any(c.list_type == "shop" for c in clones)
-        return self.add_perfumes_bulk(
-            clones,
-            profile_id=int(target_profile_id),
-            shop_id=target_shop_id if (target_shop_id is not None and has_shop_clones) else None,
-        )
 
     # ------------------------------------------------------------------
     # Operacje na perfumach (w pełni izolowane per profile_id)
@@ -903,6 +451,7 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         shop_id: int | None,
         shop_cache: tuple[dict[int, str], dict[str, tuple[int, str]]],
         next_ranks: dict[tuple[str, int | None], int],
+        cached_image_paths: dict[str, str] | None = None,
     ) -> list[tuple[Perfume, Perfume, int]]:
         inserted: list[tuple[Perfume, Perfume, int]] = []
         used_preserved_ranks: dict[tuple[str, int | None], set[int]] = {}
@@ -960,7 +509,10 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                 seen.add(work.rank_position)
                 preserved_buckets.add(rank_key)
             if not work.image_local_path and work.image_url:
-                work.image_local_path = self.cached_image_path_for_url(work.image_url)
+                if cached_image_paths is not None:
+                    work.image_local_path = cached_image_paths.get(work.image_url, "")
+                else:
+                    work.image_local_path = self.cached_image_path_for_url(work.image_url)
             cur = self._conn.execute(self._INSERT_SQL, self._insert_params(work))
             inserted.append((perfume, work, int(cur.lastrowid)))
         if preserved_buckets:
@@ -1011,6 +563,11 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         pid = self._resolve_profile_id(profile_id)
         now = _now_iso()
         next_ranks: dict[tuple[str, int | None], int] = {}
+        cached_image_paths = {
+            p.image_url: self.cached_image_path_for_url(p.image_url)
+            for p in items
+            if not p.image_local_path and p.image_url
+        }
         with self._conn:
             shop_cache = self._load_shop_cache_in_tx(pid)
             inserted = self._insert_perfumes_in_tx(
@@ -1021,6 +578,7 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                 shop_id=shop_id,
                 shop_cache=shop_cache,
                 next_ranks=next_ranks,
+                cached_image_paths=cached_image_paths,
             )
         # Mutuj obiekty wywołującego dopiero po udanym commicie transakcji
         self._commit_staged_perfumes(inserted)
@@ -1044,12 +602,13 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         now: str,
         shop_cache: tuple[dict[int, str], dict[str, tuple[int, str]]],
         resolve_cached_image: bool = True,
+        cached_image_paths: dict[str, str] | None = None,
     ) -> list[tuple[Perfume, Perfume]]:
         # Pobierz istniejące ID paczkami, aby nie tworzyć fantomowych sklepów dla nieistniejących rekordów
         target_ids: list[int] = []
         for p in items:
             if p.id is None:
-                raise ValueError("Perfume.id is required for update")
+                raise ValueError("Wymagane jest ID perfumu (Perfume.id) do aktualizacji.")
             if p.list_type not in VALID_LIST_TYPES:
                 raise ValueError(f"Nieprawidłowa lista: {p.list_type}")
             target_ids.append(int(p.id))
@@ -1085,7 +644,10 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                 work.shop_id = None
                 work.shop_name = ""
             if resolve_cached_image and not work.image_local_path and work.image_url:
-                work.image_local_path = self.cached_image_path_for_url(work.image_url)
+                if cached_image_paths is not None:
+                    work.image_local_path = cached_image_paths.get(work.image_url, "")
+                else:
+                    work.image_local_path = self.cached_image_path_for_url(work.image_url)
             update_rows.append(self._update_params(work, pid))
             staged.append((p, work))
 
@@ -1125,6 +687,15 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
             return
         pid = self._resolve_profile_id(profile_id)
         now = _now_iso()
+        cached_image_paths = (
+            {
+                p.image_url: self.cached_image_path_for_url(p.image_url)
+                for p in items
+                if not p.image_local_path and p.image_url
+            }
+            if resolve_cached_image
+            else {}
+        )
         with self._conn:
             shop_cache = self._load_shop_cache_in_tx(pid)
             staged = self._update_perfumes_in_tx(
@@ -1133,306 +704,9 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                 now=now,
                 shop_cache=shop_cache,
                 resolve_cached_image=resolve_cached_image,
+                cached_image_paths=cached_image_paths,
             )
         self._commit_staged_updates(staged)
-
-    def apply_backup_plan(
-        self,
-        plan: BackupImportPlan,
-        *,
-        profile_id: int | None = None,
-    ) -> tuple[int, int]:
-        """Atomowo zapisuje cały BackupImportPlan (dodania + aktualizacje) w jednej transakcji SQLite."""
-        pid = self._resolve_profile_id(profile_id)
-        now = _now_iso()
-        next_ranks: dict[tuple[str, int | None], int] = {}
-        inserted_all: list[tuple[Perfume, Perfume, int]] = []
-        staged_updates: list[tuple[Perfume, Perfume]] = []
-
-        with self._conn:
-            shop_cache = self._load_shop_cache_in_tx(pid)
-            inserted_all, staged_updates = self._apply_backup_plan_in_tx(
-                plan, pid=pid, now=now, shop_cache=shop_cache, next_ranks=next_ranks
-            )
-
-        self._commit_staged_perfumes(inserted_all)
-        self._commit_staged_updates(staged_updates)
-        return len(inserted_all), len(staged_updates)
-
-    @staticmethod
-    def _normalize_shop_key(name: str) -> str:
-        return " ".join((name or DEFAULT_SHOP_NAME).strip().split()).casefold()
-
-    def _list_perfume_refs_in_tx(self, pid: int) -> list[Perfume]:
-        """Lekki odczyt 8 kolumn bez deserializacji pól *_json (używany w plan_extras_import)."""
-        rows = self._conn.execute(
-            "SELECT id, name, official_name, raw_input, list_type, concentration, volume, rank_position "
-            "FROM perfumes WHERE profile_id = ?",
-            (pid,),
-        ).fetchall()
-        return [
-            Perfume(
-                id=int(r["id"]),
-                profile_id=pid,
-                name=str(r["name"] or ""),
-                official_name=str(r["official_name"] or ""),
-                raw_input=str(r["raw_input"] or ""),
-                list_type=str(r["list_type"] or "owned"),
-                concentration=str(r["concentration"] or ""),
-                volume=str(r["volume"] or ""),
-                rank_position=int(r["rank_position"] or 0),
-            )
-            for r in rows
-        ]
-
-    def _apply_backup_plan_in_tx(
-        self,
-        plan: BackupImportPlan,
-        *,
-        pid: int,
-        now: str,
-        shop_cache: tuple[dict[int, str], dict[str, tuple[int, str]]],
-        next_ranks: dict[tuple[str, int | None], int],
-    ) -> tuple[list[tuple[Perfume, Perfume, int]], list[tuple[Perfume, Perfume]]]:
-        inserted_all: list[tuple[Perfume, Perfume, int]] = []
-        staged_updates: list[tuple[Perfume, Perfume]] = []
-        if plan.to_add:
-            owned_add = [p for p in plan.to_add if p.list_type == "owned"]
-            wish_add = [p for p in plan.to_add if p.list_type == "wishlist"]
-            shop_add = [p for p in plan.to_add if p.list_type == "shop"]
-            if owned_add:
-                inserted_all.extend(
-                    self._insert_perfumes_in_tx(
-                        owned_add,
-                        pid=pid,
-                        now=now,
-                        preserve_rank=plan.preserve_owned_rank,
-                        shop_id=None,
-                        shop_cache=shop_cache,
-                        next_ranks=next_ranks,
-                    )
-                )
-            if wish_add:
-                inserted_all.extend(
-                    self._insert_perfumes_in_tx(
-                        wish_add,
-                        pid=pid,
-                        now=now,
-                        preserve_rank=plan.preserve_wishlist_rank,
-                        shop_id=None,
-                        shop_cache=shop_cache,
-                        next_ranks=next_ranks,
-                    )
-                )
-            if shop_add:
-                by_bucket: dict[str, list[Perfume]] = {}
-                for sp in shop_add:
-                    bucket = self._normalize_shop_key(sp.shop_name)
-                    by_bucket.setdefault(bucket, []).append(sp)
-                for bucket, items in by_bucket.items():
-                    preserve_this = plan.preserve_shop_ranks.get(bucket, plan.preserve_shop_rank)
-                    inserted_all.extend(
-                        self._insert_perfumes_in_tx(
-                            items,
-                            pid=pid,
-                            now=now,
-                            preserve_rank=preserve_this,
-                            shop_id=None,
-                            shop_cache=shop_cache,
-                            next_ranks=next_ranks,
-                        )
-                    )
-        if plan.to_update:
-            staged_updates = self._update_perfumes_in_tx(
-                list(plan.to_update),
-                pid=pid,
-                now=now,
-                shop_cache=shop_cache,
-            )
-        return inserted_all, staged_updates
-
-    def _import_shops_meta_in_tx(self, shops_meta: Sequence[dict[str, object]], pid: int) -> None:
-        if not shops_meta:
-            return
-        _by_id, by_name = self._load_shop_cache_in_tx(pid)
-        now = _now_iso()
-        for raw_shop in shops_meta:
-            if not isinstance(raw_shop, dict):
-                continue
-            try:
-                clean_name = validate_shop_name(str(raw_shop.get("name") or ""))
-            except ValueError:
-                continue
-            clean_notes = validate_shop_notes(str(raw_shop.get("notes") or ""))
-            cf = clean_name.casefold()
-            if cf in by_name:
-                sid = by_name[cf][0]
-                if clean_notes:
-                    self._conn.execute(
-                        "UPDATE shops SET notes = ?, updated_at = ? WHERE id = ? AND profile_id = ? AND notes = ''",
-                        (clean_notes, now, sid, pid),
-                    )
-            else:
-                cur = self._conn.execute(
-                    "INSERT INTO shops (profile_id, name, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (pid, clean_name, clean_notes, now, now),
-                )
-                new_sid = int(cur.lastrowid)
-                by_name[cf] = (new_sid, clean_name)
-
-    def _import_extras_in_tx(
-        self,
-        sessions: Sequence[RankingSession],
-        notes: Sequence[PerfumeNoteEntry],
-        *,
-        pid: int,
-        note_session_indices: dict[int, int] | None = None,
-    ) -> tuple[int, int]:
-        from src.models import VALID_NOTE_ENTRY_TYPES  # noqa: PLC0415
-        from src.ranking_engine import VALID_SESSION_STATUSES  # noqa: PLC0415
-
-        now = _now_iso()
-        local_ts = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
-        imported_sessions = 0
-        imported_notes = 0
-        valid_pids = {
-            int(r["id"])
-            for r in self._conn.execute("SELECT id FROM perfumes WHERE profile_id = ?", (pid,)).fetchall()
-        }
-        existing_session_ids = {
-            int(r["id"])
-            for r in self._conn.execute("SELECT id FROM ranking_sessions WHERE profile_id = ?", (pid,)).fetchall()
-        }
-        new_session_id_by_idx: dict[int, int] = {}
-
-        for s_idx, sess in enumerate(sessions):
-            seen_item_pids: set[int] = set()
-            valid_items = []
-            for it in sess.items:
-                item_pid = int(it.perfume_id)
-                if item_pid in valid_pids and item_pid not in seen_item_pids:
-                    seen_item_pids.add(item_pid)
-                    valid_items.append(it)
-            if len(valid_items) < 2:
-                continue
-            status = sess.status if sess.status in VALID_SESSION_STATUSES else "completed"
-            created_at = sess.created_at or now
-            completed_at = (sess.completed_at or now) if status == "completed" else ""
-            group_size = max(2, min(4, int(sess.group_size or len(valid_items))))
-            cur = self._conn.execute(
-                "INSERT INTO ranking_sessions "
-                "(profile_id, status, group_size, mode, filter_label, notes, created_at, completed_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    pid,
-                    status,
-                    group_size,
-                    (sess.mode or "optimal").strip()[:40],
-                    (sess.filter_label or "").strip()[:160],
-                    (sess.notes or "").strip(),
-                    created_at,
-                    completed_at,
-                ),
-            )
-            sid = int(cur.lastrowid or 0)
-            self._validate_and_insert_session_items_in_tx(pid, sid, valid_items, validated_pids=valid_pids)
-            new_session_id_by_idx[s_idx] = sid
-            existing_session_ids.add(sid)
-            imported_sessions += 1
-
-        from src.models import parse_note_timestamp  # noqa: PLC0415
-
-        idx_map = note_session_indices or {}
-        note_rows: list[tuple[object, ...]] = []
-        for n_idx, note in enumerate(notes):
-            if int(note.perfume_id) not in valid_pids:
-                continue
-            etype = note.entry_type if note.entry_type in VALID_NOTE_ENTRY_TYPES else "note"
-            content = (note.content or "").strip()
-            raw_ts = (note.created_at or "").strip()
-            parsed_ts = parse_note_timestamp(raw_ts) if raw_ts else None
-            ts = parsed_ts.strftime("%Y-%m-%dT%H:%M:%S") if parsed_ts is not None else local_ts
-            resolved_sid: int | None = None
-            if n_idx in idx_map and idx_map[n_idx] in new_session_id_by_idx:
-                resolved_sid = new_session_id_by_idx[idx_map[n_idx]]
-            elif note.session_id is not None and int(note.session_id) in existing_session_ids:
-                resolved_sid = int(note.session_id)
-            note_rows.append((pid, int(note.perfume_id), resolved_sid, etype, content, ts))
-        if note_rows:
-            self._conn.executemany(
-                "INSERT INTO perfume_notes (profile_id, perfume_id, session_id, entry_type, content, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                note_rows,
-            )
-            imported_notes = len(note_rows)
-        return imported_sessions, imported_notes
-
-    def import_backup_extras(
-        self,
-        sessions: Sequence[RankingSession],
-        notes: Sequence[PerfumeNoteEntry],
-        *,
-        note_session_indices: dict[int, int] | None = None,
-        shops_meta: Sequence[dict[str, object]] = (),
-        profile_id: int | None = None,
-    ) -> tuple[int, int]:
-        """Atomowo zapisuje zaimportowane sesje Areny, wpisy Dziennika (z session_id) i metadane sklepów."""
-        if not sessions and not notes and not shops_meta:
-            return 0, 0
-        pid = self._resolve_profile_id(profile_id)
-        with self._conn:
-            self._import_shops_meta_in_tx(shops_meta, pid)
-            return self._import_extras_in_tx(
-                sessions,
-                notes,
-                pid=pid,
-                note_session_indices=note_session_indices,
-            )
-
-    def apply_full_backup_import(
-        self,
-        plan: BackupImportPlan,
-        *,
-        raw_sessions: Sequence[object] = (),
-        raw_notes: Sequence[object] = (),
-        shops_meta: Sequence[dict[str, object]] = (),
-        profile_id: int | None = None,
-    ) -> tuple[int, int, int, int]:
-        """Atomowo zapisuje perfumy, metadane sklepów, sesje Areny i wpisy Dziennika w JEDNEJ transakcji SQLite."""
-        from src.backup_merge import plan_extras_import  # noqa: PLC0415
-
-        pid = self._resolve_profile_id(profile_id)
-        now = _now_iso()
-        next_ranks: dict[tuple[str, int | None], int] = {}
-        inserted_all: list[tuple[Perfume, Perfume, int]] = []
-        staged_updates: list[tuple[Perfume, Perfume]] = []
-        imp_sessions = 0
-        imp_notes = 0
-
-        with self._conn:
-            self._import_shops_meta_in_tx(shops_meta, pid)
-            shop_cache = self._load_shop_cache_in_tx(pid)
-            inserted_all, staged_updates = self._apply_backup_plan_in_tx(
-                plan, pid=pid, now=now, shop_cache=shop_cache, next_ranks=next_ranks
-            )
-            if raw_sessions or raw_notes:
-                extras_plan = plan_extras_import(
-                    raw_sessions,
-                    raw_notes,
-                    perfumes=self._list_perfume_refs_in_tx(pid),
-                    existing_sessions=self.list_ranking_sessions(profile_id=pid),
-                    existing_notes=self.list_all_perfume_notes(profile_id=pid),
-                )
-                imp_sessions, imp_notes = self._import_extras_in_tx(
-                    extras_plan.sessions_to_add,
-                    extras_plan.notes_to_add,
-                    pid=pid,
-                    note_session_indices=extras_plan.note_session_indices,
-                )
-
-        self._commit_staged_perfumes(inserted_all)
-        self._commit_staged_updates(staged_updates)
-        return len(inserted_all), len(staged_updates), imp_sessions, imp_notes
 
     def set_enrichment_status_bulk(
         self,
@@ -1469,9 +743,17 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         user_tags: list[str] | None = None,
         metrics: PerformanceMetrics | None = None,
         parfumo_url: str | None = None,
+        brand: str | None = None,
+        release_year: str | None = None,
+        gender: str | None = None,
+        concentration: str | None = None,
+        perfumer: str | None = None,
+        family: str | None = None,
+        subfamily: str | None = None,
+        description: str | None = None,
         profile_id: int | None = None,
     ) -> None:
-        """Atomowo zapisuje pola użytkownika oraz (opcjonalnie) ręczne metryki w jednej transakcji."""
+        """Atomowo zapisuje pola użytkownika oraz (opcjonalnie) ręczne metryki/specyfikację w jednej transakcji."""
         prof_id = self._resolve_profile_id(profile_id)
         fields: list[str] = ["updated_at = ?"]
         values: list[object] = [_now_iso()]
@@ -1522,6 +804,19 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                 if safe_url:
                     fields.append("parfumo_url = ?")
                     values.append(safe_url)
+        for col_name, raw_val in (
+            ("brand", brand),
+            ("release_year", release_year),
+            ("gender", gender),
+            ("concentration", concentration),
+            ("perfumer", perfumer),
+            ("family", family),
+            ("subfamily", subfamily),
+            ("description", description),
+        ):
+            if raw_val is not None:
+                fields.append(f"{col_name} = ?")
+                values.append(raw_val.strip())
 
         if len(fields) <= 1:
             return
@@ -1612,36 +907,50 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
             if list_type == "shop" and shop_id is not None:
                 sid = int(shop_id)
                 cur_rows = self._conn.execute(
-                    "SELECT id FROM perfumes WHERE profile_id = ? AND list_type = 'shop' AND shop_id = ? "
+                    "SELECT id, rank_position FROM perfumes WHERE profile_id = ? AND list_type = 'shop' AND shop_id = ? "
                     "ORDER BY rank_position ASC, id ASC",
                     (prof_id, sid),
                 ).fetchall()
                 existing_order = [int(r["id"]) for r in cur_rows]
+                old_rank_map = {int(r["id"]): int(r["rank_position"]) for r in cur_rows}
                 existing_set = set(existing_order)
                 merged = [pid for pid in ids if pid in existing_set]
                 merged_set = set(merged)
                 merged.extend(pid for pid in existing_order if pid not in merged_set)
-                self._conn.executemany(
-                    "UPDATE perfumes SET rank_position = ?, updated_at = ? "
-                    "WHERE id = ? AND list_type = 'shop' AND shop_id = ? AND profile_id = ?",
-                    [(pos, now, pid, sid, prof_id) for pos, pid in enumerate(merged)],
-                )
+                params = [
+                    (pos, now, pid, sid, prof_id)
+                    for pos, pid in enumerate(merged)
+                    if old_rank_map.get(pid) != pos
+                ]
+                if params:
+                    self._conn.executemany(
+                        "UPDATE perfumes SET rank_position = ?, updated_at = ? "
+                        "WHERE id = ? AND list_type = 'shop' AND shop_id = ? AND profile_id = ?",
+                        params,
+                    )
             else:
                 cur_rows = self._conn.execute(
-                    "SELECT id FROM perfumes WHERE profile_id = ? AND list_type = ? "
+                    "SELECT id, rank_position FROM perfumes WHERE profile_id = ? AND list_type = ? "
                     "ORDER BY rank_position ASC, id ASC",
                     (prof_id, list_type),
                 ).fetchall()
                 existing_order = [int(r["id"]) for r in cur_rows]
+                old_rank_map = {int(r["id"]): int(r["rank_position"]) for r in cur_rows}
                 existing_set = set(existing_order)
                 merged = [pid for pid in ids if pid in existing_set]
                 merged_set = set(merged)
                 merged.extend(pid for pid in existing_order if pid not in merged_set)
-                self._conn.executemany(
-                    "UPDATE perfumes SET rank_position = ?, updated_at = ? "
-                    "WHERE id = ? AND list_type = ? AND profile_id = ?",
-                    [(pos, now, pid, list_type, prof_id) for pos, pid in enumerate(merged)],
-                )
+                params = [
+                    (pos, now, pid, list_type, prof_id)
+                    for pos, pid in enumerate(merged)
+                    if old_rank_map.get(pid) != pos
+                ]
+                if params:
+                    self._conn.executemany(
+                        "UPDATE perfumes SET rank_position = ?, updated_at = ? "
+                        "WHERE id = ? AND list_type = ? AND profile_id = ?",
+                        params,
+                    )
 
     def move_to_list(
         self,
@@ -1696,6 +1005,7 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         clone.rank_position = 0
         clone.created_at = ""
         clone.updated_at = ""
+        clone.enrichment_error = ""
         if clone.enrichment_status == "fetching":
             clone.enrichment_status = "done" if clone.enrichment_sources else "pending"
         return clone
@@ -1795,257 +1105,6 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
                 (int(perfume_id), prof_id),
             )
             self._reindex_in_tx(list_type, prof_id, shop_id=shop_id if list_type == "shop" else None)
-
-    def snapshot_perfumes_for_undo(
-        self,
-        perfume_ids: Iterable[int],
-        *,
-        profile_id: int | None = None,
-    ) -> list[DeletedPerfumeSnapshot]:
-        """Tworzy pełny snapshot perfum wraz z ich notatkami (z session_id) i wpisami Areny przed usunięciem."""
-        ids = list(dict.fromkeys(int(pid) for pid in perfume_ids))
-        if not ids:
-            return []
-        prof_id = self._resolve_profile_id(profile_id)
-        by_id = self._get_perfumes_by_ids(ids, profile_id=prof_id)
-        if not by_id:
-            return []
-
-        valid_ids = [pid for pid in ids if pid in by_id]
-        notes_by_pid: dict[int, list[PerfumeNoteEntry]] = {pid: [] for pid in valid_ids}
-        arena_by_pid: dict[int, list[tuple[int, int, str, int | None, str]]] = {pid: [] for pid in valid_ids}
-        price_hist_by_pid: dict[int, list[tuple[float, float, float, str]]] = {pid: [] for pid in valid_ids}
-
-        for chunk in iter_chunks(valid_ids):
-            ph = ",".join("?" for _ in chunk)
-            note_rows = self._conn.execute(
-                f"SELECT id, profile_id, perfume_id, session_id, entry_type, content, created_at "
-                f"FROM perfume_notes WHERE profile_id = ? AND perfume_id IN ({ph}) "
-                f"ORDER BY created_at ASC, id ASC",
-                [prof_id, *chunk],
-            ).fetchall()
-            for r in note_rows:
-                notes_by_pid[int(r["perfume_id"])].append(row_to_note(r))
-
-            item_rows = self._conn.execute(
-                f"SELECT ri.session_id, ri.perfume_id, ri.slot_index, ri.spot_label, ri.rank_place, ri.note "
-                f"FROM ranking_session_items ri "
-                f"JOIN ranking_sessions rs ON rs.id = ri.session_id "
-                f"WHERE rs.profile_id = ? AND ri.perfume_id IN ({ph}) "
-                f"ORDER BY ri.session_id ASC, ri.slot_index ASC, ri.id ASC",
-                [prof_id, *chunk],
-            ).fetchall()
-            for ir in item_rows:
-                arena_by_pid[int(ir["perfume_id"])].append(
-                    (
-                        int(ir["session_id"]),
-                        int(ir["slot_index"]),
-                        str(ir["spot_label"] or ""),
-                        int(ir["rank_place"]) if ir["rank_place"] is not None else None,
-                        str(ir["note"] or ""),
-                    )
-                )
-
-            ph_rows = self._conn.execute(
-                f"SELECT perfume_id, price_pln, volume_ml, per_100ml, recorded_at "
-                f"FROM price_history WHERE profile_id = ? AND perfume_id IN ({ph}) "
-                f"ORDER BY recorded_at ASC, id ASC",
-                [prof_id, *chunk],
-            ).fetchall()
-            for phr in ph_rows:
-                price_hist_by_pid[int(phr["perfume_id"])].append(
-                    (
-                        float(phr["price_pln"]),
-                        float(phr["volume_ml"]),
-                        float(phr["per_100ml"]),
-                        str(phr["recorded_at"] or ""),
-                    )
-                )
-
-        snapshots = [
-            DeletedPerfumeSnapshot(
-                perfume=copy.deepcopy(by_id[pid]),
-                notes=notes_by_pid[pid],
-                ranking_items=arena_by_pid[pid],
-                price_history=price_hist_by_pid[pid],
-            )
-            for pid in valid_ids
-        ]
-        snapshots.sort(key=lambda s: (s.perfume.list_type, s.perfume.shop_id or 0, s.perfume.rank_position))
-        return snapshots
-
-    def restore_deleted_snapshots(
-        self,
-        snapshots: Sequence[DeletedPerfumeSnapshot],
-        *,
-        profile_id: int | None = None,
-    ) -> list[Perfume]:
-        """Atomowo przywraca usunięte perfumy na pierwotne pozycje w O(N+K), odtwarza notatki, Arenę i wykluczenia."""
-        if not snapshots:
-            return []
-        prof_id = self._resolve_profile_id(profile_id)
-        now = _now_iso()
-        ordered = sorted(
-            snapshots,
-            key=lambda s: (s.perfume.list_type, s.perfume.shop_id or 0, s.perfume.rank_position),
-        )
-        # Rozwiąż ścieżki cache przed otwarciem transakcji zapisu (brak dyskowego stat() w trakcie locka SQLite)
-        pre_cached_paths: dict[int, str] = {}
-        for idx, snap in enumerate(ordered):
-            if not snap.perfume.image_local_path and snap.perfume.image_url:
-                pre_cached_paths[idx] = self.cached_image_path_for_url(snap.perfume.image_url)
-
-        restored_pairs: list[tuple[Perfume, int]] = []
-        id_remap: dict[int, int] = {}
-
-        with self._conn:
-            shop_cache = self._load_shop_cache_in_tx(prof_id)
-            existing_session_ids = {
-                int(r["id"])
-                for r in self._conn.execute(
-                    "SELECT id FROM ranking_sessions WHERE profile_id = ?",
-                    (prof_id,),
-                ).fetchall()
-            }
-
-            bucket_snaps: dict[tuple[str, int | None], list[tuple[DeletedPerfumeSnapshot, Perfume]]] = {}
-            for idx, snap in enumerate(ordered):
-                p = copy.deepcopy(snap.perfume)
-                p.id = None
-                p.profile_id = prof_id
-                if not p.created_at:
-                    p.created_at = now
-                p.updated_at = now
-                p.tier = _sanitize_tier(p.tier)
-                p.user_rating = _sanitize_rating(p.user_rating)
-                if p.list_type not in VALID_LIST_TYPES:
-                    p.list_type = "owned"
-                if p.list_type == "shop":
-                    resolved_sid, resolved_sname = self._resolve_shop_in_tx(
-                        pid=prof_id,
-                        explicit_shop_id=p.shop_id if (p.shop_id is not None and p.shop_id in shop_cache[0]) else None,
-                        perfume_shop_id=p.shop_id,
-                        perfume_shop_name=p.shop_name,
-                        shop_cache=shop_cache,
-                    )
-                    p.shop_id = resolved_sid
-                    p.shop_name = resolved_sname
-                else:
-                    p.shop_id = None
-                    p.shop_name = ""
-                if not p.image_local_path and idx in pre_cached_paths:
-                    p.image_local_path = pre_cached_paths[idx]
-                bucket_key = (p.list_type, p.shop_id if p.list_type == "shop" else None)
-                bucket_snaps.setdefault(bucket_key, []).append((snap, p))
-
-            for (lt, bucket_shop), entries in bucket_snaps.items():
-                if lt == "shop" and bucket_shop is not None:
-                    ex_rows = self._conn.execute(
-                        "SELECT id, rank_position FROM perfumes WHERE profile_id = ? AND list_type = 'shop' AND shop_id = ? "
-                        "ORDER BY rank_position ASC, id ASC",
-                        (prof_id, bucket_shop),
-                    ).fetchall()
-                else:
-                    ex_rows = self._conn.execute(
-                        "SELECT id, rank_position FROM perfumes WHERE profile_id = ? AND list_type = ? "
-                        "ORDER BY rank_position ASC, id ASC",
-                        (prof_id, lt),
-                    ).fetchall()
-
-                merged_slots: list[tuple[str, int, int]] = [
-                    ("existing", int(r["id"]), int(r["rank_position"])) for r in ex_rows
-                ]
-                for local_idx, (snap, _p) in enumerate(entries):
-                    pos = max(0, min(int(snap.perfume.rank_position), len(merged_slots)))
-                    merged_slots.insert(pos, ("new", local_idx, pos))
-
-                new_pos_by_local: dict[int, int] = {}
-                existing_rank_updates: list[tuple[int, int, int]] = []
-                for final_pos, (kind, ref_id, old_rank) in enumerate(merged_slots):
-                    if kind == "new":
-                        new_pos_by_local[ref_id] = final_pos
-                    elif old_rank != final_pos:
-                        existing_rank_updates.append((final_pos, ref_id, prof_id))
-
-                if existing_rank_updates:
-                    self._conn.executemany(
-                        "UPDATE perfumes SET rank_position = ? WHERE id = ? AND profile_id = ?",
-                        existing_rank_updates,
-                    )
-
-                for local_idx, (snap, p) in enumerate(entries):
-                    p.rank_position = new_pos_by_local[local_idx]
-                    cur = self._conn.execute(self._INSERT_SQL, self._insert_params(p))
-                    new_pid = int(cur.lastrowid or 0)
-                    restored_pairs.append((p, new_pid))
-                    if snap.perfume.id is not None:
-                        id_remap[int(snap.perfume.id)] = new_pid
-
-                    if snap.notes:
-                        self._conn.executemany(
-                            "INSERT INTO perfume_notes (profile_id, perfume_id, session_id, entry_type, content, created_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?)",
-                            [
-                                (
-                                    prof_id,
-                                    new_pid,
-                                    n.session_id if (n.session_id is not None and n.session_id in existing_session_ids) else None,
-                                    n.entry_type,
-                                    n.content,
-                                    n.created_at,
-                                )
-                                for n in snap.notes
-                            ],
-                        )
-
-                    valid_arena = [
-                        (sid, new_pid, slot_idx, spot_lbl, rank_pl, note_txt)
-                        for sid, slot_idx, spot_lbl, rank_pl, note_txt in snap.ranking_items
-                        if sid in existing_session_ids
-                    ]
-                    if valid_arena:
-                        self._conn.executemany(
-                            "INSERT INTO ranking_session_items "
-                            "(session_id, perfume_id, slot_index, spot_label, rank_place, note) "
-                            "VALUES (?, ?, ?, ?, ?, ?)",
-                            valid_arena,
-                        )
-
-                    if snap.price_history:
-                        self._conn.executemany(
-                            "INSERT INTO price_history "
-                            "(profile_id, perfume_id, price_pln, volume_ml, per_100ml, recorded_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?)",
-                            [
-                                (prof_id, new_pid, pr_pln, vol_ml, per100, rec_at)
-                                for pr_pln, vol_ml, per100, rec_at in snap.price_history
-                            ],
-                        )
-
-            # Przemapuj wykluczenia Areny (ranking_excluded_ids_{prof_id}) ze starego ID na nowe ID
-            if id_remap:
-                ex_key = f"ranking_excluded_ids_{prof_id}"
-                ex_row = self._conn.execute("SELECT value FROM app_settings WHERE key = ?", (ex_key,)).fetchone()
-                if ex_row and ex_row["value"]:
-                    try:
-                        ex_arr = json.loads(str(ex_row["value"]))
-                    except (json.JSONDecodeError, TypeError):
-                        ex_arr = []
-                    if isinstance(ex_arr, list):
-                        old_ids = {int(x) for x in ex_arr if isinstance(x, (int, str)) and str(x).isdigit()}
-                        if old_ids & id_remap.keys():
-                            updated_ids = sorted({id_remap.get(x, x) for x in old_ids})
-                            self._conn.execute(
-                                "INSERT INTO app_settings (key, value) VALUES (?, ?) "
-                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                                (ex_key, json.dumps(updated_ids)),
-                            )
-
-        restored: list[Perfume] = []
-        for p, new_pid in restored_pairs:
-            p.id = new_pid
-            restored.append(p)
-        return restored
 
     def bulk_update_user_fields(
         self,
@@ -2284,42 +1343,21 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         """Usuwa z katalogu images/ pliki miniaturek niepowiązane z żadnym perfumem (we wszystkich profilach)."""
         if not self.images_dir.exists():
             return 0
-        allowed_targets: set[str] | None = None
-        if only_names is not None:
-            allowed_targets = {_path_basename_lower(str(name)) for name in only_names if name}
-            if not allowed_targets:
-                return 0
+        targets = list(only_names) if only_names is not None else None
+        if targets is not None and not any(targets):
+            return 0
         cur = self._conn.execute("SELECT image_local_path FROM perfumes WHERE image_local_path != ''")
         used_names: set[str] = {_path_basename_lower(str(name)) for name in protected_names if name}
         for row in cur.fetchall():
             path_str = row["image_local_path"]
             if path_str:
                 used_names.add(_path_basename_lower(str(path_str)))
-
-        now_ts = time.time() if min_age_seconds > 0.0 else 0.0
-        removed = 0
-        if allowed_targets is not None:
-            candidate_files = [
-                f
-                for f in self.images_dir.glob("bottle_*")
-                if f.name.lower() in allowed_targets
-            ]
-        else:
-            candidate_files = list(self.images_dir.glob("bottle_*"))
-
-        for file in candidate_files:
-            fname_low = file.name.lower()
-            if fname_low in used_names:
-                continue
-            if file.is_file():
-                try:
-                    if min_age_seconds > 0.0 and (now_ts - file.stat().st_mtime) < min_age_seconds:
-                        continue
-                    file.unlink()
-                    removed += 1
-                except OSError as exc:
-                    _log.warning("Nie udało się usunąć osieroconego obrazu %s: %s", file, exc)
-        return removed
+        return remove_orphan_image_files(
+            self.images_dir,
+            used_names,
+            min_age_seconds=min_age_seconds,
+            only_names=targets,
+        )
 
     def _reindex_in_tx(self, list_type: str, prof_id: int, *, shop_id: int | None = None) -> None:
         if list_type == "shop" and shop_id is None:
@@ -2362,115 +1400,3 @@ class PerfumeDatabase(BackupDatabaseMixin, ShopDatabaseMixin, RankingDatabaseMix
         with self._conn:
             self._reindex_in_tx(list_type, prof_id, shop_id=shop_id)
 
-    def get_setting(self, key: str, default: str = "") -> str:
-        cur = self._conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,))
-        row = cur.fetchone()
-        return str(row["value"]) if row else default
-
-    def set_setting(self, key: str, value: str) -> None:
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO app_settings (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
-
-    def record_price_snapshot(
-        self,
-        perfume_id: int,
-        price_pln: float,
-        volume_ml: float,
-        per_100ml: float,
-        *,
-        profile_id: int | None = None,
-        recorded_at: str | None = None,
-    ) -> bool:
-        """Zapisuje punkt historii cen PerfumeHub (pomija duplikat tej samej ceny w ciągu 24h)."""
-        if not (math.isfinite(price_pln) and math.isfinite(per_100ml) and price_pln > 0 and per_100ml > 0):
-            return False
-        from src.models import parse_note_timestamp  # noqa: PLC0415
-
-        pid = self._resolve_profile_id(profile_id)
-        safe_vol = round(max(0.0, volume_ml), 2) if math.isfinite(volume_ml) else 0.0
-        ts = recorded_at or _now_iso()
-        with self._conn:
-            owner = self._conn.execute(
-                "SELECT 1 FROM perfumes WHERE id = ? AND profile_id = ?",
-                (int(perfume_id), pid),
-            ).fetchone()
-            if owner is None:
-                return False
-            latest = self._conn.execute(
-                "SELECT per_100ml, recorded_at FROM price_history "
-                "WHERE profile_id = ? AND perfume_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1",
-                (pid, int(perfume_id)),
-            ).fetchone()
-            if latest is not None:
-                prev_per100 = float(latest["per_100ml"])
-                if abs(prev_per100 - per_100ml) < 0.05:
-                    prev_dt = parse_note_timestamp(str(latest["recorded_at"] or ""))
-                    cur_dt = parse_note_timestamp(ts)
-                    if prev_dt is not None and cur_dt is not None and abs((cur_dt - prev_dt).total_seconds()) < 24 * 3600:
-                        return False
-            self._conn.execute(
-                "INSERT INTO price_history (profile_id, perfume_id, price_pln, volume_ml, per_100ml, recorded_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (pid, int(perfume_id), round(price_pln, 2), safe_vol, round(per_100ml, 2), ts),
-            )
-        return True
-
-    def list_price_history(
-        self,
-        perfume_id: int,
-        *,
-        limit: int = 60,
-        profile_id: int | None = None,
-    ) -> list[dict[str, object]]:
-        """Zwraca historię cen PerfumeHub (od najnowszej) dla wskazanego perfuma."""
-        pid = self._resolve_profile_id(profile_id)
-        rows = self._conn.execute(
-            "SELECT price_pln, volume_ml, per_100ml, recorded_at FROM price_history "
-            "WHERE profile_id = ? AND perfume_id = ? ORDER BY recorded_at DESC, id DESC LIMIT ?",
-            (pid, int(perfume_id), max(1, int(limit))),
-        ).fetchall()
-        return [
-            {
-                "price_pln": float(r["price_pln"]),
-                "volume_ml": float(r["volume_ml"]),
-                "per_100ml": float(r["per_100ml"]),
-                "recorded_at": str(r["recorded_at"] or ""),
-            }
-            for r in rows
-        ]
-
-    def list_price_drops(
-        self,
-        *,
-        min_drop_pct: float = 5.0,
-        profile_id: int | None = None,
-    ) -> dict[int, float]:
-        """Zwraca mapę {perfume_id: spadek_pct_vs_avg} dla perfum ze spadkiem ceny >= min_drop_pct."""
-        from src.pricing import PriceHistoryPoint, compute_price_trend  # noqa: PLC0415
-
-        pid = self._resolve_profile_id(profile_id)
-        rows = self._conn.execute(
-            "SELECT perfume_id, price_pln, volume_ml, per_100ml, recorded_at FROM price_history "
-            "WHERE profile_id = ? ORDER BY perfume_id ASC, recorded_at DESC, id DESC",
-            (pid,),
-        ).fetchall()
-        by_perf: dict[int, list[PriceHistoryPoint]] = {}
-        for r in rows:
-            by_perf.setdefault(int(r["perfume_id"]), []).append(
-                PriceHistoryPoint(
-                    price_pln=float(r["price_pln"]),
-                    volume_ml=float(r["volume_ml"]),
-                    per_100ml=float(r["per_100ml"]),
-                    recorded_at=str(r["recorded_at"] or ""),
-                )
-            )
-        drops: dict[int, float] = {}
-        for perf_id, pts in by_perf.items():
-            trend = compute_price_trend(pts)
-            if trend is not None and trend.diff_vs_avg_pct <= -abs(min_drop_pct):
-                drops[perf_id] = trend.diff_vs_avg_pct
-        return drops

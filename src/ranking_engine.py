@@ -19,7 +19,7 @@ DEFAULT_BETA = 6.5  # skala logistyczna pojedynków parowych
 MIN_SIGMA = 1.2
 DISPLAY_BASE = 1500.0
 DISPLAY_SCALE = 40.0
-_MAX_DENSE_COMPONENT = 300
+_MAX_DENSE_COMPONENT = 150
 
 VALID_SESSION_STATUSES = ("active", "completed")
 VALID_GROUP_SIZES = (2, 3, 4)
@@ -425,7 +425,7 @@ def _solve_bayesian_bradley_terry(
                 compute_sigma=compute_sigma,
             )
         else:
-            # Fallback Gauss-Seidel dla skrajnie dużych spójnych grafów (>300 perfum)
+            # Fallback Gauss-Seidel dla skrajnie dużych spójnych grafów (>150 perfum) z tłumieniem kroku
             for _ in range(max(max_iter, 200)):
                 max_step = 0.0
                 for pid in comp_ids:
@@ -437,7 +437,8 @@ def _solve_bayesian_bradley_terry(
                         p_ij = 1.0 / (1.0 + math.exp(-z))
                         grad += inv_beta * (sum_wy - sum_w * p_ij)
                         hess += inv_beta_sq * sum_w * p_ij * (1.0 - p_ij)
-                    step = grad / hess
+                    raw_step = grad / max(prior_prec, hess)
+                    step = max(-12.0, min(12.0, raw_step))
                     mu_map[pid] = mu_i + step
                     if abs(step) > max_step:
                         max_step = abs(step)
@@ -478,7 +479,14 @@ def _compute_connected_components(
                 parent[ra] = rb
 
     for sess in sessions:
-        pids = [int(it.perfume_id) for it in sess.items if int(it.perfume_id) in parent]
+        if sess.status not in VALID_SESSION_STATUSES:
+            continue
+        pids = [
+            int(it.perfume_id)
+            for it in sess.items
+            if int(it.perfume_id) in parent
+            and (sess.status != "completed" or (it.rank_place is not None and int(it.rank_place) >= 1))
+        ]
         if len(pids) >= 2:
             first = pids[0]
             for other in pids[1:]:
@@ -768,7 +776,11 @@ def _build_exposure_and_recency(
     for sess in sessions:
         if sess.status not in VALID_SESSION_STATUSES:
             continue
-        all_pids = {int(it.perfume_id) for it in sess.items}
+        all_pids = {
+            int(it.perfume_id)
+            for it in sess.items
+            if sess.status != "completed" or (it.rank_place is not None and int(it.rank_place) >= 1)
+        }
         if len(all_pids) < 2:
             continue
         # Waliduj całkowity rozmiar sesji PRZED przecięciem z filtrowaną pulą — chroni perfumy w aktywnym teście!
@@ -786,6 +798,8 @@ def _build_exposure_and_recency(
     sessions_since_last: dict[int, int | None] = {pid: None for pid in pool_ids}
     for dist, sess in enumerate(reversed(completed_ordered), start=1):
         for it in sess.items:
+            if it.rank_place is None or int(it.rank_place) < 1:
+                continue
             pid = int(it.perfume_id)
             if pid in pool_set and sessions_since_last.get(pid) is None:
                 sessions_since_last[pid] = dist
@@ -936,7 +950,14 @@ def suggest_test_group(
     pool_ids = list(by_id.keys())
     pair_hist = _build_pair_history(sessions)
     eff_counts, active_pids, sessions_since_last = _build_exposure_and_recency(pool_ids, sessions)
-    comp_map = _compute_connected_components(pool_ids, sessions)
+    # Licz składowe spójne na pełnym grafie sesji (żeby mostki spoza filtra nie wyglądały jak rozłączne grafy)
+    graph_nodes = set(pool_ids)
+    for sess in sessions:
+        if sess.status in VALID_SESSION_STATUSES:
+            for it in sess.items:
+                graph_nodes.add(int(it.perfume_id))
+    full_comp_map = _compute_connected_components(sorted(graph_nodes), sessions)
+    comp_map = {pid: full_comp_map[pid] for pid in pool_ids}
     tested_comps = {comp_map[pid] for pid in pool_ids if eff_counts[pid] > 0}
     has_multiple_components = len(tested_comps) > 1
 
@@ -1229,12 +1250,21 @@ def suggest_session_plan(
         if len(items) < 2:
             break
         plan.append(items)
+        sim_items = [
+            RankingSessionItem(
+                perfume_id=it.perfume_id,
+                slot_index=it.slot_index,
+                spot_label=it.spot_label,
+                rank_place=1,
+            )
+            for it in items
+        ]
         simulated_sessions.append(
             RankingSession(
                 id=next_sim_id + step_idx,
                 status="completed",
-                group_size=len(items),
-                items=items,
+                group_size=len(sim_items),
+                items=sim_items,
                 completed_at=f"9999-12-31T23:{step_idx:02d}:00",
             )
         )

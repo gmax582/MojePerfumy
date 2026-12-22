@@ -12,6 +12,8 @@ from src.models import Perfume
 from src.ui.widgets import show_plain_message
 
 if TYPE_CHECKING:
+    from PySide6.QtWidgets import QPushButton
+
     from src.database import PerfumeDatabase
     from src.ui.collection_tab import CollectionTab
     from src.ui.detail_panel import PerfumeDetailPanel
@@ -39,6 +41,10 @@ class MainWindowHostProtocol(Protocol):
     _stats_tab: StatsTab
     _ranking_tab: RankingArenaTab
     _reminder_timer: QTimer | None
+    _reminder_timers: dict[int, tuple[QTimer, str]]
+    _next_reminder_id: int
+    _recent_perfume_ids: list[int]
+    _btn_reminders: QPushButton
     _reminder_message: str
 
     def _switch_page(self, index: int) -> None: ...
@@ -51,7 +57,7 @@ class MainWindowHostProtocol(Protocol):
     def _activate_loaded_profile(self, profile_id: int) -> None: ...
     def _logout_to_profile_picker(self) -> None: ...
     def _reload_all(self, *args: Any, **kwargs: Any) -> None: ...
-    def show_toast(self, message: str, duration_ms: int = 2800) -> None: ...
+    def show_toast(self, message: str, duration_ms: int = 2800, *, action_label: str = "", on_action: Any = None) -> None: ...
 
 
 class MainWindowFeaturesMixin:
@@ -71,6 +77,10 @@ class MainWindowFeaturesMixin:
         _stats_tab: StatsTab
         _ranking_tab: RankingArenaTab
         _reminder_timer: QTimer | None
+        _reminder_timers: dict[int, tuple[QTimer, str]]
+        _next_reminder_id: int
+        _recent_perfume_ids: list[int]
+        _btn_reminders: QPushButton
         _reminder_message: str
 
         def _switch_page(self, index: int) -> None: ...
@@ -83,7 +93,7 @@ class MainWindowFeaturesMixin:
         def _activate_loaded_profile(self, profile_id: int) -> None: ...
         def _logout_to_profile_picker(self) -> None: ...
         def _reload_all(self, *args: Any, **kwargs: Any) -> None: ...
-        def show_toast(self, message: str, duration_ms: int = 2800) -> None: ...
+        def show_toast(self, message: str, duration_ms: int = 2800, *, action_label: str = "", on_action: Any = None) -> None: ...
 
     def _open_sotd_dialog(self) -> None:
         from src.ranking_engine import compute_rankings  # noqa: PLC0415
@@ -93,12 +103,14 @@ class MainWindowFeaturesMixin:
             self.show_toast("Dodaj najpierw perfumy do Kolekcji, aby skorzystać z Doradcy Dnia")
             return
         sessions = self.db.list_ranking_sessions(status="completed")
-        stats, _ = compute_rankings(self._owned_cache, sessions, compute_last_delta=False)
+        bt_pool = [*self._owned_cache, *self._wishlist_cache]
+        stats, _ = compute_rankings(bt_pool, sessions, compute_last_delta=False)
         stats_by_id = {st.perfume_id: st for st in stats}
         dlg = SotdDialog(
             self.db,
             self._owned_cache,
             arena_stats_by_id=stats_by_id,
+            on_jump_perfume=self._jump_to_perfume_by_id,
             palette=self._palette,
             parent=self,  # type: ignore[arg-type]
         )
@@ -112,6 +124,7 @@ class MainWindowFeaturesMixin:
                 if not self._collection_list.select_by_id(target_id):
                     self._collection_tab.clear_all_filters(emit_if_same_id=False)
                     self._collection_list.select_by_id(target_id)
+                self._detail_panel.flush_deferred_render()
                 self._detail_panel.notes_timeline.reload()
                 self._stats_tab.mark_dirty()
             if dlg.selected_worn_id is not None:
@@ -175,9 +188,7 @@ class MainWindowFeaturesMixin:
             parent=self,  # type: ignore[arg-type]
         )
         dlg.timeline.reminderRequested.connect(self._schedule_reminder)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.send_to_arena_ids:
-            self._switch_page(6)
-            self._ranking_tab.load_custom_group(dlg.send_to_arena_ids)
+        dlg.exec()
         if dlg.changed:
             for panel in self._all_detail_panels():
                 if panel.current_perfume_id() == perfume.id:
@@ -192,6 +203,12 @@ class MainWindowFeaturesMixin:
         self.show_toast(f"⚔️ Przypięto „{perfume.display_title}” w Arenie Testów")
 
     def _jump_to_perfume_by_id(self, perfume_id: int) -> None:
+        pid = int(perfume_id)
+        if hasattr(self, "_recent_perfume_ids"):
+            self._recent_perfume_ids = [pid, *[x for x in self._recent_perfume_ids if x != pid]][:12]
+        self._jump_to_perfume_by_id_impl(pid)
+
+    def _jump_to_perfume_by_id_impl(self, perfume_id: int) -> None:
         p = self.db.get_perfume(int(perfume_id))
         if p is None or p.id is None:
             return
@@ -218,18 +235,69 @@ class MainWindowFeaturesMixin:
         from src.ui.quick_jump_dialog import QuickJumpDialog  # noqa: PLC0415
 
         all_perfumes = [*self._owned_cache, *self._wishlist_cache, *self._shop_cache]
-        dlg = QuickJumpDialog(all_perfumes, parent=self)  # type: ignore[arg-type]
+        dlg = QuickJumpDialog(
+            all_perfumes,
+            recent_perfume_ids=getattr(self, "_recent_perfume_ids", ()),
+            parent=self,  # type: ignore[arg-type]
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.selected_action is None:
             return
         kind, payload = dlg.selected_action
         if kind == "cmd":
-            if payload == "cmd:sotd":
+            if payload == "cmd:collection":
+                self._switch_page(0)
+            elif payload == "cmd:wishlist":
+                self._switch_page(2)
+            elif payload == "cmd:profile_compare":
+                self._open_profile_compare()  # type: ignore[attr-defined]
+            elif payload == "cmd:sotd":
                 self._open_sotd_dialog()
+            elif payload == "cmd:capsules":
+                self._on_open_capsule_planner()
             elif payload == "cmd:arena_new":
                 self._switch_page(6)
                 self._ranking_tab.generate_next_group()
             elif payload == "cmd:cart":
                 self._on_open_shopping_cart()
+            elif payload == "cmd:order_opt":
+                self._on_open_order_optimizer()
+            elif payload == "cmd:deals":
+                self._on_open_deals_center()
+            elif payload == "cmd:ledger":
+                self._on_open_ledger()
+            elif payload == "cmd:taste_map":
+                self._on_open_taste_map()
+            elif payload == "cmd:decant_studio":
+                self._on_open_decant_studio()
+            elif payload == "cmd:pocket":
+                self._on_open_pocket_companion()
+            elif payload == "cmd:tournament":
+                self._switch_page(6)
+                self._ranking_tab._open_tournament_dialog()
+            elif payload == "cmd:dupes":
+                self._on_open_dupe_finder()
+            elif payload == "cmd:shelf":
+                self._on_open_shelf_gallery()
+            elif payload == "cmd:wrapped":
+                self._on_open_year_review()
+            elif payload == "cmd:atlas":
+                self._on_open_scent_atlas()
+            elif payload == "cmd:quiz":
+                self._on_open_nose_trainer()
+            elif payload == "cmd:calendar_ics":
+                self._on_open_calendar_export()
+            elif payload == "cmd:batches":
+                self._on_open_batch_tracker()
+            elif payload == "cmd:layering_lab":
+                self._on_open_layering_lab()
+            elif payload == "cmd:gifts":
+                self._on_open_gift_concierge()
+            elif payload == "cmd:tabular_import":
+                self._on_open_tabular_import()
+            elif payload == "cmd:auditor":
+                self._on_open_health_auditor()
+            elif payload == "cmd:labels":
+                self._on_open_decant_labels()
             elif payload == "cmd:declutter":
                 self._on_open_declutter()
             elif payload == "cmd:wear_log":
@@ -239,6 +307,16 @@ class MainWindowFeaturesMixin:
                 self._switch_page(5)
             elif payload == "cmd:stats":
                 self._switch_page(4)
+            elif payload == "cmd:bulk_import":
+                self._switch_page(1)
+            elif payload == "cmd:discovery":
+                self._switch_page(7)
+            elif payload == "cmd:profiles":
+                self._open_profile_manager()  # type: ignore[attr-defined]
+            elif payload == "cmd:diagnostics":
+                self._show_diagnostics_dialog()  # type: ignore[attr-defined]
+            elif payload == "cmd:logout":
+                self._logout_to_profile_picker()  # type: ignore[attr-defined]
             elif payload == "cmd:export":
                 self._switch_page(3)
             elif payload == "cmd:theme":
@@ -248,26 +326,84 @@ class MainWindowFeaturesMixin:
         elif kind == "perfume" and isinstance(payload, Perfume) and payload.id is not None:
             self._jump_to_perfume_by_id(int(payload.id))
 
-    def _schedule_reminder(self, minutes: int, message: str) -> None:
-        if self._reminder_timer is None:
-            self._reminder_timer = QTimer(self)  # type: ignore[arg-type]
-            self._reminder_timer.setSingleShot(True)
-            self._reminder_timer.timeout.connect(self._on_reminder_fired)
-        if minutes <= 0:
-            self._reminder_timer.stop()
-            self._reminder_message = ""
-            self.show_toast("✕ Anulowano aktywne przypomnienie")
+    def _update_reminders_indicator(self) -> None:
+        btn = getattr(self, "_btn_reminders", None)
+        if btn is None:
             return
-        self._reminder_message = message or "⏰ Czas sprawdzić projekcję i dopisać obserwację!"
-        self._reminder_timer.start(int(minutes) * 60_000)
-        lbl = f"{minutes // 60}h" if minutes >= 60 and minutes % 60 == 0 else f"{minutes} min"
-        self.show_toast(f"⏰ Ustawiono przypomnienie za {lbl}", duration_ms=3200)
+        timers = getattr(self, "_reminder_timers", {})
+        cnt = len(timers)
+        if cnt > 0:
+            btn.setText(f"⏰ Przypomnienia ({cnt})")
+            btn.show()
+        else:
+            btn.hide()
 
-    def _on_reminder_fired(self) -> None:
-        msg = self._reminder_message or "⏰ Czas sprawdzić projekcję zapachu!"
+    def _cancel_reminder_by_id(self, rem_id: int) -> None:
+        timers = getattr(self, "_reminder_timers", {})
+        pair = timers.pop(rem_id, None)
+        if pair is not None:
+            t, _msg = pair
+            t.stop()
+            t.deleteLater()
+        self._update_reminders_indicator()
+
+    def _show_active_reminders_menu(self) -> None:
+        from PySide6.QtWidgets import QMenu  # noqa: PLC0415
+
+        timers = getattr(self, "_reminder_timers", {})
+        if not timers:
+            return
+        menu = QMenu(self._btn_reminders)
+        for rid, (t, msg) in list(timers.items()):
+            rem_min = max(1, (t.remainingTime() + 59_999) // 60_000) if t.isActive() else 0
+            short_msg = (msg[:38] + "…") if len(msg) > 39 else msg
+            act = menu.addAction(f"✕ {short_msg} (~{rem_min} min)")
+            act.triggered.connect(lambda _=False, r=rid: self._cancel_reminder_by_id(r))
+        if len(timers) >= 2:
+            menu.addSeparator()
+            act_all = menu.addAction("✕ Anuluj wszystkie")
+            act_all.triggered.connect(lambda: self._schedule_reminder(0, ""))
+        menu.exec(self._btn_reminders.mapToGlobal(self._btn_reminders.rect().topLeft()))
+
+    def _schedule_reminder(self, minutes: int, message: str) -> None:
+        if not hasattr(self, "_reminder_timers"):
+            self._reminder_timers = {}
+            self._next_reminder_id = 1
+        if minutes <= 0:
+            for rid in list(self._reminder_timers):
+                self._cancel_reminder_by_id(rid)
+            if self._reminder_timer is not None:
+                self._reminder_timer.stop()
+            self._reminder_message = ""
+            self.show_toast("✕ Anulowano aktywne przypomnienia")
+            return
+        rem_msg = message or "⏰ Czas sprawdzić projekcję i dopisać obserwację!"
+        rid = self._next_reminder_id
+        self._next_reminder_id += 1
+        timer = QTimer(self)  # type: ignore[arg-type]
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda r=rid: self._on_reminder_fired(r))
+        self._reminder_timers[rid] = (timer, rem_msg)
+        self._reminder_timer = timer
+        self._reminder_message = rem_msg
+        timer.start(int(minutes) * 60_000)
+        self._update_reminders_indicator()
+        lbl = f"{minutes // 60}h" if minutes >= 60 and minutes % 60 == 0 else f"{minutes} min"
+        self.show_toast(f"⏰ Ustawiono przypomnienie za {lbl} (aktywne: {len(self._reminder_timers)})", duration_ms=3200)
+
+    def _on_reminder_fired(self, rem_id: int | None = None) -> None:
+        msg = ""
+        if rem_id is not None and hasattr(self, "_reminder_timers"):
+            pair = self._reminder_timers.pop(rem_id, None)
+            if pair is not None:
+                pair[0].deleteLater()
+                msg = pair[1]
+        if not msg:
+            msg = self._reminder_message or "⏰ Czas sprawdzić projekcję zapachu!"
         self._reminder_message = ""
+        self._update_reminders_indicator()
         QApplication.alert(self)  # type: ignore[arg-type]
-        self.show_toast(msg, duration_ms=6500)
+        self.show_toast(msg, duration_ms=15000, action_label="OK", on_action=lambda: None)
 
     def _on_backup_database(self, dest_path: str) -> None:
         self._flush_all_detail_panels()
@@ -286,7 +422,16 @@ class MainWindowFeaturesMixin:
         finally:
             if QApplication.overrideCursor() is not None:
                 QApplication.restoreOverrideCursor()
-        self.show_toast(f"✓ Zapisano pełną kopię bazy do {saved.name}", duration_ms=3800)
+        from PySide6.QtCore import QUrl  # noqa: PLC0415
+        from PySide6.QtGui import QDesktopServices  # noqa: PLC0415
+
+        target_dir = str(saved.parent)
+        self.show_toast(
+            f"✓ Zapisano pełną kopię bazy do {saved.name}",
+            duration_ms=6500,
+            action_label="📂 Otwórz folder",
+            on_action=lambda d=target_dir: QDesktopServices.openUrl(QUrl.fromLocalFile(d)),
+        )
 
     def _on_restore_database(self, src_path: str) -> None:
         from pathlib import Path  # noqa: PLC0415
@@ -311,7 +456,7 @@ class MainWindowFeaturesMixin:
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             safety_bak = self.db.restore_database(src_path)
-        except (OSError, ValueError, sqlite3.Error) as exc:
+        except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
             QApplication.restoreOverrideCursor()
             self._reload_all()  # type: ignore[attr-defined]
             show_plain_message(
@@ -355,9 +500,18 @@ class MainWindowFeaturesMixin:
         pid = int(prof_id.id) if (prof_id is not None and prof_id.id is not None) else 1
         return f"cart_state_p{pid}"
 
-    def _on_open_shopping_cart(self, *, initial_selected_ids: set[int] | None = None) -> None:
+    def _on_open_shopping_cart(
+        self,
+        *,
+        initial_selected_ids: set[int] | None = None,
+        replace_selected: bool = False,
+        extra_cost_override: float | None = None,
+    ) -> None:
         import json  # noqa: PLC0415
 
+        from src.db_transactions_mixin import LedgerTransaction  # noqa: PLC0415
+        from src.deduplicator import PerfumeMatchIndex  # noqa: PLC0415
+        from src.shopping_cart import _resolve_offer_pricing  # noqa: PLC0415
         from src.ui.shopping_cart_dialog import ShoppingCartDialog  # noqa: PLC0415
 
         candidates = [*self._wishlist_cache, *self._shop_cache]
@@ -368,6 +522,9 @@ class MainWindowFeaturesMixin:
         saved_ids: set[int] = set()
         saved_budget = 250.0
         saved_prio = "value"
+        saved_extra = 0.0
+        saved_book_ledger = False
+        saved_ledger_status = "completed"
         raw_state = self.db.get_setting(self._cart_state_setting_key(), "")
         if raw_state:
             try:
@@ -376,60 +533,169 @@ class MainWindowFeaturesMixin:
                     saved_ids = {int(x) for x in (st.get("selected_ids") or []) if isinstance(x, int)}
                     saved_budget = float(st.get("budget_pln", 250.0) or 250.0)
                     saved_prio = str(st.get("priority", "value") or "value")
+                    saved_extra = max(0.0, float(st.get("extra_cost_pln", 0.0) or 0.0))
+                    saved_book_ledger = bool(st.get("book_ledger", False))
+                    raw_ls = str(st.get("ledger_status", "completed") or "completed")
+                    saved_ledger_status = raw_ls if raw_ls in ("completed", "ordered") else "completed"
             except (json.JSONDecodeError, TypeError, ValueError):
                 pass
-        merged_ids = saved_ids | set(initial_selected_ids or ())
+        if replace_selected and initial_selected_ids is not None:
+            merged_ids = set(initial_selected_ids)
+        else:
+            merged_ids = saved_ids | set(initial_selected_ids or ())
+        if extra_cost_override is not None:
+            saved_extra = max(0.0, float(extra_cost_override))
 
         dlg = ShoppingCartDialog(
             candidates,
             initial_selected_ids=merged_ids,
             initial_budget_pln=saved_budget,
             initial_priority=saved_prio,
+            initial_extra_cost_pln=saved_extra,
+            initial_book_ledger=saved_book_ledger,
+            initial_ledger_status=saved_ledger_status,
             owned_perfumes=self._owned_cache,
             all_shop_perfumes=self._shop_cache,
+            shops=self.db.list_shops(),
             palette=self._palette,
             parent=self,  # type: ignore[arg-type]
         )
+
+        def _persist_cart_state(ids: list[int], extra_val: float) -> None:
+            self.db.set_setting(
+                self._cart_state_setting_key(),
+                json.dumps(
+                    {
+                        "selected_ids": ids,
+                        "budget_pln": dlg.current_budget(),
+                        "priority": dlg.current_priority(),
+                        "extra_cost_pln": round(max(0.0, float(extra_val)), 2),
+                        "book_ledger": dlg.should_book_ledger(),
+                        "ledger_status": dlg.ledger_status(),
+                    }
+                ),
+            )
+
         accepted = dlg.exec() == QDialog.DialogCode.Accepted
         if accepted and dlg.purchased_perfumes:
+            self._flush_all_detail_panels()  # type: ignore[attr-defined]
+            owned_idx = PerfumeMatchIndex(self._owned_cache) if self._owned_cache else None
+            shop_dup_ids: set[int] = set()
+            if owned_idx is not None:
+                for p in dlg.purchased_perfumes:
+                    if (
+                        p.id is not None
+                        and p.list_type == "shop"
+                        and owned_idx.find_match(p.display_title, mode="smart") is not None
+                    ):
+                        shop_dup_ids.add(int(p.id))
+            skip_shop_dups = False
+            if shop_dup_ids:
+                dup_names = ", ".join(
+                    p.display_title for p in dlg.purchased_perfumes if p.id is not None and int(p.id) in shop_dup_ids
+                )
+                reply = show_plain_message(
+                    self,  # type: ignore[arg-type]
+                    "Wykryto duplikaty w Kolekcji",
+                    f"Następujące pozycje ze Sklepu wyglądają na już obecne w Twojej Kolekcji:\n{dup_names}\n\n"
+                    "• Tak — pomiń te duplikaty i kup pozostałe\n"
+                    "• Nie — skopiuj je do Kolekcji mimo to\n"
+                    "• Anuluj — wróć bez zmian",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                    default_button=QMessageBox.StandardButton.Yes,
+                )
+                if reply == QMessageBox.StandardButton.Cancel:
+                    _persist_cart_state(dlg.selected_ids(), dlg.current_extra_cost())
+                    return
+                skip_shop_dups = reply == QMessageBox.StandardButton.Yes
+
             bought_ids: set[int] = set()
+            prev_positions: list[tuple[int, str, int | None, int]] = []
+            copied_ids: list[int] = []
+            created_tx_ids: list[int] = []
+            purchased_records: list[tuple[Perfume, int | None]] = []
             moved = 0
             for p in dlg.purchased_perfumes:
                 if p.id is None:
                     continue
+                if skip_shop_dups and int(p.id) in shop_dup_ids:
+                    continue
                 bought_ids.add(int(p.id))
                 if p.list_type == "wishlist":
+                    prev_positions.append((int(p.id), p.list_type, p.shop_id, int(p.rank_position)))
                     self.db.move_to_list(p.id, "owned")
+                    purchased_records.append((p, int(p.id)))
                     moved += 1
                 else:
-                    self.db.copy_perfume_to_list(p.id, "owned")
-                    moved += 1
+                    copied = self.db.copy_perfume_to_list(p.id, "owned")
+                    if copied is not None and copied.id is not None:
+                        copied_ids.append(int(copied.id))
+                        purchased_records.append((p, int(copied.id)))
+                        moved += 1
+
+            extra_cost = dlg.current_extra_cost()
+            if moved and dlg.should_book_ledger():
+                tx_status = dlg.ledger_status()
+                for orig_p, owned_pid in purchased_records:
+                    price_pln, vol_ml, _per100 = _resolve_offer_pricing(orig_p)
+                    if price_pln is not None and price_pln > 0:
+                        tx = self.db.add_transaction(
+                            LedgerTransaction(
+                                perfume_id=owned_pid,
+                                shop_id=orig_p.shop_id,
+                                perfume_name_snapshot=orig_p.display_title,
+                                tx_type="buy",
+                                status=tx_status,
+                                amount_pln=round(float(price_pln), 2),
+                                volume_ml=vol_ml,
+                                tracking_note="Zakup z Koszyka zakupowego",
+                            )
+                        )
+                        if tx.id is not None:
+                            created_tx_ids.append(int(tx.id))
+                if extra_cost > 0:
+                    shop_ids_in_cart = {orig_p.shop_id for orig_p, _pid in purchased_records if orig_p.shop_id is not None}
+                    ship_shop_id = next(iter(shop_ids_in_cart)) if len(shop_ids_in_cart) == 1 else None
+                    ship_tx = self.db.add_transaction(
+                        LedgerTransaction(
+                            shop_id=ship_shop_id,
+                            tx_type="shipping",
+                            status=tx_status,
+                            amount_pln=round(extra_cost, 2),
+                            tracking_note=f"Wysyłka / szkło z Koszyka ({moved} poz.)",
+                        )
+                    )
+                    if ship_tx.id is not None:
+                        created_tx_ids.append(int(ship_tx.id))
+
             remaining_ids = [pid for pid in dlg.selected_ids() if pid not in bought_ids]
-            self.db.set_setting(
-                self._cart_state_setting_key(),
-                json.dumps(
-                    {
-                        "selected_ids": remaining_ids,
-                        "budget_pln": dlg.current_budget(),
-                        "priority": dlg.current_priority(),
-                    }
-                ),
-            )
+            _persist_cart_state(remaining_ids, extra_cost if remaining_ids else 0.0)
             if moved:
+                undo_entry: dict[str, object] | None = None
+                if prev_positions or copied_ids or created_tx_ids:
+                    undo_entry = {
+                        "kind": "cart_purchase",
+                        "prev_positions": prev_positions,
+                        "copied_ids": copied_ids,
+                        "created_tx_ids": created_tx_ids,
+                    }
+                    self._push_undo(undo_entry)  # type: ignore[attr-defined]
+                self._clear_undo_sort_state("owned")  # type: ignore[attr-defined]
+                if prev_positions:
+                    self._clear_undo_sort_state("wishlist")  # type: ignore[attr-defined]
                 self._reload_all()  # type: ignore[attr-defined]
-                self.show_toast(f"✓ Przeniesiono {moved} kupionych pozycji do Kolekcji", duration_ms=4000)
+                tx_part = f" · zaksięgowano {len(created_tx_ids)} wpisów w Księdze" if created_tx_ids else ""
+                skipped_part = f" (pominięto {len(shop_dup_ids)} dupl.)" if (skip_shop_dups and shop_dup_ids) else ""
+                self.show_toast(
+                    f"✓ Przeniesiono {moved} kupionych pozycji do Kolekcji{skipped_part}{tx_part}",
+                    duration_ms=6000,
+                    action_label="↩ Cofnij zakup" if undo_entry is not None else "",
+                    on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry is not None else None,  # type: ignore[attr-defined]
+                )
         else:
             # Zapisz stan koszyka również przy zwykłym zamknięciu okna
-            self.db.set_setting(
-                self._cart_state_setting_key(),
-                json.dumps(
-                    {
-                        "selected_ids": dlg.selected_ids(),
-                        "budget_pln": dlg.current_budget(),
-                        "priority": dlg.current_priority(),
-                    }
-                ),
-            )
+            _persist_cart_state(dlg.selected_ids(), dlg.current_extra_cost())
 
     def _on_open_layering(self, base_perfume: Perfume) -> None:
         from src.ui.layering_dialog import LayeringDialog  # noqa: PLC0415
@@ -438,19 +704,49 @@ class MainWindowFeaturesMixin:
             self.show_toast("Dodaj co najmniej 2 zapachy do Kolekcji, aby dobrać parę do layeringu")
             return
         wear = self.db.get_wear_analytics()
+
+        def _open_lab_for_pair(p1: Perfume, p2: Perfume) -> bool:
+            if p1.id is None or p2.id is None:
+                return False
+            pair_key = frozenset({int(p1.id), int(p2.id)})
+            self._on_open_layering_lab(initial_pair=(int(p1.id), int(p2.id)))
+            return any(
+                frozenset(int(it.perfume_id) for it in rec.items[:2]) == pair_key
+                for rec in self.db.list_layering_recipes()
+            )
+
+        prof_id = self.db.active_profile_id
+        layer_key = f"layering_dialog_prefs_p{int(prof_id)}" if prof_id is not None else "layering_dialog_prefs"
+        existing_pairs = {
+            frozenset(int(it.perfume_id) for it in rec.items[:2])
+            for rec in self.db.list_layering_recipes()
+            if len(rec.items) >= 2
+        }
         dlg = LayeringDialog(
             base_perfume,
             self._owned_cache,
             measured_longevity_hours=wear.avg_longevity_hours,
+            on_save_to_lab=_open_lab_for_pair,
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            existing_lab_pairs=existing_pairs,
+            get_setting_cb=self.db.get_setting,
+            set_setting_cb=self.db.set_setting,
+            settings_key=layer_key,
             palette=self._palette,
             parent=self,  # type: ignore[arg-type]
         )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.logged_pair is not None:
             p1, p2 = dlg.logged_pair
+            extra_parts = []
+            if dlg.logged_sprays:
+                extra_parts.append(f"{dlg.logged_sprays} psik.")
+            if dlg.logged_note:
+                extra_parts.append(dlg.logged_note)
+            extra = f" ({', '.join(extra_parts)})" if extra_parts else ""
             if p1.id is not None:
-                self.db.add_perfume_note(p1.id, f"Layering z: {p2.display_title}", entry_type="start")
+                self.db.add_perfume_note(p1.id, f"Layering z: {p2.display_title}{extra}", entry_type="start")
             if p2.id is not None:
-                self.db.add_perfume_note(p2.id, f"Layering z: {p1.display_title}", entry_type="start")
+                self.db.add_perfume_note(p2.id, f"Layering z: {p1.display_title}{extra}", entry_type="start")
             self._on_arena_notes_changed()  # type: ignore[attr-defined]
             self.show_toast(f"🧴 Zalogowano layering: {p1.display_title} + {p2.display_title}", duration_ms=4200)
 
@@ -486,11 +782,17 @@ class MainWindowFeaturesMixin:
             tags_changed = True
             return now_tagged
 
+        prof_id = self.db.active_profile_id
+        decl_key = f"declutter_prefs_p{int(prof_id)}" if prof_id is not None else "declutter_prefs"
         dlg = DeclutterDialog(
             self._owned_cache,
             last_worn_at=wear.last_worn_at,
             arena_stats_by_id=arena_by_id,
             on_toggle_sell_tag=_toggle_sell_tag,
+            on_open_decant_studio=self._on_open_decant_studio,
+            get_setting_cb=self.db.get_setting,
+            set_setting_cb=self.db.set_setting,
+            settings_key=decl_key,
             palette=self._palette,
             parent=self,  # type: ignore[arg-type]
         )
@@ -507,6 +809,13 @@ class MainWindowFeaturesMixin:
                         self.db.update_user_fields(pid, user_tags=tags)
                         need_owned_reload = True
                     self.show_toast(f"🏷️ Oznaczono „{fresh.display_title}” tagiem Do sprzedaży")
+            elif action == "jump":
+                if need_owned_reload:
+                    self._reload_list("owned")  # type: ignore[attr-defined]
+                    need_owned_reload = False
+                self._switch_page(0)
+                self._collection_tab.clear_all_filters()
+                self._collection_tab.collection_list.select_by_id(pid)
             elif action == "arena":
                 if need_owned_reload:
                     self._reload_list("owned")  # type: ignore[attr-defined]
@@ -521,25 +830,57 @@ class MainWindowFeaturesMixin:
         pid = int(prof_id.id) if (prof_id is not None and prof_id.id is not None) else 1
         return f"smart_views_p{pid}"
 
+    def _wishlist_smart_views_setting_key(self) -> str:
+        prof_id = getattr(self, "_current_profile", None)
+        pid = int(prof_id.id) if (prof_id is not None and prof_id.id is not None) else 1
+        return f"smart_views_wl_p{pid}"
+
+    def _shop_smart_views_setting_key(self) -> str:
+        prof_id = getattr(self, "_current_profile", None)
+        pid = int(prof_id.id) if (prof_id is not None and prof_id.id is not None) else 1
+        return f"smart_views_shop_p{pid}"
+
     def _load_saved_smart_views(self) -> None:
         import json  # noqa: PLC0415
 
-        raw = self.db.get_setting(self._smart_views_setting_key(), "")
-        views: list[dict[str, str]] = []
-        if raw:
+        def _parse_views(raw_json: str) -> list[dict[str, str]]:
+            if not raw_json:
+                return []
             try:
-                parsed = json.loads(raw)
+                parsed = json.loads(raw_json)
                 if isinstance(parsed, list):
-                    views = [v for v in parsed if isinstance(v, dict) and v.get("name")]
+                    return [v for v in parsed if isinstance(v, dict) and v.get("name")]
             except (json.JSONDecodeError, TypeError):
-                views = []
-        self._collection_tab.set_saved_views(views)
+                return []
+            return []
+
+        self._collection_tab.set_saved_views(_parse_views(self.db.get_setting(self._smart_views_setting_key(), "")))
+        if hasattr(self, "_wishlist_tab"):
+            self._wishlist_tab.set_saved_views(
+                _parse_views(self.db.get_setting(self._wishlist_smart_views_setting_key(), ""))
+            )
+        if hasattr(self, "_shop_tab"):
+            self._shop_tab.set_saved_views(
+                _parse_views(self.db.get_setting(self._shop_smart_views_setting_key(), ""))
+            )
 
     def _on_smart_views_changed(self, views: list[dict[str, str]]) -> None:
         import json  # noqa: PLC0415
 
         self.db.set_setting(self._smart_views_setting_key(), json.dumps(views, ensure_ascii=False))
         self.show_toast("✓ Zapisano szybkie widoki kolekcji")
+
+    def _on_wishlist_smart_views_changed(self, views: list[dict[str, str]]) -> None:
+        import json  # noqa: PLC0415
+
+        self.db.set_setting(self._wishlist_smart_views_setting_key(), json.dumps(views, ensure_ascii=False))
+        self.show_toast("✓ Zapisano szybkie widoki Listy Życzeń")
+
+    def _on_shop_smart_views_changed(self, views: list[dict[str, str]]) -> None:
+        import json  # noqa: PLC0415
+
+        self.db.set_setting(self._shop_smart_views_setting_key(), json.dumps(views, ensure_ascii=False))
+        self.show_toast("✓ Zapisano szybkie widoki Sklepów")
 
     def _get_arena_tested_ids(self) -> set[int]:
         tested: set[int] = set()
@@ -562,6 +903,372 @@ class MainWindowFeaturesMixin:
             if dt is not None:
                 if dt.tzinfo is not None:
                     dt = dt.astimezone().replace(tzinfo=None)
-                if (now_dt.date() - dt.date()).days <= 30:
+                if 0 <= (now_dt.date() - dt.date()).days <= 30:
                     recent.add(int(pid))
         return recent
+
+    def _on_open_ledger(self) -> None:
+        from src.ui.ledger_dialog import LedgerDialog  # noqa: PLC0415
+
+        dlg = LedgerDialog(
+            self.db,
+            self._owned_cache,
+            shops=self.db.list_shops(),
+            wishlist_perfumes=self._wishlist_cache,
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            palette=self._palette,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_taste_map(self) -> None:
+        from src.ranking_engine import compute_rankings  # noqa: PLC0415
+        from src.ui.taste_map_dialog import TasteMapDialog  # noqa: PLC0415
+
+        sessions = self.db.list_ranking_sessions(status="completed")
+        stats, _ = compute_rankings(self._owned_cache, sessions, compute_last_delta=False)
+        prof_id = self.db.active_profile_id
+        tm_key = f"taste_map_prefs_p{int(prof_id)}" if prof_id is not None else "taste_map_prefs"
+        dlg = TasteMapDialog(
+            self._owned_cache,
+            wishlist_perfumes=self._wishlist_cache,
+            shop_perfumes=self._shop_cache,
+            arena_stats_by_id={st.perfume_id: st for st in stats},
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            get_setting_cb=self.db.get_setting,
+            set_setting_cb=self.db.set_setting,
+            settings_key=tm_key,
+            palette=self._palette,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_deals_center(self) -> None:
+        from src.ui.deals_center_dialog import DealsCenterDialog  # noqa: PLC0415
+
+        watched = [*self._wishlist_cache, *self._owned_cache]
+        dlg = DealsCenterDialog(
+            self.db,
+            watched,
+            shop_perfumes=self._shop_cache,
+            on_scan_requested=lambda items: self._start_enrich(items, perfumehub_only=True),  # type: ignore[attr-defined]
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            on_send_to_cart=lambda ids: self._on_open_shopping_cart(initial_selected_ids=ids),
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_order_optimizer(self) -> None:
+        from src.ui.order_optimizer_dialog import OrderOptimizerDialog  # noqa: PLC0415
+
+        targets = list(self._wishlist_cache) or [p for p in self._shop_cache if "Do dokupienia" in (p.user_tags or [])]
+        if not targets:
+            self.show_toast("Dodaj pozycje do Listy Życzeń, aby zoptymalizować zamówienie")
+            return
+        dlg = OrderOptimizerDialog(
+            targets,
+            self.db.list_shops(),
+            self._shop_cache,
+            on_send_to_cart=lambda ids: self._on_open_shopping_cart(
+                initial_selected_ids=ids,
+                replace_selected=dlg.replace_cart,
+                extra_cost_override=dlg.selected_plan_shipping_pln,
+            ),
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_decant_studio(self) -> None:
+        from src.ui.decant_studio_dialog import DecantStudioDialog  # noqa: PLC0415
+
+        def _update_remaining(pid: int, new_pct: int) -> None:
+            p = self.db.get_perfume(pid)
+            if p is not None:
+                p.remaining_pct = max(0, min(100, int(new_pct)))
+                self.db.update_perfume(p)
+                self._reload_all()
+
+        dlg = DecantStudioDialog(
+            self.db,
+            self._owned_cache,
+            on_perfume_remaining_changed=_update_remaining,
+            on_open_labels=self._on_open_decant_labels,
+            palette=self._palette,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_capsule_planner(self) -> None:
+        from src.ranking_engine import compute_rankings  # noqa: PLC0415
+        from src.ui.capsule_planner_dialog import CapsulePlannerDialog  # noqa: PLC0415
+
+        if not self._owned_cache:
+            self.show_toast("Dodaj najpierw perfumy do Kolekcji, aby zaplanować kapsułę")
+            return
+        sessions = self.db.list_ranking_sessions(status="completed")
+        stats, _ = compute_rankings(self._owned_cache, sessions, compute_last_delta=False)
+        dlg = CapsulePlannerDialog(
+            self.db,
+            self._owned_cache,
+            arena_stats_by_id={st.perfume_id: st for st in stats},
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_pocket_companion(self) -> None:
+        from src.ui.pocket_companion_dialog import PocketCompanionDialog  # noqa: PLC0415
+
+        all_items = [*self._owned_cache, *self._wishlist_cache, *self._shop_cache]
+        prof = getattr(self, "_current_profile", None)
+        prof_name = prof.name if prof is not None else ""
+        dlg = PocketCompanionDialog(
+            all_items,
+            self.lan_companion,  # type: ignore[attr-defined]
+            profile_name=prof_name,
+            refresh_items_cb=lambda: [*self._owned_cache, *self._wishlist_cache, *self._shop_cache],
+            get_setting_cb=self.db.get_setting,
+            set_setting_cb=self.db.set_setting,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_lan_wear_logged(self, perfume_id: int, entry_type: str, content: str) -> None:
+        p = self.db.get_perfume(int(perfume_id))
+        if p is None or p.id is None:
+            return
+        self.db.add_perfume_note(int(p.id), content, entry_type=entry_type)
+        self._stats_tab.mark_dirty()
+        self.show_toast(f"📡 Zalogowano z telefonu ({entry_type}): {p.display_title}")
+
+    def _on_lan_wishlist_add(self, name: str) -> None:
+        from src.deduplicator import PerfumeMatchIndex  # noqa: PLC0415
+
+        clean = (name or "").strip()
+        if not clean:
+            return
+        hit = PerfumeMatchIndex(self._wishlist_cache).find_match(clean, mode="smart")
+        if hit is not None:
+            self.show_toast(f"📡 „{clean}” jest już na Liście Życzeń ({hit[0]})")
+            return
+        self.db.add_perfume(Perfume(name=clean, list_type="wishlist"))
+        self._reload_all()
+        self.show_toast(f"📡 Dodano z telefonu na Listę Życzeń: {clean}")
+
+    def _maybe_show_deals_digest(self) -> None:
+        if self.db.get_setting("deals_digest_on_start", "0") != "1":
+            return
+        from src.db_schema import utc_now_iso  # noqa: PLC0415
+        from src.price_watchlist import evaluate_watchlist_deals  # noqa: PLC0415
+
+        alerts = self.db.list_price_alerts(enabled_only=True)
+        min_drop_query = min([5.0, *(abs(float(a.min_drop_pct)) for a in alerts)])
+        hits = evaluate_watchlist_deals(
+            [*self._wishlist_cache, *self._owned_cache],
+            alerts=alerts,
+            drops_vs_avg=self.db.list_price_drops(min_drop_pct=min_drop_query),
+            list_history_cb=lambda pid: self.db.list_price_history(pid, limit=30),
+            shop_perfumes=self._shop_cache,
+        )
+        if hits:
+            enabled_pids = {int(a.perfume_id) for a in alerts}
+            now_iso = utc_now_iso()
+            for h in hits:
+                if h.perfume.id is not None and int(h.perfume.id) in enabled_pids:
+                    self.db.mark_price_alert_triggered(int(h.perfume.id), now_iso)
+            self.show_toast(
+                f"🔥 Centrum Okazji: wykryto {len(hits)} okazji cenowych!",
+                duration_ms=6000,
+                action_label="Otwórz",
+                on_action=self._on_open_deals_center,
+            )
+
+    def _on_open_dupe_finder(self) -> None:
+        from src.ui.dupe_finder_dialog import DupeFinderDialog  # noqa: PLC0415
+
+        all_items = [*self._owned_cache, *self._wishlist_cache, *self._shop_cache]
+        if len(all_items) < 2:
+            self.show_toast("Dodaj co najmniej 2 perfumy, aby wyszukać zamienniki")
+            return
+        def _add_to_wl(p: Perfume) -> None:
+            if p.list_type == "wishlist":
+                self.show_toast(f"„{p.display_title}” już jest na Liście Życzeń")
+                return
+            if p.id is not None:
+                self.db.copy_perfume_to_list(int(p.id), "wishlist")
+                self._reload_all()
+                self.show_toast(f"☆ Skopiowano „{p.display_title}” na Listę Życzeń")
+
+        cur = self._collection_list.current_perfume()
+        dlg = DupeFinderDialog(
+            all_items,
+            initial_target_id=cur.id if cur is not None else None,
+            on_compare_pair=self._on_compare_pair_requested,
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            on_add_wishlist=_add_to_wl,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_shelf_gallery(self) -> None:
+        from src.ui.shelf_gallery_dialog import ShelfGalleryDialog  # noqa: PLC0415
+
+        if not self._owned_cache:
+            self.show_toast("Kolekcja jest pusta — nie ma jeszcze czego ustawić na półce")
+            return
+        dlg = ShelfGalleryDialog(
+            self._owned_cache,
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            palette=self._palette,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_year_review(self) -> None:
+        from src.ui.year_review_dialog import YearReviewDialog  # noqa: PLC0415
+
+        all_items = [*self._owned_cache, *self._wishlist_cache, *self._shop_cache]
+        dlg = YearReviewDialog(
+            self._owned_cache,
+            self.db.list_all_perfume_notes(),
+            self.db.list_ranking_sessions(),
+            self.db.list_transactions(),
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            all_perfumes=all_items,
+            palette=self._palette,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_scent_atlas(self) -> None:
+        from src.ranking_engine import compute_rankings  # noqa: PLC0415
+        from src.ui.scent_atlas_dialog import ScentAtlasDialog  # noqa: PLC0415
+
+        all_items = [*self._owned_cache, *self._wishlist_cache, *self._shop_cache]
+        sessions = self.db.list_ranking_sessions(status="completed")
+        stats, _ = compute_rankings(self._owned_cache, sessions, compute_last_delta=False)
+        dlg = ScentAtlasDialog(
+            all_items,
+            arena_stats_by_id={st.perfume_id: st for st in stats},
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            palette=self._palette,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_nose_trainer(self) -> None:
+        from src.ui.nose_trainer_dialog import NoseTrainerDialog  # noqa: PLC0415
+
+        if len(self._owned_cache) < 2:
+            self.show_toast("Dodaj co najmniej 2 perfumy do Kolekcji, aby uruchomić quiz")
+            return
+        prof = getattr(self, "_current_profile", None)
+        dlg = NoseTrainerDialog(
+            self._owned_cache,
+            get_setting_cb=self.db.get_setting,
+            set_setting_cb=self.db.set_setting,
+            profile_id=prof.id if prof is not None else None,
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            palette=self._palette,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_calendar_export(self) -> None:
+        from src.ui.calendar_export_dialog import CalendarExportDialog  # noqa: PLC0415
+
+        prof_id = self.db.active_profile_id
+        cal_key = f"calendar_export_prefs_p{int(prof_id)}" if prof_id is not None else "calendar_export_prefs"
+        dlg = CalendarExportDialog(
+            self._owned_cache,
+            capsules=self.db.list_capsules(),
+            notes=self.db.list_all_perfume_notes(),
+            weather_map=self.db.get_wear_weather_map(),
+            get_setting_cb=self.db.get_setting,
+            set_setting_cb=self.db.set_setting,
+            settings_key=cal_key,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_batch_tracker(self) -> None:
+        from src.ui.batch_tracker_dialog import BatchTrackerDialog  # noqa: PLC0415
+
+        if not self._owned_cache:
+            self.show_toast("Dodaj najpierw perfumy do Kolekcji, aby śledzić partie i macerację")
+            return
+        dlg = BatchTrackerDialog(
+            self.db,
+            self._owned_cache,
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            on_open_labels=self._on_open_decant_labels,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_layering_lab(self, *, initial_pair: tuple[int, int] | None = None) -> None:
+        from src.ui.layering_lab_dialog import LayeringLabDialog  # noqa: PLC0415
+
+        if len(self._owned_cache) < 2:
+            self.show_toast("Dodaj co najmniej 2 perfumy do Kolekcji, aby tworzyć przepisy layeringu")
+            return
+        dlg = LayeringLabDialog(
+            self.db,
+            self._owned_cache,
+            initial_pair=initial_pair,
+            on_recipe_applied=lambda name: (
+                self._on_arena_notes_changed(),  # type: ignore[attr-defined]
+                self.show_toast(f"🧴 Zalogowano przepis layeringu: {name}"),
+            ),
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_gift_concierge(self) -> None:
+        from src.ui.gift_concierge_dialog import GiftConciergeDialog  # noqa: PLC0415
+
+        def _add_to_wl(p: Perfume) -> None:
+            if p.list_type == "wishlist":
+                self.show_toast(f"„{p.display_title}” już jest na Liście Życzeń")
+                return
+            if p.id is not None:
+                self.db.copy_perfume_to_list(int(p.id), "wishlist")
+                self._reload_all()
+                self.show_toast(f"☆ Skopiowano „{p.display_title}” na Listę Życzeń")
+
+        cands = [*self._owned_cache, *self._wishlist_cache, *self._shop_cache]
+        dlg = GiftConciergeDialog(
+            self.db,
+            cands,
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            on_add_wishlist=_add_to_wl,
+            parent=self,  # type: ignore[arg-type]
+        )
+        dlg.exec()
+
+    def _on_open_tabular_import(self) -> None:
+        from src.ui.tabular_import_dialog import TabularImportDialog  # noqa: PLC0415
+
+        dlg = TabularImportDialog(self.db, parent=self)  # type: ignore[arg-type]
+        if dlg.exec() and dlg.imported_count > 0:
+            self._reload_all()
+            self.show_toast(f"✓ Zaimportowano {dlg.imported_count} pozycji z arkusza")
+
+    def _on_open_health_auditor(self) -> None:
+        from src.ui.health_auditor_dialog import HealthAuditorDialog  # noqa: PLC0415
+
+        dlg = HealthAuditorDialog(self.db, on_jump_perfume=self._jump_to_perfume_by_id, parent=self)  # type: ignore[arg-type]
+        dlg.exec()
+        if dlg.fixed_any:
+            self._reload_all()
+
+    def _on_open_decant_labels(self) -> None:
+        from src.ui.decant_labels_dialog import DecantLabelsDialog  # noqa: PLC0415
+
+        if not self._owned_cache:
+            self.show_toast("Kolekcja jest pusta — brak pozycji do etykiet")
+            return
+        dlg = DecantLabelsDialog(self._owned_cache, db=self.db, parent=self)  # type: ignore[arg-type]
+        dlg.exec()

@@ -43,6 +43,7 @@ def build_search_haystack(p: Perfume) -> str:
             p.display_title,
             p.brand,
             p.official_name,
+            p.raw_input,
             p.user_notes,
             p.perfumer,
             p.family,
@@ -54,6 +55,8 @@ def build_search_haystack(p: Perfume) -> str:
             p.item_kind,
             p.price,
             p.shop_name,
+            f"tier {p.tier}" if p.tier else "",
+            p.metrics.perfumehub_variant_label,
             p.description,
             " ".join(p.user_tags),
             " ".join(a.name for a in p.accords),
@@ -123,10 +126,14 @@ def matches_collection_filters(
     gender_f: str = "",
     kind_f: str = "",
     status_f: str = "",
+    tag_f: str = "",
     haystack: str | None = None,
 ) -> bool:
-    """Sprawdza, czy perfum spełnia wszystkie aktywne filtry kolekcji (w tym wykluczenia i porę dnia)."""
-    if tier_f and p.tier != tier_f:
+    """Sprawdza, czy perfum spełnia wszystkie aktywne filtry kolekcji (w tym wykluczenia, tag i porę dnia)."""
+    if tier_f == "__none__":
+        if p.tier:
+            return False
+    elif tier_f and p.tier != tier_f:
         return False
     if season_f and float(p.metrics.seasons.get(season_f, 0.0) or 0.0) < 60.0:
         return False
@@ -136,6 +143,10 @@ def matches_collection_filters(
         return False
     if kind_f and normalize_search_text(p.item_kind) != normalize_search_text(kind_f):
         return False
+    if tag_f:
+        target_tag = normalize_search_text(tag_f)
+        if not any(normalize_search_text(t) == target_tag for t in (p.user_tags or [])):
+            return False
     if status_f == "missing" and p.primary_link and p.enrichment_status == "done":
         return False
     if status_f == "with_notes" and not p.user_notes.strip():
@@ -146,7 +157,21 @@ def matches_collection_filters(
         return False
     if status_f == "unrated" and p.user_rating > 0:
         return False
+    if status_f == "rated" and p.user_rating <= 0:
+        return False
     if status_f == "samples_decants" and normalize_search_text(p.item_kind) not in ("odlewka", "probka"):
+        return False
+    if status_f == "has_price100":
+        from src.models import effective_offer_price_per_100ml  # noqa: PLC0415
+
+        if effective_offer_price_per_100ml(p) is None:
+            return False
+    if status_f == "no_price":
+        from src.models import effective_offer_price_per_100ml  # noqa: PLC0415
+
+        if effective_offer_price_per_100ml(p) is not None:
+            return False
+    if status_f == "no_image" and bool(p.image_local_path or p.image_url):
         return False
     if query_tokens or exclude_tokens or exclude_patterns:
         hay = haystack if haystack is not None else build_search_haystack(p)
@@ -166,6 +191,7 @@ def filter_perfumes(
     gender_f: str = "",
     kind_f: str = "",
     status_f: str = "",
+    tag_f: str = "",
     haystack_cache: dict[int, str] | None = None,
     arena_tested_ids: set[int] | None = None,
     recent_worn_ids: set[int] | None = None,
@@ -189,6 +215,7 @@ def filter_perfumes(
             gender_f=gender_f,
             kind_f=kind_f,
             status_f=status_f,
+            tag_f=tag_f,
         ):
             continue
         if needs_hay:

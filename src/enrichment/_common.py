@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import re
+
 from bs4 import BeautifulSoup, FeatureNotFound
 
-SOFT_BLOCK_MARKERS: tuple[str, ...] = (
-    "just a moment...",
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_STRONG_CF_MARKERS: tuple[str, ...] = (
     "attention required! | cloudflare",
     "cf-challenge",
+    "__cf_chl_",
     "enable javascript and cookies",
+    "verify you are human",
+)
+_TITLE_BLOCK_MARKERS: tuple[str, ...] = (
+    "just a moment...",
     "access denied",
     "too many requests",
-    "verify you are human",
+    "attention required!",
+    "cloudflare",
 )
 
 
@@ -28,4 +36,11 @@ def is_soft_blocked(html: str) -> bool:
     if not html:
         return False
     head_low = html[:4000].lower()
-    return any(marker in head_low for marker in SOFT_BLOCK_MARKERS)
+    if any(marker in head_low for marker in _STRONG_CF_MARKERS):
+        return True
+    m_title = _TITLE_RE.search(head_low)
+    if m_title is not None:
+        title_txt = m_title.group(1)
+        if any(marker in title_txt for marker in _TITLE_BLOCK_MARKERS):
+            return True
+    return len(html) < 4096 and ("access denied" in head_low or "too many requests" in head_low)

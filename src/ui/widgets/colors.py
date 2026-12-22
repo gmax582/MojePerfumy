@@ -43,8 +43,8 @@ def ensure_contrast_text_color(bg_color: QColor, preferred_fg: str | None = None
 def readable_label_color(bar_color: QColor, palette: ThemePalette) -> str:
     """Zwraca kolor etykiety wartości czytelny na tle aktywnego motywu (ciemnego lub jasnego)."""
     lum = yiq_luminance(bar_color)
-    if palette.name == "light" and lum > 165.0:
-        return bar_color.darker(210).name()
+    if palette.name == "light" and lum > 118.0:
+        return bar_color.darker(190).name()
     if palette.name == "dark" and lum < 75.0:
         return bar_color.lighter(190).name()
     return bar_color.name()
@@ -59,7 +59,8 @@ def plain_tooltip(text: str) -> str:
     """Zabezpiecza dynamiczny tooltip Qt przed wstrzyknięciem / renderowaniem znaczników HTML (RichText)."""
     raw = str(text or "")
     if "<" in raw:
-        return f"<span style='white-space:pre-wrap'>{_html.escape(raw)}</span>"
+        escaped = _html.escape(raw).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
+        return f"<span style='white-space:pre-wrap'>{escaped}</span>"
     return raw
 
 
@@ -71,7 +72,7 @@ def make_font(point_size: float, weight: QFont.Weight = QFont.Weight.Normal) -> 
 
 
 def clear_layout_widgets(layout: QLayout) -> None:
-    """Natychmiast odpina i usuwa stare widgety z layoutu (bez efektu „duchów” przed deleteLater)."""
+    """Natychmiast odpina i usuwa stare widgety (również z zagnieżdżonych layoutów) bez „duchów” przed deleteLater."""
     while layout.count():
         child = layout.takeAt(0)
         if child is None:
@@ -81,6 +82,9 @@ def clear_layout_widgets(layout: QLayout) -> None:
             w.hide()
             w.setParent(None)
             w.deleteLater()
+        elif (sub_layout := child.layout()) is not None:
+            clear_layout_widgets(sub_layout)
+            sub_layout.deleteLater()
 
 
 def plain_label(text: str = "", parent: QWidget | None = None) -> QLabel:
@@ -178,19 +182,32 @@ def build_fetch_menu(
     on_perfumehub: Callable[[], None],
     on_parfumo_autosync: Callable[[], None],
     on_extract_raw_links: Callable[[], None],
+    on_fragrantica: Callable[[], None] | None = None,
+    on_parfumo: Callable[[], None] | None = None,
+    on_fragrantica_autosync: Callable[[], None] | None = None,
     extract_label: str = "🔗 Odzyskaj linki z tekstu (offline)",
 ) -> QMenu:
-    """Wspólne 4-pozycyjne menu „Pobierz dane” używane w Kolekcji, Liście Życzeń i Ofercie sklepu."""
+    """Wspólne menu „Pobierz dane” używane w Kolekcji, Liście Życzeń i Ofercie sklepu."""
     menu = QMenu(parent)
     menu.addAction(
         "🔍 Pobierz wszystkie brakujące (Fragrantica + Parfumo + PerfumeHub)",
         on_missing,
     )
+    menu.addSeparator()
+    if on_fragrantica is not None:
+        menu.addAction("🌸 Tylko brakujące Fragrantica (link + dane)", on_fragrantica)
+    if on_parfumo is not None:
+        menu.addAction("🟣 Tylko brakujące Parfumo (link + oceny)", on_parfumo)
     menu.addAction(
-        "💰 Uzupełnij tylko brakujące ceny PerfumeHub",
+        "💰 Tylko brakujące PerfumeHub (link + ceny)",
         on_perfumehub,
     )
     menu.addSeparator()
+    if on_fragrantica_autosync is not None:
+        menu.addAction(
+            "⚡ Auto-sync Fragrantica (przeglądarka)...",
+            on_fragrantica_autosync,
+        )
     menu.addAction(
         "⚡ Auto-sync ocen z Parfumo (przeglądarka)...",
         on_parfumo_autosync,

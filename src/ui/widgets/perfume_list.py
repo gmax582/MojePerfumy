@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid as _qt_is_valid
 
-from src.models import Perfume
+from src.models import Perfume, effective_offer_price_per_100ml
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets.colors import ensure_contrast_text_color, make_font, parse_css_color
 from src.ui.widgets.pixmap_cache import PixmapCache
@@ -108,7 +108,7 @@ class PerfumeCardDelegate(QStyledItemDelegate):
         self._pen_border_sel = QPen(QColor(p.accent), 1.6)
 
         self._ind_colors: dict[str, tuple[QColor, QColor]] = {}
-        for col_str in (p.accent, p.success, p.danger, p.blue, p.purple):
+        for col_str in (p.accent, p.success, p.warning, p.danger, p.blue, p.purple):
             c = QColor(col_str)
             self._ind_colors[col_str] = (c, QColor(c.red(), c.green(), c.blue(), 34))
 
@@ -147,13 +147,30 @@ class PerfumeCardDelegate(QStyledItemDelegate):
     def _compute_right_indicators(self, perfume: Perfume) -> tuple[list[tuple[str, str, int]], int]:
         p = self._palette
         raw: list[tuple[str, str]] = []
-        per100 = perfume.metrics.perfumehub_price_per_100ml
+        if perfume.metrics.parfumo_scent is not None:
+            votes_txt = self._votes_suffix(perfume.metrics.parfumo_scent_votes)
+            raw.append((f"Parfumo {perfume.metrics.parfumo_scent:.1f}{votes_txt}", p.purple))
+        per100 = effective_offer_price_per_100ml(perfume)
         if per100 is not None:
             raw.append((f"{per100:.0f} zł/100ml", p.blue))
+        if perfume.list_type == "owned" and perfume.remaining_pct is not None:
+            pct = max(0, min(100, int(perfume.remaining_pct)))
+            if pct == 0:
+                raw.append(("🫙 0%", p.danger))
+            elif pct <= 20:
+                raw.append((f"💧 {pct}%", p.warning))
+            else:
+                raw.append((f"💧 {pct}%", p.success))
         if perfume.user_notes.strip():
             raw.append(("Notatka", p.accent))
+        if perfume.user_tags and len(raw) < 4:
+            tag_lbl = f"#{perfume.user_tags[0][:10]}" if len(perfume.user_tags) == 1 else f"🏷 {len(perfume.user_tags)}"
+            raw.append((tag_lbl, p.purple))
         if perfume.primary_link:
-            raw.append(("Link ✓", p.success))
+            if len(raw) < 4:
+                raw.append(("Link ✓", p.success))
+        elif perfume.enrichment_status == "error":
+            raw.append(("Błąd", p.danger))
         elif perfume.enrichment_status == "not_found":
             raw.append(("Brak linku", p.danger))
 
@@ -187,12 +204,20 @@ class PerfumeCardDelegate(QStyledItemDelegate):
 
         x = int(card_rect.left()) + 12
         cy = int(card_rect.center().y())
-        x = self._paint_grip_dots(painter, x, cy, is_selected, is_hovered)
+        drag_enabled = False
+        if hasattr(self, "parent") and callable(self.parent):
+            par = self.parent()
+            if par is not None and hasattr(par, "dragEnabled"):
+                drag_enabled = bool(par.dragEnabled())
+        if drag_enabled:
+            x = self._paint_grip_dots(painter, x, cy, is_selected, is_hovered)
+        else:
+            x += 4
         if self.show_rank_badges:
             x = self._paint_rank_badge(painter, x, cy, rank_num)
         x = self._paint_thumbnail(painter, x, cy, perfume, sync_thumbnail=sync_thumbnail)
 
-        right_zone_w = 114
+        right_zone_w = 150
         content_right = int(card_rect.right()) - right_zone_w - 8
         content_w = max(80, content_right - x)
         title_y = int(card_rect.top()) + 10
@@ -420,6 +445,17 @@ class PerfumeCardDelegate(QStyledItemDelegate):
             painter.drawText(ar, Qt.AlignmentFlag.AlignCenter, accord.name)
             pill_x += aw + 5
 
+    @staticmethod
+    def _votes_suffix(votes: int) -> str:
+        """Zwięzły zapis liczby ocen, np. ' (12.3k)'; pusty gdy brak danych."""
+        if not votes or votes <= 0:
+            return ""
+        if votes >= 10000:
+            return f" ({votes / 1000:.0f}k)"
+        if votes >= 1000:
+            return f" ({votes / 1000:.1f}k)"
+        return f" ({votes})"
+
     def _paint_right_column(
         self,
         painter: QPainter,
@@ -445,13 +481,16 @@ class PerfumeCardDelegate(QStyledItemDelegate):
             painter.drawText(
                 QRectF(rx, title_y, right_zone_w - 10, 20),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"★ {perfume.metrics.fragrantica_rating:.2f}/5",
+                f"★ {perfume.metrics.fragrantica_rating:.2f}/5{self._votes_suffix(perfume.metrics.fragrantica_votes)}",
             )
 
         painter.setFont(self._meta_right_font)
         painter.setPen(self._c_text_muted)
         if perfume.user_rating > 0 and perfume.metrics.fragrantica_rating:
-            second_right = f"★ {perfume.metrics.fragrantica_rating:.2f} Fragr."
+            second_right = (
+                f"★ {perfume.metrics.fragrantica_rating:.2f} Fragr."
+                f"{self._votes_suffix(perfume.metrics.fragrantica_votes)}"
+            )
         elif perfume.metrics.parfumo_longevity is not None:
             second_right = f"Trwałość {perfume.metrics.parfumo_longevity:.1f}/10"
         elif perfume.metrics.longevity_score_5 is not None:
@@ -546,40 +585,43 @@ class DraggablePerfumeList(QListWidget):
         if self.count() > 0 or not self._empty_title:
             return
         painter = QPainter(self.viewport())
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        vp = self.viewport().rect().adjusted(28, 24, -28, -24)
-        if vp.width() < 80 or vp.height() < 80:
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            vp = self.viewport().rect().adjusted(28, 24, -28, -24)
+            if vp.width() < 80 or vp.height() < 80:
+                return
+
+            cy = vp.center().y()
+            title_rect = QRectF(vp.left(), cy - 36, vp.width(), 28)
+            sub_rect = QRectF(vp.left(), cy - 4, vp.width(), 56)
+
+            painter.setFont(self._empty_title_font)
+            painter.setPen(QColor(self._palette.text))
+            painter.drawText(title_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom, self._empty_title)
+
+            painter.setFont(self._empty_sub_font)
+            painter.setPen(QColor(self._palette.text_muted))
+            painter.drawText(
+                sub_rect,
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                self._empty_subtitle,
+            )
+        finally:
             painter.end()
-            return
-
-        cy = vp.center().y()
-        title_rect = QRectF(vp.left(), cy - 36, vp.width(), 28)
-        sub_rect = QRectF(vp.left(), cy - 4, vp.width(), 56)
-
-        painter.setFont(self._empty_title_font)
-        painter.setPen(QColor(self._palette.text))
-        painter.drawText(title_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom, self._empty_title)
-
-        painter.setFont(self._empty_sub_font)
-        painter.setPen(QColor(self._palette.text_muted))
-        painter.drawText(
-            sub_rect,
-            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
-            self._empty_subtitle,
-        )
-        painter.end()
 
     def load_perfumes(
         self,
         perfumes: list[Perfume],
         keep_selected_id: int | None = None,
         *,
+        keep_selected_ids: set[int] | None = None,
         emit_if_same_id: bool = True,
     ) -> None:
         prev_cur = self.current_perfume()
         prev_id = prev_cur.id if prev_cur else None
         prev_row = self.currentRow()
         prev_scroll = self.verticalScrollBar().value()
+        want_multi = {int(x) for x in keep_selected_ids} if keep_selected_ids else set()
 
         self.setUpdatesEnabled(False)
         self.blockSignals(True)
@@ -587,19 +629,32 @@ class DraggablePerfumeList(QListWidget):
             self.clear()
             self._row_by_id.clear()
             selected_row = -1
+            multi_rows: list[int] = []
             for idx, p in enumerate(perfumes):
-                item = QListWidgetItem()
+                item = QListWidgetItem(p.display_title)
                 item.setData(PERFUME_DATA_ROLE, p)
                 item.setData(RANK_INDEX_ROLE, p.rank_position + 1 if not self.dragEnabled() else idx + 1)
+                tip_parts = [p.display_title]
+                meta_tip = " · ".join(x for x in (p.brand, p.release_year, p.concentration, p.volume, p.item_kind) if x)
+                if meta_tip:
+                    tip_parts.append(meta_tip)
+                if p.enrichment_error:
+                    tip_parts.append(f"⚠ {p.enrichment_error}")
+                item.setToolTip("\n".join(tip_parts))
                 item.setSizeHint(QSize(0, PerfumeCardDelegate.CARD_HEIGHT))
                 self.addItem(item)
                 if p.id is not None:
-                    self._row_by_id[int(p.id)] = idx
+                    pid_int = int(p.id)
+                    self._row_by_id[pid_int] = idx
+                    if pid_int in want_multi:
+                        multi_rows.append(idx)
                 if keep_selected_id is not None and p.id == keep_selected_id:
                     selected_row = idx
 
             if selected_row >= 0:
                 target_row = selected_row
+            elif multi_rows:
+                target_row = multi_rows[0]
             elif self.count() > 0:
                 # Zachowaj sąsiedni wiersz po usunięciu (np. #25 -> #25/#24 zamiast skoku na #1)
                 target_row = min(prev_row, self.count() - 1) if prev_row >= 0 else 0
@@ -610,7 +665,11 @@ class DraggablePerfumeList(QListWidget):
 
             if target_row >= 0:
                 self.setCurrentRow(target_row)
-            restore_prev_scroll = keep_selected_id is None or new_id == prev_id
+            if multi_rows:
+                for r_idx in multi_rows:
+                    if (mi := self.item(r_idx)) is not None:
+                        mi.setSelected(True)
+            restore_prev_scroll = (keep_selected_id is None and not multi_rows) or new_id == prev_id or bool(multi_rows)
             if restore_prev_scroll:
                 sb = self.verticalScrollBar()
                 if prev_scroll > 0 and sb.maximum() > 0:
@@ -775,17 +834,19 @@ class DraggablePerfumeList(QListWidget):
         pix.setDevicePixelRatio(dpr)
         pix.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pix)
-        painter.setOpacity(0.90)
-        rank_num = int(item.data(RANK_INDEX_ROLE) or (self.row(item) + 1))
-        self._delegate.paint_card(
-            painter,
-            QRect(0, 0, logical_w, logical_h),
-            perfume,
-            rank_num,
-            QStyle.StateFlag.State_Selected,
-            sync_thumbnail=True,
-        )
-        painter.end()
+        try:
+            painter.setOpacity(0.90)
+            rank_num = int(item.data(RANK_INDEX_ROLE) or (self.row(item) + 1))
+            self._delegate.paint_card(
+                painter,
+                QRect(0, 0, logical_w, logical_h),
+                perfume,
+                rank_num,
+                QStyle.StateFlag.State_Selected,
+                sync_thumbnail=True,
+            )
+        finally:
+            painter.end()
 
         drag = QDrag(self)
         mime = self.model().mimeData(self.selectedIndexes())
@@ -795,6 +856,9 @@ class DraggablePerfumeList(QListWidget):
         drag.exec(Qt.DropAction.MoveAction)
 
     def dropEvent(self, event) -> None:
+        if event.source() is not self or not self.dragEnabled():
+            event.ignore()
+            return
         before_ids = self.ordered_perfume_ids()
         super().dropEvent(event)
         after_ids = self.ordered_perfume_ids()

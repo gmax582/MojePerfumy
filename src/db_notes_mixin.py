@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from src.db_schema import iter_chunks, row_to_note
 from src.models import VALID_NOTE_ENTRY_TYPES, PerfumeNoteEntry, parse_note_timestamp
@@ -37,9 +38,10 @@ class WearAnalyticsSummary:
 class NotesDatabaseMixin:
     """Metody CRUD oraz analityka noszenia i trwałości dla tabeli perfume_notes."""
 
-    _conn: sqlite3.Connection
+    if TYPE_CHECKING:
+        _conn: sqlite3.Connection
 
-    def _resolve_profile_id(self, profile_id: int | None = None) -> int: ...
+        def _resolve_profile_id(self, profile_id: int | None = None) -> int: ...
 
     def add_perfume_note(
         self,
@@ -185,10 +187,37 @@ class NotesDatabaseMixin:
         pid = self._resolve_profile_id(profile_id)
         since_clean = since_iso.strip()
         since_dt = parse_note_timestamp(since_clean) if since_clean else None
+        if since_clean and since_dt is None:
+            raise ValueError(f"Nieprawidłowy format daty since_iso: {since_iso!r}")
+        since_canon = (
+            since_dt is not None
+            and since_dt.tzinfo is None
+            and len(since_clean) in (10, 19)
+            and ("T" in since_clean[:11] or len(since_clean) == 10)
+        )
+        use_sql_since = False
+        if since_dt is not None and since_canon:
+            non_canon = self._conn.execute(
+                "SELECT 1 FROM perfume_notes WHERE profile_id = ? "
+                "AND (length(created_at) != 19 OR substr(created_at, 11, 1) != 'T') "
+                "LIMIT 1",
+                (pid,),
+            ).fetchone()
+            use_sql_since = non_canon is None
+        sql_since_key = since_dt.strftime("%Y-%m-%dT%H:%M:%S") if (use_sql_since and since_dt is not None) else ""
         counts: dict[int, int] = {}
         for chunk in iter_chunks(clean_ids):
             placeholders = ",".join("?" for _ in chunk)
-            if since_dt is not None:
+            if since_dt is not None and use_sql_since:
+                rows = self._conn.execute(
+                    f"SELECT perfume_id, COUNT(*) AS cnt FROM perfume_notes "
+                    f"WHERE profile_id = ? AND perfume_id IN ({placeholders}) AND created_at >= ? "
+                    f"GROUP BY perfume_id",
+                    (pid, *chunk, sql_since_key),
+                ).fetchall()
+                for r in rows:
+                    counts[int(r["perfume_id"])] = int(r["cnt"])
+            elif since_dt is not None:
                 rows = self._conn.execute(
                     f"SELECT perfume_id, created_at FROM perfume_notes "
                     f"WHERE profile_id = ? AND perfume_id IN ({placeholders})",
@@ -199,15 +228,6 @@ class NotesDatabaseMixin:
                     if row_dt is not None and row_dt >= since_dt:
                         p_key = int(r["perfume_id"])
                         counts[p_key] = counts.get(p_key, 0) + 1
-            elif since_clean:
-                rows = self._conn.execute(
-                    f"SELECT perfume_id, COUNT(*) AS cnt FROM perfume_notes "
-                    f"WHERE profile_id = ? AND perfume_id IN ({placeholders}) AND created_at >= ? "
-                    f"GROUP BY perfume_id",
-                    (pid, *chunk, since_clean),
-                ).fetchall()
-                for r in rows:
-                    counts[int(r["perfume_id"])] = int(r["cnt"])
             else:
                 rows = self._conn.execute(
                     f"SELECT perfume_id, COUNT(*) AS cnt FROM perfume_notes "

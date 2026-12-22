@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -33,7 +35,7 @@ from src.profile_compare import (
 from src.ui.profile_dialogs import prompt_pin_if_needed
 from src.ui.profile_widgets import ProfileAvatarWidget
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import escape_qt_mnemonic, plain_tooltip, set_plain_text_format
+from src.ui.widgets import copy_text_with_button_feedback, escape_qt_mnemonic, plain_tooltip, set_plain_text_format
 
 
 class ProfileCompareDialog(QDialog):
@@ -49,6 +51,7 @@ class ProfileCompareDialog(QDialog):
         *,
         initial_other_id: int | None = None,
         unlocked_profile_ids: set[int] | None = None,
+        on_add_to_wishlist: Callable[[Perfume], bool] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -56,6 +59,7 @@ class ProfileCompareDialog(QDialog):
         self._db = db
         self._my_profile = my_profile
         self._other_profiles = [p for p in other_profiles if p.id is not None]
+        self._on_add_wishlist_cb = on_add_to_wishlist
         self._palette = palette
         self._unlocked_ids: set[int] = set(unlocked_profile_ids or ())
         self._added_perfume_ids: set[int] = set()
@@ -161,22 +165,52 @@ class ProfileCompareDialog(QDialog):
         footer.addWidget(btn_close)
         root.addLayout(footer)
 
+    @staticmethod
+    def _build_search_haystack(*perfumes: Perfume) -> str:
+        parts: list[str] = []
+        for p in perfumes:
+            parts.append(p.display_title)
+            parts.append(p.brand)
+            parts.extend(a.name for a in p.accords)
+            parts.extend(p.notes.all_notes())
+            parts.extend(p.user_tags)
+        return " ".join(x for x in parts if x).casefold()
+
     def _apply_table_filter(self, raw_q: str = "") -> None:
         q = raw_q.strip().casefold()
-        for tbl in (
-            self.shared_table,
-            self.wishlist_overlap_table,
-            self.recommendations_table,
-            self.gifts_table,
-        ):
+        tbl_meta = (
+            (self.shared_table, self._shared_empty_lbl, "Brak wspólnych perfum w posiadanych kolekcjach."),
+            (self.wishlist_overlap_table, None, ""),
+            (self.recommendations_table, self._recs_empty_lbl, "Brak nowych propozycji do przetestowania z tej kolekcji."),
+            (self.gifts_table, self._gifts_empty_lbl, "Lista Życzeń tego profilu jest pusta."),
+        )
+        for tbl, empty_lbl, default_empty in tbl_meta:
+            visible_rows = 0
             for r in range(tbl.rowCount()):
                 if not q:
                     tbl.setRowHidden(r, False)
+                    visible_rows += 1
                     continue
+                it0 = tbl.item(r, 0)
+                hidden_hay = str(it0.data(Qt.ItemDataRole.UserRole + 2) or "") if it0 is not None else ""
                 row_txt = " ".join(
                     (tbl.item(r, c).text() if tbl.item(r, c) is not None else "") for c in range(tbl.columnCount())
                 ).casefold()
-                tbl.setRowHidden(r, q not in row_txt)
+                match = q in row_txt or q in hidden_hay
+                tbl.setRowHidden(r, not match)
+                if match:
+                    visible_rows += 1
+            if empty_lbl is not None:
+                if tbl.rowCount() == 0:
+                    empty_lbl.setText(default_empty)
+                    empty_lbl.show()
+                elif visible_rows == 0:
+                    empty_lbl.setText(f"Brak pozycji pasujących do filtra „{raw_q.strip()}”.")
+                    empty_lbl.show()
+                else:
+                    empty_lbl.hide()
+            if tbl is self.wishlist_overlap_table and hasattr(self, "_wl_overlap_box"):
+                self._wl_overlap_box.setVisible(tbl.rowCount() > 0 and visible_rows > 0)
 
     def _on_copy_summary(self) -> None:
         rep = self.current_report
@@ -190,13 +224,18 @@ class ProfileCompareDialog(QDialog):
         ]
         if rep.shared_accords:
             lines.append("Wspólne akordy: " + ", ".join(rep.shared_accords))
+        elif rep.shared_notes:
+            lines.append("Wspólne nuty: " + ", ".join(rep.shared_notes))
         if rep.recommendations_to_try:
             lines.append("\nTop 5 rekomendacji do przetestowania:")
             for idx, rec in enumerate(rep.recommendations_to_try[:5], start=1):
                 lines.append(f"  {idx}. {rec.perfume.display_title} ({rec.match_score}%)")
-        if cb := QApplication.clipboard():
-            cb.setText("\n".join(lines))
-            self._btn_copy_summary.setText("✓ Skopiowano")
+        copy_text_with_button_feedback(
+            self._btn_copy_summary,
+            "\n".join(lines),
+            feedback_text="✓ Skopiowano",
+            reset_text="📋 Kopiuj podsumowanie",
+        )
 
     def _build_locked_page(self) -> QWidget:
         page = QWidget()
@@ -348,7 +387,7 @@ class ProfileCompareDialog(QDialog):
         gift_top.addWidget(self._btn_copy_gifts)
         tgl.addLayout(gift_top)
 
-        self.gifts_table = self._make_table(["#", "Zapach", "Forma / Poj.", "Tier", "Status", "Link"])
+        self.gifts_table = self._make_table(["#", "Zapach", "Forma / Poj.", "Tier", "Cena / Ocena", "Status", "Akcje"])
         tgl.addWidget(self.gifts_table, 1)
         self._gifts_empty_lbl = QLabel("Lista Życzeń tego profilu jest pusta.")
         self._gifts_empty_lbl.setProperty("muted", True)
@@ -487,7 +526,9 @@ class ProfileCompareDialog(QDialog):
         other_pid = int(prof.id)
         report = self._report_cache.get(other_pid)
         if report is None:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            has_app = QApplication.instance() is not None
+            if has_app:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 report = compare_profiles(
                     self._my_profile,
@@ -499,7 +540,8 @@ class ProfileCompareDialog(QDialog):
                 )
                 self._report_cache[other_pid] = report
             finally:
-                QApplication.restoreOverrideCursor()
+                if has_app:
+                    QApplication.restoreOverrideCursor()
         self.current_report = report
         self._render_report(report)
         self._stack.setCurrentIndex(1)
@@ -521,6 +563,8 @@ class ProfileCompareDialog(QDialog):
 
         if report.shared_accords:
             self._shared_accords_lbl.setText("Wspólne DNA: " + " · ".join(report.shared_accords[:4]))
+        elif report.shared_notes:
+            self._shared_accords_lbl.setText("Wspólne nuty: " + " · ".join(report.shared_notes[:4]))
         else:
             self._shared_accords_lbl.setText("")
 
@@ -543,6 +587,8 @@ class ProfileCompareDialog(QDialog):
         self._render_shared_tab(report)
         self._render_recommendations_tab(report)
         self._render_gifts_tab(report)
+        if hasattr(self, "_table_filter_edit"):
+            self._apply_table_filter(self._table_filter_edit.text())
 
     def _render_shared_tab(self, report: ProfileComparisonReport) -> None:
         other_name = report.other_profile.name
@@ -554,13 +600,16 @@ class ProfileCompareDialog(QDialog):
             self._wl_overlap_hdr.setText(
                 f"💡 Masz na swojej Liście Życzeń ({len(overlaps)}), a {other_name} już to ma — możesz przetestować!"
             )
+            self.wishlist_overlap_table.setSortingEnabled(False)
             self.wishlist_overlap_table.setUpdatesEnabled(False)
             try:
                 self.wishlist_overlap_table.clearContents()
                 self.wishlist_overlap_table.setRowCount(0)
                 self.wishlist_overlap_table.setRowCount(len(overlaps))
                 for r, m in enumerate(overlaps):
-                    self.wishlist_overlap_table.setItem(r, 0, QTableWidgetItem(f"#{m.mine.rank_position + 1}"))
+                    it0 = QTableWidgetItem(f"#{m.mine.rank_position + 1}")
+                    it0.setData(Qt.ItemDataRole.UserRole + 2, self._build_search_haystack(m.mine, m.other))
+                    self.wishlist_overlap_table.setItem(r, 0, it0)
                     self.wishlist_overlap_table.setItem(r, 1, QTableWidgetItem(m.mine.display_title))
                     other_meta = " · ".join(x for x in (m.other.item_kind, m.other.volume) if x) or "w kolekcji"
                     self.wishlist_overlap_table.setItem(
@@ -570,6 +619,7 @@ class ProfileCompareDialog(QDialog):
                     self.wishlist_overlap_table.setItem(r, 3, QTableWidgetItem(rating_str))
             finally:
                 self.wishlist_overlap_table.setUpdatesEnabled(True)
+                self.wishlist_overlap_table.setSortingEnabled(True)
 
         # Główna tabela wspólnych perfum
         self.shared_table.setHorizontalHeaderLabels(
@@ -586,13 +636,16 @@ class ProfileCompareDialog(QDialog):
         shared = report.shared_owned
         self.shared_table.setVisible(bool(shared))
         self._shared_empty_lbl.setVisible(not shared)
+        self.shared_table.setSortingEnabled(False)
         self.shared_table.setUpdatesEnabled(False)
         try:
             self.shared_table.clearContents()
             self.shared_table.setRowCount(0)
             self.shared_table.setRowCount(len(shared))
             for r, m in enumerate(shared):
-                self.shared_table.setItem(r, 0, QTableWidgetItem(m.mine.display_title))
+                it0 = QTableWidgetItem(m.mine.display_title)
+                it0.setData(Qt.ItemDataRole.UserRole + 2, self._build_search_haystack(m.mine, m.other))
+                self.shared_table.setItem(r, 0, it0)
                 self.shared_table.setItem(r, 1, QTableWidgetItem(self._fmt_rank_rating(m.mine)))
                 self.shared_table.setItem(r, 2, QTableWidgetItem(self._fmt_rank_rating(m.other)))
                 tiers = f"{m.mine.tier or '—'} / {m.other.tier or '—'}"
@@ -601,6 +654,7 @@ class ProfileCompareDialog(QDialog):
                 self.shared_table.setItem(r, 3, t_item)
         finally:
             self.shared_table.setUpdatesEnabled(True)
+            self.shared_table.setSortingEnabled(True)
 
     def _render_recommendations_tab(self, report: ProfileComparisonReport) -> None:
         other_name = report.other_profile.name
@@ -622,6 +676,7 @@ class ProfileCompareDialog(QDialog):
                 p = rec.perfume
                 score_item = QTableWidgetItem(f"{rec.match_score}%" if rec.match_score > 0 else "—")
                 score_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                score_item.setData(Qt.ItemDataRole.UserRole + 2, self._build_search_haystack(p))
                 self.recommendations_table.setItem(r, 0, score_item)
 
                 self.recommendations_table.setItem(r, 1, QTableWidgetItem(p.display_title))
@@ -686,6 +741,7 @@ class ProfileCompareDialog(QDialog):
                 p = idea.perfume
                 rank_item = QTableWidgetItem(f"#{r + 1}")
                 rank_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                rank_item.setData(Qt.ItemDataRole.UserRole + 2, self._build_search_haystack(p))
                 self.gifts_table.setItem(r, 0, rank_item)
                 self.gifts_table.setItem(r, 1, QTableWidgetItem(p.display_title))
 
@@ -696,18 +752,45 @@ class ProfileCompareDialog(QDialog):
                 tier_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.gifts_table.setItem(r, 3, tier_item)
 
-                status_txt = "✓ Masz w kolekcji" if idea.i_own_it else "Nie masz jeszcze"
-                self.gifts_table.setItem(r, 4, QTableWidgetItem(status_txt))
+                pr_txt = p.price or (f"~{p.metrics.perfumehub_best_per_100ml:.0f} zł/100" if p.metrics.perfumehub_best_per_100ml else "")
+                rt_txt = self._fmt_rating_tier(p).replace(f"Tier {p.tier}", "").strip(" ·")
+                pr_rt = " · ".join(x for x in (pr_txt, rt_txt) if x) or "—"
+                self.gifts_table.setItem(r, 4, QTableWidgetItem(pr_rt))
 
+                status_txt = "✓ Masz w kolekcji" if idea.i_own_it else "Nie masz jeszcze"
+                self.gifts_table.setItem(r, 5, QTableWidgetItem(status_txt))
+
+                act_holder = QWidget()
+                act_holder.setObjectName("GiftActHolder")
+                act_holder.setStyleSheet("#GiftActHolder { background: transparent; }")
+                gl = QHBoxLayout(act_holder)
+                gl.setContentsMargins(4, 2, 4, 2)
+                gl.setSpacing(4)
+                already_added = (
+                    idea.i_own_it
+                    or getattr(idea, "already_on_my_wishlist", False)
+                    or (p.id is not None and int(p.id) in self._added_perfume_ids)
+                )
+                btn_wl = QPushButton("✓" if already_added else "⭐")
+                btn_wl.setProperty("variant", "icon")
+                btn_wl.setFixedSize(28, 26)
+                btn_wl.setEnabled(not already_added)
+                btn_wl.setToolTip(
+                    "Już w Twojej kolekcji lub na Liście Życzeń"
+                    if already_added
+                    else "Skopiuj ten pomysł na swoją Listę Życzeń"
+                )
+                btn_wl.clicked.connect(lambda _=False, perf=p, btn=btn_wl: self._on_add_to_wishlist(perf, btn))
+                gl.addWidget(btn_wl)
                 if p.primary_link:
-                    btn_open = QPushButton("↗ Otwórz")
-                    btn_open.setStyleSheet("padding: 2px 8px; font-size: 11.5px;")
+                    btn_open = QPushButton("↗")
+                    btn_open.setProperty("variant", "icon")
+                    btn_open.setFixedSize(28, 26)
                     btn_open.setToolTip(plain_tooltip(p.primary_link))
                     btn_open.clicked.connect(lambda _=False, url=p.primary_link: open_external_url(url))
-                    self.gifts_table.setCellWidget(r, 5, btn_open)
-                else:
-                    self.gifts_table.setItem(r, 5, QTableWidgetItem("—"))
-                self.gifts_table.setRowHeight(r, 34)
+                    gl.addWidget(btn_open)
+                self.gifts_table.setCellWidget(r, 6, act_holder)
+                self.gifts_table.setRowHeight(r, 36)
         finally:
             self.gifts_table.setUpdatesEnabled(True)
 
@@ -715,6 +798,22 @@ class ProfileCompareDialog(QDialog):
     # Akcje przycisków
     # ------------------------------------------------------------------
     def _on_add_to_wishlist(self, perfume: Perfume, button: QPushButton) -> None:
+        if self._on_add_wishlist_cb is not None:
+            added = bool(self._on_add_wishlist_cb(perfume))
+            if not added:
+                button.setText("ℹ Jest" if button.width() <= 40 else "ℹ Już na Życzeniach")
+                button.setEnabled(False)
+                self._status_lbl.setText(f"ℹ „{perfume.display_title}” znajduje się już na Twojej Liście Życzeń.")
+                return
+            if perfume.id is not None:
+                self._added_perfume_ids.add(int(perfume.id))
+            button.setText("✓" if button.width() <= 40 else "✓ Na Życzeniach")
+            button.setEnabled(False)
+            if self.current_report is not None and self.current_report.other_profile.id is not None:
+                other_pid = int(self.current_report.other_profile.id)
+                self._report_cache.pop(other_pid, None)
+            self._status_lbl.setText(f"✓ Dodano „{perfume.display_title}” na Twoją Listę Życzeń.")
+            return
         if perfume.id is not None:
             self._added_perfume_ids.add(int(perfume.id))
         button.setText("✓ Dodano")
@@ -733,10 +832,17 @@ class ProfileCompareDialog(QDialog):
         if cb is None:
             self._status_lbl.setText("⚠ Schowek systemowy jest niedostępny.")
             return
-        cb.setText(text)
-        self._status_lbl.setText(
-            f"📋 Skopiowano listę prezentową ({len(self.current_report.other_wishlist_gifts)} pozycji) do schowka."
-        )
+        if copy_text_with_button_feedback(
+            self._btn_copy_gifts,
+            text,
+            feedback_text="✓ Skopiowano listę",
+            reset_text="📋 Kopiuj listę prezentową",
+        ):
+            self._status_lbl.setText(
+                f"📋 Skopiowano listę prezentową ({len(self.current_report.other_wishlist_gifts)} pozycji) do schowka."
+            )
+        else:
+            self._status_lbl.setText("⚠ Nie udało się skopiować listy do schowka.")
 
     @staticmethod
     def _fmt_rank_rating(p: Perfume) -> str:

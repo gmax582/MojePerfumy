@@ -53,7 +53,7 @@ def _query_scento_matches_ex(http: HttpClient, query: str) -> tuple[list[dict], 
         headers=DEFAULT_HEADERS,
     )
     if not res.ok:
-        return [], res.blocked_reason, res.error
+        return [], ("" if res.cancelled is True else res.blocked_reason), ("" if res.cancelled is True else res.error)
     try:
         payload = json.loads(res.text)
     except (json.JSONDecodeError, TypeError):
@@ -93,7 +93,11 @@ def _fetch_scento_detail_by_slug(
         headers=DEFAULT_HEADERS,
     )
     if not det_res.ok:
-        return None, det_res.blocked_reason, det_res.error
+        return (
+            None,
+            ("" if det_res.cancelled is True else det_res.blocked_reason),
+            ("" if det_res.cancelled is True else det_res.error),
+        )
     try:
         det = json.loads(det_res.text)
     except (json.JSONDecodeError, TypeError):
@@ -180,7 +184,11 @@ def fetch_scento_ex(
     last_error = ""
 
     for q in queries_to_try:
+        if getattr(http, "is_cancelled", False) is True:
+            return None, "", ""
         matches, blocked, err = _query_scento_matches_ex(http, q)
+        if getattr(http, "is_cancelled", False) is True:
+            return None, "", ""
         if blocked or err:
             last_blocked = blocked
             last_error = err

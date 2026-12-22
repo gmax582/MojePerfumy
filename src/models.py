@@ -14,6 +14,14 @@ from src.url_utils import css_color_to_hex, is_safe_http_url
 VALID_TIERS: tuple[str, ...] = ("S", "A", "B", "C", "D")
 VALID_LIST_TYPES: tuple[str, ...] = ("owned", "wishlist", "shop")
 ITEM_KINDS: tuple[str, ...] = ("", "Flakon", "Odlewka", "Próbka", "Tester", "Miniatura", "Zestaw")
+REMAINING_PCT_PRESETS: tuple[tuple[int, str], ...] = (
+    (100, "100% — Pełny"),
+    (75, "75%"),
+    (50, "50% — Połowa"),
+    (25, "25%"),
+    (10, "10% — Końcówka"),
+    (0, "0% — Pusty"),
+)
 QUICK_TAGS: tuple[str, ...] = (
     "Na co dzień",
     "Wieczór",
@@ -104,7 +112,7 @@ def _safe_float(value: Any, default: float | None = None) -> float | None:
         return default
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return num if math.isfinite(num) else default
 
@@ -148,15 +156,15 @@ def _safe_color_str(value: Any, default: str) -> str:
     return css_color_to_hex(value, default)
 
 
-def _safe_str_list(value: Any, *, dedup_ci: bool = False) -> list[str]:
+def _safe_str_list(value: Any, *, dedup_ci: bool = False, max_items: int = 200, max_item_len: int = 240) -> list[str]:
     if not isinstance(value, list):
         return []
     out: list[str] = []
     seen: set[str] = set()
     for x in value:
-        if x is None:
+        if x is None or isinstance(x, (dict, list, tuple, set)):
             continue
-        s = str(x).strip()
+        s = str(x).strip()[:max_item_len]
         if not s:
             continue
         if dedup_ci:
@@ -165,17 +173,21 @@ def _safe_str_list(value: Any, *, dedup_ci: bool = False) -> list[str]:
                 continue
             seen.add(k)
         out.append(s)
+        if len(out) >= max_items:
+            break
     return out
 
 
-def _safe_float_dict(value: Any, *, lo: float = 0.0, hi: float = 100.0) -> dict[str, float]:
+def _safe_float_dict(value: Any, *, lo: float = 0.0, hi: float = 100.0, max_items: int = 16) -> dict[str, float]:
     if not isinstance(value, dict):
         return {}
     out: dict[str, float] = {}
     for k, v in value.items():
+        if len(out) >= max_items:
+            break
         fv = _safe_float(v)
         if fv is not None:
-            out[str(k)] = max(lo, min(hi, fv))
+            out[str(k)[:64]] = max(lo, min(hi, fv))
     return out
 
 
@@ -317,6 +329,43 @@ class PerformanceMetrics:
             return round(self.longevity_score_5 * 2.0, 2)
         return None
 
+    def effective_sillage_10(self) -> float | None:
+        """Zwraca projekcję znormalizowaną do skali 0-10 (Parfumo lub fallback z Fragrantica)."""
+        if self.parfumo_sillage is not None:
+            return self.parfumo_sillage
+        if self.sillage_score_5 is not None:
+            return round(self.sillage_score_5 * 2.0, 2)
+        return None
+
+    def smart_community_score(self) -> float | None:
+        """Złożona ocena społeczności w skali 0-10: 45% Fragrantica + 45% Parfumo + 10% trwałość.
+
+        Stosuje wygładzanie bayesowskie po liczbie głosów (m=25, prior=7.5), aby pojedyncze
+        skrajne głosy nie wyprzedzały dobrze ocenianych klasyków z setkami głosów.
+        """
+        prior = 7.5
+        smooth_m = 25.0
+
+        def _smooth(score_10: float, votes: int) -> float:
+            if votes <= 0:
+                return score_10
+            return (votes * score_10 + smooth_m * prior) / (votes + smooth_m)
+
+        components: list[tuple[float, float]] = []
+        if self.fragrantica_rating is not None and self.fragrantica_rating > 0:
+            components.append((0.45, _smooth(self.fragrantica_rating * 2.0, self.fragrantica_votes)))
+        if self.parfumo_scent is not None and self.parfumo_scent > 0:
+            components.append((0.45, _smooth(self.parfumo_scent, self.parfumo_scent_votes)))
+        if not components:
+            return None
+
+        longevity = self.effective_longevity_10()
+        if longevity is not None and longevity > 0:
+            components.append((0.10, longevity))
+
+        total_w = sum(w for w, _ in components)
+        return sum(w * s for w, s in components) / total_w
+
     def has_manual_parfumo_data(self) -> bool:
         return any(getattr(self, attr) is not None for attr in PARFUMO_MANUAL_METRIC_ATTRS)
 
@@ -426,6 +475,8 @@ class Shop:
     created_at: str = ""
     updated_at: str = ""
     item_count: int = 0
+    shipping_cost_pln: float = 0.0
+    free_shipping_threshold_pln: float | None = None
 
 
 @dataclass
@@ -507,6 +558,20 @@ class Perfume:
         self.metrics.perfumehub_offer_count = 0
         self.metrics.perfumehub_variant_label = ""
         self.metrics.perfumehub_variants = []
+
+    def clear_parfumo_fields(self) -> None:
+        """Czyści dane i metryki Parfumo przy zmianie zapachu lub usunięciu linku."""
+        self.parfumo_url = ""
+        self.metrics.parfumo_scent = None
+        self.metrics.parfumo_scent_votes = 0
+        self.metrics.parfumo_longevity = None
+        self.metrics.parfumo_longevity_votes = 0
+        self.metrics.parfumo_sillage = None
+        self.metrics.parfumo_sillage_votes = 0
+        self.metrics.parfumo_bottle = None
+        self.metrics.parfumo_value = None
+        self.metrics.parfumo_masculine = None
+        self.metrics.parfumo_modern = None
 
     def clear_fragrantica_fields(self) -> None:
         """Czyści zewnętrzne pola specyfikacji przed zmianą linku Fragrantica na inny zapach."""
@@ -602,7 +667,7 @@ class Perfume:
 
         raw_accords = data.get("accords")
         parsed_accords = (
-            [Accord.from_dict(a) for a in raw_accords if isinstance(a, dict)]
+            [Accord.from_dict(a) for a in raw_accords[:100] if isinstance(a, dict)]
             if isinstance(raw_accords, list)
             else []
         )
@@ -629,10 +694,8 @@ class Perfume:
             except ValueError:
                 raw_shop_name = sanitize_shop_name_fallback(raw_shop_name)
 
-        raw_rem = data.get("remaining_pct")
-        rem_pct: int | None = None
-        if isinstance(raw_rem, (int, float)) and not isinstance(raw_rem, bool) and math.isfinite(raw_rem):
-            rem_pct = max(0, min(100, round(float(raw_rem))))
+        raw_rem = _safe_float(data.get("remaining_pct"))
+        rem_pct: int | None = max(0, min(100, round(raw_rem))) if raw_rem is not None else None
 
         return cls(
             name=str(data.get("name", "") or "").strip(),
@@ -749,6 +812,15 @@ def parse_note_timestamp(iso_str: str) -> datetime | None:
     return dt
 
 
+def days_since_date(iso_ts: str, now_dt: datetime) -> int | None:
+    """Zwraca liczbę dni kalendarzowych od timestampu ISO-8601 do now_dt (minimum 0 lub None)."""
+    dt = parse_note_timestamp(iso_ts)
+    if dt is None:
+        return None
+    now_local = now_dt.astimezone().replace(tzinfo=None) if now_dt.tzinfo is not None else now_dt
+    return max(0, (now_local.date() - dt.date()).days)
+
+
 def format_elapsed_duration(start_iso: str, end_iso: str) -> str:
     """Zwraca czytelny czas od aplikacji (np. '+0h 00m', '+2h 15m'); pusty napis dla różnicy < 0 lub > 24h."""
     dt_start = parse_note_timestamp(start_iso)
@@ -827,7 +899,7 @@ _PRICE_NUM_BODY = (
     r"(?<![\d.,-])("
     r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?"
     r"|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?"
-    r"|[1-9]\d?(?:[\s\xa0]\d{3})+(?:[.,]\d{1,2})?"
+    r"|[1-9]\d{0,2}(?:[\s\xa0]\d{3})+(?:[.,]\d{1,2})?"
     r"|\d+(?:[.,]\d{1,2})?"
     r")(?![\d]|[.,]\d)"
 )

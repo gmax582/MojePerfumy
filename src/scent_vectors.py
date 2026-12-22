@@ -24,7 +24,7 @@ def build_accord_vector(
         if not key:
             continue
         raw_val = float(acc.percentage) if acc.percentage is not None else default_pct
-        if raw_val <= 0.0 and default_pct > 0.0:
+        if not math.isfinite(raw_val) or (raw_val <= 0.0 and default_pct > 0.0):
             raw_val = default_pct
         val = max(min_pct, raw_val)
         if scale_100:
@@ -71,7 +71,7 @@ def cosine_similarity(
         return 0.0
     na = norm_a if norm_a is not None else vector_norm(va)
     nb = norm_b if norm_b is not None else vector_norm(vb)
-    return (dot / (na * nb)) if (na > 0.0 and nb > 0.0) else 0.0
+    return max(0.0, min(1.0, dot / (na * nb))) if (na > 0.0 and nb > 0.0) else 0.0
 
 
 def jaccard_similarity(sa: set[str], sb: set[str]) -> float:
@@ -81,4 +81,4 @@ def jaccard_similarity(sa: set[str], sb: set[str]) -> float:
     inter = len(sa & sb)
     if inter == 0:
         return 0.0
-    return inter / len(sa | sb)
+    return inter / (len(sa) + len(sb) - inter)

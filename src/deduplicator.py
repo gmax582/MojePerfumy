@@ -20,6 +20,13 @@ from functools import lru_cache
 
 from src.models import CleanedPerfumeEntry, DuplicateMatch, Perfume
 from src.name_cleaner import parse_perfume_list
+from src.text_utils import CONCENTRATION_RE_EDC as _CONC_EDC_RE
+from src.text_utils import CONCENTRATION_RE_EDP as _CONC_EDP_RE
+from src.text_utils import CONCENTRATION_RE_EDT as _CONC_EDT_RE
+from src.text_utils import CONCENTRATION_RE_ELIXIR as _CONC_ELIXIR_RE
+from src.text_utils import CONCENTRATION_RE_EXTRAIT as _CONC_EXTRAIT_RE
+from src.text_utils import CONCENTRATION_RE_LE_PARFUM as _CONC_LE_PARFUM_RE
+from src.text_utils import CONCENTRATION_RE_PARFUM as _CONC_PARFUM_RE
 from src.text_utils import strip_diacritics
 
 # Popularne aliasy i skróty marek / kultowych nazw perfum
@@ -59,19 +66,13 @@ _ICONIC_BRAND_MAPPINGS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]")
 _WS_RE = re.compile(r"\s+")
-_CONC_EXTRAIT_RE = re.compile(r"\b(?:extrait(?:\s+de\s+parfum)?|ekstrakt\s+perfum)\b")
-_CONC_ELIXIR_RE = re.compile(r"\belixir\b")
-_CONC_LE_PARFUM_RE = re.compile(r"\b(?:le\s+parfum|pure\s+parfum)\b")
-_CONC_EDP_RE = re.compile(r"\beau\s+de\s+parfum\b|\bwoda\s+perfumowana\b|\bedp\b")
-_CONC_EDT_RE = re.compile(r"\beau\s+de\s+toilette\b|\bwoda\s+toaletowa\b|\bedt\b")
-_CONC_EDC_RE = re.compile(r"\beau\s+de\s+cologne\b|\bwoda\s+kolonska\b|\bedc\b")
+_PURE_PARFUM_RE = re.compile(r"\bpure\s+parfum\b")
 _CONC_AUX_RE = re.compile(
     r"\beau\s+de\s+parfum\b|\bwoda\s+perfumowana\b"
     r"|\beau\s+de\s+toilette\b|\bwoda\s+toaletowa\b"
     r"|\beau\s+de\s+cologne\b|\bwoda\s+kolonska\b"
     r"|\bedp\b|\bedt\b|\bedc\b"
 )
-_CONC_PARFUM_RE = re.compile(r"\bparfum\b")
 
 # Słowa wypełniające (często dopisywane lub pomijane przez sklepy/Fragrantica).
 # Celowo NIE umieszczamy tu nazw miast (paris, london, new, york), aby chronić zapachy takie jak
@@ -150,7 +151,7 @@ _STRONG_FLANKER_TOKENS = frozenset(
         "prive",
         "privee",
         "reserve",
-        "privet",
+        "private",
         "royal",
         "royale",
         "platinum",
@@ -266,7 +267,7 @@ def _extract_signature_cached(text: str) -> tuple[tuple[str, ...], str, frozense
     elif _CONC_LE_PARFUM_RE.search(norm):
         conc = "parfum"
         # Normalizuj 'pure parfum' -> 'parfum', zachowując 'le parfum' (rozróżnia flankery typu Le Male Le Parfum)
-        norm = re.sub(r"\bpure\s+parfum\b", "parfum", norm)
+        norm = _PURE_PARFUM_RE.sub("parfum", norm)
         norm = _CONC_AUX_RE.sub(" ", norm)
     elif _CONC_EDP_RE.search(norm):
         conc = "edp"
@@ -492,9 +493,10 @@ def candidate_names_for_perfume(perfume: Perfume) -> list[str]:
     names: list[str] = []
     if name:
         q_name = _qualify_with_concentration(name, conc)
-        names.append(q_name)
         if brand and not _brand_present_in_title(brand, q_name):
             names.append(f"{brand} {q_name}".strip())
+        else:
+            names.append(q_name)
     if official:
         q_off = _qualify_with_concentration(official, conc)
         if brand and not _brand_present_in_title(brand, q_off):

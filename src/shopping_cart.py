@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from src.models import Perfume, parse_price_pln, parse_volume_ml
 from src.similarity_checker import CollectionSimilarityIndex
+from src.text_utils import normalize_key, pl_plural
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,7 @@ class CartLine:
     per_100ml: float | None
     cheaper_shop_hint: str = ""
     similar_owned_hint: str = ""
+    price_source: str = ""  # "own" | "perfumehub" | ""
 
 
 @dataclass(frozen=True)
@@ -33,29 +35,57 @@ class CartSummary:
     avg_per_100ml: float | None = None
     budget_pln: float | None = None
     over_budget_pln: float = 0.0
+    extra_cost_pln: float = 0.0
 
 
-def _resolve_offer_pricing(p: Perfume) -> tuple[float | None, float | None, float | None]:
-    """Zwraca spójną trójkę (price_pln, volume_ml, per_100ml) zawsze z tego samego źródła (własna oferta vs PerfumeHub)."""
+def _is_decant_item(p: Perfume) -> bool:
+    return p.item_kind in ("Odlewka", "Próbka", "Miniatura")
+
+
+def _resolve_offer_pricing_with_source(p: Perfume) -> tuple[float | None, float | None, float | None, str]:
+    """Zwraca spójną czwórkę (price_pln, volume_ml, per_100ml, source) z jednego źródła."""
     own_price = parse_price_pln(p.price)
     own_vol = parse_volume_ml(p.volume)
     if own_price is not None and own_price > 0:
         per100 = round((own_price / own_vol) * 100.0, 2) if (own_vol is not None and own_vol > 0) else None
-        return own_price, own_vol, per100
+        return own_price, own_vol, per100, "own"
 
     m = p.metrics
     ph_price = m.perfumehub_price_pln
+    is_decant = _is_decant_item(p)
     if ph_price is not None and ph_price > 0:
         ph_vol = float(m.perfumehub_volume_ml) if (m.perfumehub_volume_ml is not None and m.perfumehub_volume_ml > 0) else None
+        if own_vol is not None and own_vol > 0 and ph_vol is not None and ph_vol > 0 and is_decant:
+            scaled_price = float(ph_price) * (own_vol / ph_vol)
+            per100 = round((float(ph_price) / ph_vol) * 100.0, 2)
+            return round(scaled_price, 2), own_vol, per100, "perfumehub"
+        if is_decant and (own_vol is None or ph_vol is None):
+            return None, own_vol, None, ""
+        # Dla pełnego flakonu nie zwracaj ceny małej odlewki PH (< 15 ml)
+        if not is_decant and ph_vol is not None and ph_vol < 15.0:
+            ph_best = m.perfumehub_best_per_100ml or m.perfumehub_price_per_100ml
+            if ph_best is not None and ph_best > 0 and own_vol is not None and own_vol >= 15.0:
+                return round(float(ph_best) * (own_vol / 100.0), 2), own_vol, round(float(ph_best), 2), "perfumehub"
+            return None, own_vol, None, ""
         if m.perfumehub_price_per_100ml is not None and m.perfumehub_price_per_100ml > 0:
             per100 = round(float(m.perfumehub_price_per_100ml), 2)
         elif ph_vol is not None:
             per100 = round((float(ph_price) / ph_vol) * 100.0, 2)
         else:
             per100 = None
-        return float(ph_price), ph_vol, per100
+        # Przeskaluj cenę PH do podanej pojemności pełnego flakonu, gdy różni się od wariantu PH
+        if not is_decant and own_vol is not None and own_vol >= 15.0 and ph_vol is not None and abs(own_vol - ph_vol) > 0.5:
+            scaled_bottle = round((float(ph_price) / ph_vol) * own_vol, 2)
+            return scaled_bottle, own_vol, per100, "perfumehub"
+        return float(ph_price), ph_vol, per100, "perfumehub"
 
-    return None, own_vol, None
+    return None, own_vol, None, ""
+
+
+def _resolve_offer_pricing(p: Perfume) -> tuple[float | None, float | None, float | None]:
+    """Zwraca spójną trójkę (price_pln, volume_ml, per_100ml) zawsze z tego samego źródła (własna oferta vs PerfumeHub)."""
+    pr, vol, per100, _src = _resolve_offer_pricing_with_source(p)
+    return pr, vol, per100
 
 
 def build_cart_summary(
@@ -64,22 +94,26 @@ def build_cart_summary(
     owned_perfumes: Sequence[Perfume] = (),
     all_shop_perfumes: Sequence[Perfume] = (),
     budget_pln: float | None = None,
+    extra_cost_pln: float = 0.0,
 ) -> CartSummary:
     """Buduje podsumowanie koszyka wraz z alertami o tańszym sklepie i duplikatach DNA w kolekcji."""
     sim_idx = CollectionSimilarityIndex(owned_perfumes) if owned_perfumes else None
 
-    # Indeks najtańszej oferty per znormalizowana nazwa w innych sklepach
-    cheapest_by_name: dict[str, tuple[float, str]] = {}
+    # Indeks najtańszej oferty per (znormalizowana nazwa, typ: odlewka vs flakon) w innych sklepach
+    # Preferuje realne wpisane ceny ("own") zamiast fallbacku PerfumeHub
+    cheapest_by_key: dict[tuple[str, bool], tuple[float, str, int | None, str]] = {}
     for sp in all_shop_perfumes:
-        _pr, _vol, per100 = _resolve_offer_pricing(sp)
-        if per100 is None or per100 <= 0:
+        if not (sp.shop_name or "").strip():
             continue
-        key = sp.display_title.strip().casefold()
-        if not key:
+        _pr, _vol, per100, src = _resolve_offer_pricing_with_source(sp)
+        if per100 is None or per100 <= 0 or src != "own":
             continue
-        prev = cheapest_by_name.get(key)
+        key = (normalize_key(sp.display_title), _is_decant_item(sp))
+        if not key[0]:
+            continue
+        prev = cheapest_by_key.get(key)
         if prev is None or per100 < prev[0]:
-            cheapest_by_name[key] = (per100, sp.shop_name or "Inny sklep")
+            cheapest_by_key[key] = (per100, sp.shop_name.strip(), sp.id, src)
 
     lines: list[CartLine] = []
     total_pln = 0.0
@@ -90,7 +124,7 @@ def build_cart_summary(
     unpriced_count = 0
 
     for p in selected:
-        pr, vol, per100 = _resolve_offer_pricing(p)
+        pr, vol, per100, src = _resolve_offer_pricing_with_source(p)
         if pr is not None:
             total_pln += pr
             priced_count += 1
@@ -104,8 +138,13 @@ def build_cart_summary(
 
         cheaper_hint = ""
         if per100 is not None:
-            best = cheapest_by_name.get(p.display_title.strip().casefold())
-            if best is not None and best[0] + 1.0 < per100 and best[1] != (p.shop_name or ""):
+            best = cheapest_by_key.get((normalize_key(p.display_title), _is_decant_item(p)))
+            if (
+                best is not None
+                and best[0] + 1.0 < per100
+                and normalize_key(best[1]) != normalize_key(p.shop_name or "")
+                and not (p.id is not None and best[2] == p.id)
+            ):
                 cheaper_hint = f"Taniej w „{best[1]}” ({best[0]:.0f} zł/100ml)"
 
         sim_hint = ""
@@ -123,20 +162,24 @@ def build_cart_summary(
                 per_100ml=per100,
                 cheaper_shop_hint=cheaper_hint,
                 similar_owned_hint=sim_hint,
+                price_source=src,
             )
         )
 
+    extra = max(0.0, round(float(extra_cost_pln or 0.0), 2))
+    grand_total = round(total_pln + extra, 2)
     avg_per_100 = round((paired_pln / paired_ml) * 100.0, 2) if (paired_pln > 0 and paired_ml > 0) else None
-    over_budget = max(0.0, round(total_pln - budget_pln, 2)) if (budget_pln is not None and budget_pln > 0) else 0.0
+    over_budget = max(0.0, round(grand_total - budget_pln, 2)) if (budget_pln is not None and budget_pln > 0) else 0.0
     return CartSummary(
         lines=lines,
-        total_pln=round(total_pln, 2),
+        total_pln=grand_total,
         total_ml=round(total_ml, 1),
         priced_count=priced_count,
         unpriced_count=unpriced_count,
         avg_per_100ml=avg_per_100,
         budget_pln=budget_pln,
         over_budget_pln=over_budget,
+        extra_cost_pln=extra,
     )
 
 
@@ -166,9 +209,16 @@ def auto_fill_cart_for_budget(
 
     scored.sort(key=lambda item: item[0])
     chosen: list[Perfume] = []
+    seen_identities: set[tuple[str, str]] = set()
     spent = 0.0
     for _key, pr, p in scored:
+        from src.collection_filter import normalize_search_text  # noqa: PLC0415
+
+        ident = (normalize_search_text(p.display_title), normalize_search_text(p.item_kind))
+        if ident in seen_identities:
+            continue
         if spent + pr <= budget_pln + 1e-6:
+            seen_identities.add(ident)
             chosen.append(p)
             spent += pr
     return chosen
@@ -181,11 +231,19 @@ def format_order_text(summary: CartSummary) -> str:
     out: list[str] = []
     for idx, line in enumerate(summary.lines, start=1):
         p = line.perfume
-        vol_part = f" ({p.volume.strip()})" if p.volume.strip() else ""
+        vol_txt = f"{line.volume_ml:g} ml" if (line.volume_ml is not None and line.volume_ml > 0) else p.volume.strip()
+        vol_part = f" ({vol_txt})" if vol_txt else ""
         pr_part = f" — {line.price_pln:.2f} zł" if line.price_pln is not None else ""
         shop_part = f" [{p.shop_name}]" if p.shop_name else ""
         out.append(f"{idx}. {p.display_title}{vol_part}{pr_part}{shop_part}")
     out.append("")
     ml_txt = f" · łącznie {summary.total_ml:g} ml" if summary.total_ml > 0 else ""
-    out.append(f"Razem: {summary.total_pln:.2f} zł ({len(summary.lines)} poz.{ml_txt})")
+    unpriced_txt = (
+        f" · bez ceny: {summary.unpriced_count} {pl_plural(summary.unpriced_count, 'pozycja', 'pozycje', 'pozycji')}"
+        if summary.unpriced_count > 0
+        else ""
+    )
+    if summary.extra_cost_pln > 0:
+        out.append(f"+ Wysyłka / szkło: {summary.extra_cost_pln:.2f} zł")
+    out.append(f"Razem: {summary.total_pln:.2f} zł ({len(summary.lines)} poz.{ml_txt}{unpriced_txt})")
     return "\n".join(out)

@@ -6,6 +6,7 @@ import copy
 import queue
 import threading
 from collections import Counter, OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, QThread, Signal
@@ -37,6 +38,7 @@ class EnrichmentJob:
     manual_perfumehub_url: str | None = None
     force_search: bool = False
     perfumehub_only: bool = False
+    only_source: str | None = None
     skip_existing_sources: bool = False
     generation: int = 0
     revision: int = 0
@@ -164,6 +166,7 @@ class EnrichmentWorker(QThread):
         *,
         force_search: bool = False,
         perfumehub_only: bool = False,
+        only_source: str | None = None,
         skip_existing_sources: bool = False,
     ) -> list[int]:
         """Dodaje wiele perfum do kolejki, pomijając ID już oczekujące lub przetwarzane. Zwraca dodane ID."""
@@ -173,7 +176,6 @@ class EnrichmentWorker(QThread):
         added_ids: list[int] = []
         with self._lock:
             gen = self._generation
-            gen_ev = self._gen_event
             added_jobs = 0
             for p_copy, urls_snap in prepared:
                 pid = int(p_copy.id) if p_copy.id is not None else None
@@ -188,17 +190,19 @@ class EnrichmentWorker(QThread):
                     rev = self._item_revision.get(pid, 0) + 1
                     self._item_revision[pid] = rev
                     added_ids.append(pid)
+                # Osobny cancel_event na każde zadanie — ręczne odświeżenie jednego elementu nie zatruwa całej paczki!
                 self._queue.put(
                     EnrichmentJob(
                         perfume=p_copy,
                         profile_id=int(p_copy.profile_id),
                         force_search=force_search,
                         perfumehub_only=perfumehub_only,
+                        only_source=only_source,
                         skip_existing_sources=skip_existing_sources,
                         generation=gen,
                         revision=rev,
                         initial_urls=urls_snap,
-                        cancel_event=gen_ev,
+                        cancel_event=threading.Event(),
                     )
                 )
                 added_jobs += 1
@@ -260,6 +264,60 @@ class EnrichmentWorker(QThread):
             return False
         return pid == 0 or self._item_revision.get(pid, 0) == job.revision
 
+    @staticmethod
+    def _watched_rate_limit_hosts(job: EnrichmentJob) -> tuple[str, ...]:
+        effective_only = "perfumehub" if job.perfumehub_only else (job.only_source or "").strip().lower()
+        if effective_only == "perfumehub":
+            return ("perfumehub.pl",)
+        if effective_only == "parfumo":
+            return ("parfumo",)
+        if effective_only == "fragrantica":
+            return ("fragrantica.pl", "fragrantica.com")
+        hosts = ["fragrantica.pl", "fragrantica.com", "parfumo", "perfumehub.pl"]
+        if job.skip_existing_sources:
+            srcs = {s.casefold() for s in job.perfume.enrichment_sources}
+            if any(s.startswith("fragrantica") for s in srcs):
+                hosts = [h for h in hosts if not h.startswith("fragrantica")]
+            if "parfumo" in srcs:
+                hosts = [h for h in hosts if h != "parfumo"]
+            if "perfumehub" in srcs:
+                hosts = [h for h in hosts if h != "perfumehub.pl"]
+        return tuple(hosts) or ("fragrantica.pl",)
+
+    def _wait_for_rate_limit_cooldown(
+        self,
+        enricher: PerfumeEnricher,
+        job: EnrichmentJob,
+        pid: int,
+        emit_progress: Callable[[str], None],
+    ) -> tuple[bool, bool]:
+        """Przy blokadzie HTTP 429 wstrzymuje kolejkę z odliczaniem.
+
+        Zwraca `(kontynuowac, faktycznie_odczekano)`.
+        """
+        watched = self._watched_rate_limit_hosts(job)
+        single_source = bool(job.only_source or job.perfumehub_only)
+        # W trybie wieloźródłowym czekaj tylko gdy WSZYSTKIE źródła zadania są zablokowane 429 (max 60 s per próba)
+        if not single_source and not all(enricher.http.breaker.remaining_seconds(h)[0] > 0 for h in watched):
+            return True, False
+        max_wait_sec = 600.0 if single_source else 60.0
+        waited = 0.0
+        for host in watched:
+            while waited < max_wait_sec:
+                rem, _reason, code = enricher.http.breaker.remaining_seconds(host)
+                if rem <= 0 or code != 429:
+                    break
+                with self._lock:
+                    valid = self._is_job_still_current(job, pid)
+                if not valid:
+                    return False, waited > 0
+                emit_progress(f"⏳ Limit zapytań {host} (HTTP 429) — czekam {int(rem) + 1}s...")
+                step = min(1.0, rem + 0.05)
+                if job.cancel_event.wait(step) or self._stop_event.is_set():
+                    return False, waited > 0
+                waited += step
+        return True, waited > 0
+
     def run(self) -> None:
         enricher = PerfumeEnricher(
             images_dir=self._images_dir,
@@ -287,13 +345,32 @@ class EnrichmentWorker(QThread):
                     if not self._is_job_still_current(job, pid):
                         if job.generation == self._generation and self._total_batch > self._done_batch:
                             self._total_batch -= 1
+                        idle_after_drop = (
+                            job.generation == self._generation
+                            and not self._stop_event.is_set()
+                            and self._active_id is None
+                            and self._queue.empty()
+                            and not self._pending_counts
+                        )
+                        if idle_after_drop:
+                            self._total_batch = 0
+                            self._done_batch = 0
                         self._queue.task_done()
-                        continue
-                    self._active_id = pid
-                    self._active_generation = job.generation
-                    self._active_cancel_event = job.cancel_event
-                    done = self._done_batch
-                    total = max(self._total_batch, done + 1)
+                        emit_idle = idle_after_drop
+                        dropped = True
+                    else:
+                        emit_idle = False
+                        dropped = False
+                        self._active_id = pid
+                        self._active_generation = job.generation
+                        self._active_cancel_event = job.cancel_event
+                        done = self._done_batch
+                        total = max(self._total_batch, done + 1)
+                if emit_idle:
+                    self.queue_idle.emit()
+                    continue
+                if dropped:
+                    continue
 
                 # Podłącz zdarzenie anulowania tej generacji bezpiecznie wątkowo (bez wyścigu z `close()`)
                 enricher.http.set_cancel_event(job.cancel_event)
@@ -314,6 +391,10 @@ class EnrichmentWorker(QThread):
                         self.job_progress.emit(_pid, msg, _job.generation)
 
                 try:
+                    keep_going, _waited_pre = self._wait_for_rate_limit_cooldown(enricher, job, pid, _emit_progress)
+                    if not keep_going:
+                        continue
+
                     outcome = enricher.enrich_perfume(
                         perfume,
                         manual_url=job.manual_url,
@@ -321,14 +402,36 @@ class EnrichmentWorker(QThread):
                         manual_perfumehub_url=job.manual_perfumehub_url,
                         force_search=job.force_search,
                         perfumehub_only=job.perfumehub_only,
+                        only_source=job.only_source,
                         skip_existing_sources=job.skip_existing_sources,
                         progress_cb=_emit_progress,
                     )
-                    summary = (
-                        f"Pobrano dane ({', '.join(outcome.sources_used)})"
-                        if outcome.sources_used
-                        else (perfume.enrichment_error or "Brak wyników")
+                    # Jeśli TO zadanie właśnie wywołało HTTP 429 i faktycznie odczekaliśmy cooldown, ponów je raz
+                    hit_429 = not outcome.success and any(
+                        enricher.http.breaker.remaining_seconds(h)[2] == 429
+                        for h in self._watched_rate_limit_hosts(job)
                     )
+                    if hit_429:
+                        keep_going, did_wait = self._wait_for_rate_limit_cooldown(enricher, job, pid, _emit_progress)
+                        if keep_going and did_wait:
+                            _emit_progress("🔄 Ponawiam po przerwie limitu zapytań...")
+                            outcome = enricher.enrich_perfume(
+                                perfume,
+                                manual_url=job.manual_url,
+                                manual_parfumo_url=job.manual_parfumo_url,
+                                manual_perfumehub_url=job.manual_perfumehub_url,
+                                force_search=job.force_search,
+                                perfumehub_only=job.perfumehub_only,
+                                only_source=job.only_source,
+                                skip_existing_sources=job.skip_existing_sources,
+                                progress_cb=_emit_progress,
+                            )
+                    if outcome.success and outcome.sources_used:
+                        summary = f"Pobrano dane ({', '.join(outcome.sources_used)})"
+                    elif outcome.warnings:
+                        summary = outcome.warnings[0]
+                    else:
+                        summary = perfume.enrichment_error or "Brak wyników"
                     meta = {
                         "profile_id": job.profile_id,
                         "generation": job.generation,
@@ -388,7 +491,7 @@ class EnrichmentWorker(QThread):
 
 
 class CandidateSearchThread(QThread):
-    """Krótki wątek wyszukujący TOP kandydatów Fragrantica z bezpiecznym anulowaniem i współdzielonym cache."""
+    """Krótki wątek wyszukujący TOP kandydatów Fragrantica / Parfumo / PerfumeHub z bezpiecznym anulowaniem."""
 
     candidatesReady = Signal(list)  # list[CandidateLink]
     searchFailed = Signal(str)
@@ -398,6 +501,7 @@ class CandidateSearchThread(QThread):
         query: str,
         parent: QObject | None = None,
         *,
+        source: str = "fragrantica",
         brand_hint: str = "",
         parfumo_url: str = "",
         catalog_cache: OrderedDict[str, list[tuple[str, str]]] | None = None,
@@ -406,6 +510,7 @@ class CandidateSearchThread(QThread):
     ) -> None:
         super().__init__(parent)
         self._query = query
+        self._source = source if source in ("fragrantica", "parfumo", "perfumehub") else "fragrantica"
         self._brand_hint = brand_hint
         self._parfumo_url = parfumo_url
         self._catalog_cache = catalog_cache
@@ -435,16 +540,21 @@ class CandidateSearchThread(QThread):
         try:
             if self._cancelled.is_set():
                 return
-            results = enricher.search_fragrantica_candidates(
-                self._query,
-                brand_hint=self._brand_hint,
-                parfumo_url=self._parfumo_url,
-            )
+            if self._source == "parfumo":
+                results = enricher.search_parfumo_candidates(self._query)
+            elif self._source == "perfumehub":
+                results = enricher.search_perfumehub_candidates(self._query)
+            else:
+                results = enricher.search_fragrantica_candidates(
+                    self._query,
+                    brand_hint=self._brand_hint,
+                    parfumo_url=self._parfumo_url,
+                )
             if not self._cancelled.is_set():
                 self.candidatesReady.emit(results[:8])
         except Exception as exc:  # noqa: BLE001 — granica wątku roboczego
             if not self._cancelled.is_set():
-                _log.exception("Błąd wyszukiwania kandydatów dla %r", self._query)
+                _log.exception("Błąd wyszukiwania kandydatów (%s) dla %r", self._source, self._query)
                 self.searchFailed.emit(str(exc))
         finally:
             with self._enricher_lock:

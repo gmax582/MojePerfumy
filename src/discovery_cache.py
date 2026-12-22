@@ -27,10 +27,10 @@ def _serialize_fragrantica(data: FragranticaData) -> str:
     ]
     notes = payload.get("notes")
     if isinstance(notes, PerfumeNotes):
-        payload["notes"] = {"top": notes.top, "middle": notes.middle, "base": notes.base}
+        payload["notes"] = notes.to_dict()
     elif not isinstance(notes, dict):
-        payload["notes"] = {"top": [], "middle": [], "base": []}
-    return json.dumps(payload, ensure_ascii=False)
+        payload["notes"] = PerfumeNotes().to_dict()
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
 
 
 def _deserialize_fragrantica(raw_json: str) -> FragranticaData:
@@ -45,11 +45,7 @@ def _deserialize_fragrantica(raw_json: str) -> FragranticaData:
     ]
     notes_raw = obj.get("notes")
     if isinstance(notes_raw, dict):
-        obj["notes"] = PerfumeNotes(
-            top=list(notes_raw.get("top") or []),
-            middle=list(notes_raw.get("middle") or []),
-            base=list(notes_raw.get("base") or []),
-        )
+        obj["notes"] = PerfumeNotes.from_dict(notes_raw)
     else:
         obj["notes"] = PerfumeNotes()
     return obj  # type: ignore[return-value]
@@ -126,9 +122,9 @@ class DiscoveryCache:
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
-        self._conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -143,6 +139,7 @@ class DiscoveryCache:
                     is_full INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS idx_frag_norm_name ON fragrantica_cache(norm_name);
+                CREATE INDEX IF NOT EXISTS idx_frag_fetched_at ON fragrantica_cache(fetched_at);
 
                 CREATE TABLE IF NOT EXISTS perfumehub_cache (
                     cache_key TEXT PRIMARY KEY,
@@ -150,6 +147,7 @@ class DiscoveryCache:
                     data_json TEXT NOT NULL,
                     fetched_at REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_ph_found_fetched ON perfumehub_cache(found, fetched_at);
                 """
             )
             # Bezpieczna migracja starszych plików discovery_cache.db bez kolumny is_full
@@ -178,11 +176,38 @@ class DiscoveryCache:
             self._conn.commit()
 
     def stats(self) -> tuple[int, int]:
-        """Zwraca (liczba_wpisów_fragrantica, liczba_wpisów_perfumehub)."""
+        """Zwraca (liczba_aktualnych_wpisów_fragrantica, liczba_aktualnych_wpisów_perfumehub)."""
+        now = time.time()
+        f_cutoff = now - FRAGRANTICA_TTL_SEC
+        p_cutoff = now - PERFUMEHUB_TTL_SEC
         with self._lock:
-            f_cnt = int(self._conn.execute("SELECT COUNT(*) FROM fragrantica_cache").fetchone()[0])
-            p_cnt = int(self._conn.execute("SELECT COUNT(*) FROM perfumehub_cache WHERE found = 1").fetchone()[0])
+            f_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM fragrantica_cache WHERE is_full = 1 AND fetched_at >= ?",
+                    (f_cutoff,),
+                ).fetchone()[0]
+            )
+            p_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM perfumehub_cache WHERE found = 1 AND fetched_at >= ?",
+                    (p_cutoff,),
+                ).fetchone()[0]
+            )
             return f_cnt, p_cnt
+
+    def prune_expired(self) -> int:
+        """Usuwa wygasłe wpisy z obu tabel cache."""
+        now = time.time()
+        with self._lock:
+            c1 = self._conn.execute(
+                "DELETE FROM fragrantica_cache WHERE fetched_at < ?", (now - FRAGRANTICA_TTL_SEC,)
+            ).rowcount
+            c2 = self._conn.execute(
+                "DELETE FROM perfumehub_cache WHERE (found = 1 AND fetched_at < ?) OR (found = 0 AND fetched_at < ?)",
+                (now - PERFUMEHUB_TTL_SEC, now - PERFUMEHUB_MISS_TTL_SEC),
+            ).rowcount
+            self._conn.commit()
+            return int((c1 or 0) + (c2 or 0))
 
     # ------------------------------------------------------------------
     # Fragrantica
@@ -313,7 +338,7 @@ class DiscoveryCache:
         p_cutoff = now - ph_ttl_sec
         with self._lock:
             frag_rows = self._conn.execute(
-                "SELECT norm_name, data_json FROM fragrantica_cache WHERE fetched_at >= ? ORDER BY fetched_at DESC",
+                "SELECT norm_name, data_json FROM fragrantica_cache WHERE is_full = 1 AND fetched_at >= ? ORDER BY fetched_at DESC",
                 (f_cutoff,),
             ).fetchall()
             ph_rows = self._conn.execute(

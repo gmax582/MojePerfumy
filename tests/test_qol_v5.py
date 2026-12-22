@@ -65,7 +65,7 @@ def test_gui_qol_v5_all_seven_upgrades(tmp_path: Path):
                 id=i,
                 name=f"Perfum {i}",
                 metrics=PerformanceMetrics(
-                    parfumo_scent=8.0, parfumo_longevity=8.0, parfumo_masculine=60.0, parfumo_modern=70.0
+                    parfumo_scent=8.0, parfumo_scent_votes=100, parfumo_longevity=8.0, parfumo_masculine=60.0, parfumo_modern=70.0
                 ),
             )
             for i in range(1, 25)

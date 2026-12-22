@@ -10,8 +10,8 @@ import socket
 from pathlib import Path
 from urllib.parse import ParseResult, unquote, urlparse
 
-_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-_BAD_HOST_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\s@\\/]")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_BAD_HOST_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s@\\/]")
 
 SUPPORTED_DOMAINS: dict[str, tuple[str, ...]] = {
     "fragrantica": ("fragrantica.pl", "fragrantica.com"),
@@ -144,6 +144,8 @@ def _is_public_hostname_cached(raw: str) -> bool:
 def is_public_hostname(hostname: str) -> bool:
     """Sprawdza, czy nazwa hosta nie jest adresem lokalnym / prywatnym / loopback / niekanonicznym IP (ochrona SSRF)."""
     if not isinstance(hostname, str):
+        return False
+    if _BAD_HOST_CHAR_RE.search(hostname) or "%" in hostname:
         return False
     return _is_public_hostname_cached(hostname.strip())
 
@@ -289,6 +291,6 @@ def bottle_image_path(image_url: str, images_dir: Path) -> Path | None:
         ext = Path(urlparse(image_url).path).suffix.lower()
     except ValueError:
         ext = ".jpg"
-    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
         ext = ".jpg"
     return images_dir / f"bottle_{h}{ext}"

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -20,17 +21,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.models import ITEM_KINDS, Perfume, effective_pln_price
+from src.declutter_analyzer import estimate_perfume_value_pln
+from src.models import ITEM_KINDS, Perfume
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.wear_log_tab import WearLogTab
-from src.ui.widgets import LabeledProgressBar, clear_layout_widgets, plain_tooltip, set_plain_text_format
+from src.ui.widgets import (
+    FlowLayout,
+    LabeledProgressBar,
+    clear_layout_widgets,
+    copy_text_with_button_feedback,
+    plain_tooltip,
+    set_plain_text_format,
+)
 
 _PERFUMER_SPLIT_RE = re.compile(r"[,;/]+")
 _PERFUMER_IGNORE = frozenset({"", "-", "—", "n/a", "unknown", "nieznany", "brak"})
 
 
 def _extract_pln_price(p: Perfume) -> float | None:
-    return effective_pln_price(p)
+    val = estimate_perfume_value_pln(p, include_remaining_pct=True)
+    return val if (val is not None and val > 0) else None
 
 
 class StatsTab(QWidget):
@@ -39,6 +49,10 @@ class StatsTab(QWidget):
     filterRequested = Signal(str, str)  # filter_kind ("query"|"tier"|"season"|"season_time"|"time_of_day"|"gender"|"kind"), value
     jumpToPerfumeRequested = Signal(int)  # perfume_id (z Dziennika Noszenia)
     declutterRequested = Signal()
+    ledgerRequested = Signal()
+    tasteMapRequested = Signal()
+    yearReviewRequested = Signal()
+    scentAtlasRequested = Signal()
     toastRequested = Signal(str)
 
     def __init__(
@@ -50,6 +64,9 @@ class StatsTab(QWidget):
         get_wear_analytics_cb: Callable[[], object] | None = None,
         get_ranking_sessions_cb: Callable[[], list[object]] | None = None,
         get_all_notes_cb: Callable[[], list[object]] | None = None,
+        get_setting_cb: Callable[[str, str], str] | None = None,
+        set_setting_cb: Callable[[str, str], None] | None = None,
+        get_profile_id_cb: Callable[[], int | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -58,12 +75,16 @@ class StatsTab(QWidget):
         self._get_wear_analytics = get_wear_analytics_cb
         self._get_ranking_sessions = get_ranking_sessions_cb
         self._get_all_notes = get_all_notes_cb
+        self._get_setting = get_setting_cb
+        self._set_setting = set_setting_cb
+        self._get_profile_id = get_profile_id_cb
         self._palette = palette
         self._radar_buttons: dict[tuple[str, str], QPushButton] = {}
         self._dirty = True
         self._analytics_dirty = True
         self._wear_log_dirty = True
         self._build_ui()
+        self._load_filter_prefs()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -78,14 +99,44 @@ class StatsTab(QWidget):
         )
         subtitle.setProperty("muted", True)
         subtitle.setWordWrap(True)
-        hdr_row = QHBoxLayout()
+        hdr_host = QWidget()
+        hdr_host.setObjectName("StatsHdrHost")
+        hdr_host.setStyleSheet("#StatsHdrHost { background: transparent; }")
+        hdr_row = FlowLayout(hdr_host, margin=0, h_spacing=8, v_spacing=6)
         hdr_row.addWidget(self._title_lbl)
-        hdr_row.addStretch()
+
+        self._chk_exclude_empty = QCheckBox("Ukryj puste (0%)")
+        self._chk_exclude_empty.setToolTip("Pomija zużyte flakony (0%) w wykresach, Radarze i wycenie kolekcji")
+        self._chk_exclude_empty.toggled.connect(self._on_filter_pref_toggled)
+        self._chk_bottles_only = QCheckBox("Tylko pełne flakony")
+        self._chk_bottles_only.setToolTip("Wyklucza odlewki, próbki i miniatury z wykresów i Radaru")
+        self._chk_bottles_only.toggled.connect(self._on_filter_pref_toggled)
+        self._btn_copy_summary = QPushButton("📋 Kopiuj podsumowanie")
+        self._btn_copy_summary.clicked.connect(self._copy_stats_summary)
+        btn_ledger = QPushButton("💰 Księga")
+        btn_ledger.setToolTip("Rejestr transakcji, paczki w drodze, Cost-Per-Wear i prognoza zużycia")
+        btn_ledger.clicked.connect(self.ledgerRequested.emit)
+        btn_taste = QPushButton("🧬 DNA i Mapa 2D")
+        btn_taste.setToolTip("Wpływ nut/akordów na Twoje oceny, interaktywna Mapa 2D (PCA) i predyktor")
+        btn_taste.clicked.connect(self.tasteMapRequested.emit)
+        btn_wrapped = QPushButton("✨ Rocznik")
+        btn_wrapped.setToolTip("Podsumowanie roku / kwartału (Perfume Wrapped) i eksport karty PNG")
+        btn_wrapped.clicked.connect(self.yearReviewRequested.emit)
+        btn_atlas = QPushButton("🧭 Atlas")
+        btn_atlas.setToolTip("Przekrojowy Atlas nut, materiałów, słów charakteru i perfumiarzy")
+        btn_atlas.clicked.connect(self.scentAtlasRequested.emit)
         btn_declutter = QPushButton("🧹 Przegląd kolekcji (Do sprzedaży)")
         btn_declutter.setToolTip("Wskazuje zdublowane DNA, zapomniane flakony i najsłabsze wyniki Areny")
         btn_declutter.clicked.connect(self.declutterRequested.emit)
+        hdr_row.addWidget(self._chk_exclude_empty)
+        hdr_row.addWidget(self._chk_bottles_only)
+        hdr_row.addWidget(self._btn_copy_summary)
+        hdr_row.addWidget(btn_ledger)
+        hdr_row.addWidget(btn_taste)
+        hdr_row.addWidget(btn_wrapped)
+        hdr_row.addWidget(btn_atlas)
         hdr_row.addWidget(btn_declutter)
-        root.addLayout(hdr_row)
+        root.addWidget(hdr_host)
         root.addWidget(subtitle)
 
         scroll = QScrollArea()
@@ -251,7 +302,30 @@ class StatsTab(QWidget):
         """Przełącza wewnętrzną zakładkę Statystyk na Dziennik noszenia."""
         self._subtabs.setCurrentIndex(1)
 
+    def _pref_key(self, suffix: str) -> str:
+        pid = self._get_profile_id() if self._get_profile_id is not None else None
+        return f"stats_{suffix}_p{int(pid)}" if pid is not None else f"stats_{suffix}"
+
+    def _load_filter_prefs(self) -> None:
+        if self._get_setting is None:
+            return
+        ex_empty = self._get_setting(self._pref_key("exclude_empty"), "0") == "1"
+        bot_only = self._get_setting(self._pref_key("bottles_only"), "0") == "1"
+        self._chk_exclude_empty.blockSignals(True)
+        self._chk_bottles_only.blockSignals(True)
+        self._chk_exclude_empty.setChecked(ex_empty)
+        self._chk_bottles_only.setChecked(bot_only)
+        self._chk_exclude_empty.blockSignals(False)
+        self._chk_bottles_only.blockSignals(False)
+
+    def _on_filter_pref_toggled(self) -> None:
+        if self._set_setting is not None:
+            self._set_setting(self._pref_key("exclude_empty"), "1" if self._chk_exclude_empty.isChecked() else "0")
+            self._set_setting(self._pref_key("bottles_only"), "1" if self._chk_bottles_only.isChecked() else "0")
+        self._refresh_analytics_only()
+
     def reset_for_profile_switch(self) -> None:
+        self._load_filter_prefs()
         self.wear_log_tab.reset_for_profile_switch()
         self.mark_dirty()
 
@@ -294,8 +368,14 @@ class StatsTab(QWidget):
         *,
         filter_kind: str = "",
         filter_value: str = "",
+        jump_perfume_id: int | None = None,
     ) -> None:
-        clickable = bool(filter_kind and filter_value)
+        clickable = bool((filter_kind and filter_value) or jump_perfume_id is not None)
+        tip = (
+            f"Kliknij, aby otworzyć zapach: {label}"
+            if jump_perfume_id is not None
+            else (f"Kliknij, aby przefiltrować kolekcję: {label}" if clickable else "")
+        )
         bar = LabeledProgressBar(
             label,
             val_text,
@@ -304,9 +384,11 @@ class StatsTab(QWidget):
             palette=self._palette,
             min_bar_pct=4,
             clickable=clickable,
-            tooltip=f"Kliknij, aby przefiltrować kolekcję: {label}" if clickable else "",
+            tooltip=tip,
         )
-        if clickable:
+        if jump_perfume_id is not None:
+            bar.clicked.connect(lambda pid=int(jump_perfume_id): self.jumpToPerfumeRequested.emit(pid))
+        elif clickable:
             bar.clicked.connect(lambda fk=filter_kind, fv=filter_value: self.filterRequested.emit(fk, fv))
         layout.addWidget(bar)
 
@@ -326,8 +408,17 @@ class StatsTab(QWidget):
             self._title_lbl.setText(
                 f"Statystyki Kolekcji — {profile_name}" if profile_name else "Statystyki Twojej Kolekcji"
             )
-            owned: list[Perfume] = self._get_perfumes("owned")
+            owned_raw: list[Perfume] = self._get_perfumes("owned")
+            owned = list(owned_raw)
+            if hasattr(self, "_chk_exclude_empty") and self._chk_exclude_empty.isChecked():
+                owned = [p for p in owned if not (p.remaining_pct is not None and p.remaining_pct == 0)]
+            if hasattr(self, "_chk_bottles_only") and self._chk_bottles_only.isChecked():
+                from src.ui.layering_dialog import is_full_bottle_candidate  # noqa: PLC0415
+
+                owned = [p for p in owned if is_full_bottle_candidate(p)]
             wishlist: list[Perfume] = self._get_perfumes("wishlist")
+            self._last_stats_owned = owned
+            self._last_stats_wishlist = wishlist
             self._refresh_kpis(owned, wishlist)
             self._refresh_accords(owned)
             self._refresh_seasons(owned)
@@ -339,12 +430,63 @@ class StatsTab(QWidget):
             self._refresh_top_notes(owned)
             self._refresh_perfumers(owned)
             self._refresh_wear_analytics(owned)
-            self._refresh_arena_summary(owned)
+            self._refresh_arena_summary(owned, owned_raw=owned_raw)
             self._refresh_budget(owned, wishlist)
         finally:
             self.setUpdatesEnabled(True)
             if has_app:
                 QApplication.restoreOverrideCursor()
+
+    def _copy_stats_summary(self) -> None:
+        owned = getattr(self, "_last_stats_owned", None) or self._get_perfumes("owned")
+        wishlist = getattr(self, "_last_stats_wishlist", None) or self._get_perfumes("wishlist")
+        total_val = sum(v for p in owned if (v := _extract_pln_price(p)) is not None)
+        active_flt_bits: list[str] = []
+        if hasattr(self, "_chk_exclude_empty") and self._chk_exclude_empty.isChecked():
+            active_flt_bits.append("bez pustych 0%")
+        if hasattr(self, "_chk_bottles_only") and self._chk_bottles_only.isChecked():
+            active_flt_bits.append("tylko pełne flakony")
+        flt_suffix = f" ({', '.join(active_flt_bits)})" if active_flt_bits else ""
+        lines = [
+            f"Statystyki kolekcji — {self._get_profile_name() or 'Profil'}{flt_suffix}",
+            f"• Kolekcja: {len(owned)} poz. (szacowana wartość: {total_val:,.0f} zł)".replace(",", " "),
+            f"• Lista życzeń: {len(wishlist)} poz.",
+        ]
+        if (avg_u := self._kpi_labels["avg_user"].text()) and avg_u != "—":
+            lines.append(f"• Średnia moja ocena: {avg_u}")
+        if (avg_f := self._kpi_labels["avg_frag"].text()) and avg_f != "—":
+            lines.append(f"• Średnia Fragrantica: {avg_f}")
+        if (avg_l := self._kpi_labels["avg_long"].text()) and avg_l != "—":
+            lines.append(f"• Średnia trwałość: {avg_l}")
+        acc_c = Counter(a.name.strip().capitalize() for p in owned for a in p.accords[:5] if a.name.strip())
+        if acc_c:
+            lines.append("• Top akordy: " + ", ".join(f"{n} ({c})" for n, c in acc_c.most_common(5)))
+        brand_c = Counter(p.brand.strip() for p in owned if p.brand.strip())
+        if brand_c:
+            lines.append("• Top marki: " + ", ".join(f"{n} ({c})" for n, c in brand_c.most_common(5)))
+        note_c = Counter(n.strip() for p in owned for n in p.notes.all_notes() if n.strip())
+        if note_c:
+            lines.append("• Top nuty: " + ", ".join(f"{n} ({c})" for n, c in note_c.most_common(5)))
+        tier_c = Counter(p.tier.strip() for p in owned if p.tier.strip())
+        if tier_c:
+            lines.append("• Tiery: " + ", ".join(f"{t}: {tier_c[t]}" for t in ("S", "A", "B", "C", "D") if tier_c.get(t)))
+        season_parts: list[str] = []
+        for sk, slbl in (("winter", "Zima"), ("spring", "Wiosna"), ("summer", "Lato"), ("autumn", "Jesień")):
+            vals = [float(p.metrics.seasons[sk]) for p in owned if sk in p.metrics.seasons]
+            if vals:
+                season_parts.append(f"{slbl} {int(sum(vals) / len(vals))}%")
+        if season_parts:
+            lines.append("• Pory roku (śr.): " + ", ".join(season_parts))
+        if (radar_txt := self._radar_summary_lbl.text().strip()):
+            lines.append(f"• Radar: {radar_txt}")
+        if (arena_top := getattr(self, "_last_arena_top_lines", None)):
+            lines.append("• Arena TOP 4: " + "; ".join(arena_top))
+        copy_text_with_button_feedback(
+            self._btn_copy_summary,
+            "\n".join(lines),
+            feedback_text="✓ Skopiowano",
+            reset_text="📋 Kopiuj podsumowanie",
+        )
 
     def refresh(self) -> None:
         self._dirty = False
@@ -699,13 +841,18 @@ class StatsTab(QWidget):
                     f"{cnt}×{h_txt}",
                     int((cnt / mx) * 100),
                     self._palette.accent,
-                    filter_kind="query",
-                    filter_value=p.display_title,
+                    jump_perfume_id=pid,
                 )
         forgotten_cnt = sum(1 for pid in by_id if pid not in wear_counts)
-        info_parts = [f"Wpisy w dzienniku: {total_notes}"]
-        if avg_long:
-            mean_h = sum(avg_long.values()) / len(avg_long)
+        filtered_wear_total = sum(cnt for pid, cnt in wear_counts.items() if pid in by_id)
+        filtered_avg_long = [avg_long[pid] for pid in by_id if pid in avg_long]
+        info_parts = [
+            f"Aplikacje (filtr): {filtered_wear_total}"
+            if filtered_wear_total != total_notes
+            else f"Wpisy w dzienniku: {total_notes}"
+        ]
+        if filtered_avg_long:
+            mean_h = sum(filtered_avg_long) / len(filtered_avg_long)
             info_parts.append(f"Śr. Twoja trwałość: ~{mean_h:.1f} h")
         if by_id:
             info_parts.append(f"Nielogowane w kolekcji: {forgotten_cnt}/{len(by_id)}")
@@ -715,15 +862,18 @@ class StatsTab(QWidget):
         lbl.setStyleSheet("font-size: 11px; background: transparent;")
         self._wear_box.addWidget(lbl)
 
-    def _refresh_arena_summary(self, owned: list[Perfume]) -> None:
+    def _refresh_arena_summary(self, owned: list[Perfume], *, owned_raw: list[Perfume] | None = None) -> None:
         clear_layout_widgets(self._arena_box)
+        self._last_arena_top_lines: list[str] = []
         if self._get_ranking_sessions is None:
             self._add_empty(self._arena_box, "Rozegraj pierwsze czwórki w ⚔️ Arenie Testów.")
             return
         from src.ranking_engine import compute_rankings  # noqa: PLC0415
 
         sessions = self._get_ranking_sessions()
-        stats, ov = compute_rankings(owned, sessions, compute_last_delta=False)  # type: ignore[arg-type]
+        base_pool = owned_raw if owned_raw is not None else owned
+        is_filtered = len(base_pool) != len(owned)
+        stats, ov = compute_rankings(base_pool, sessions, compute_last_delta=False)  # type: ignore[arg-type]
         if ov.completed_sessions == 0:
             self._add_empty(self._arena_box, "Brak zakończonych sesji w Arenie Testów.")
             return
@@ -733,19 +883,20 @@ class StatsTab(QWidget):
             mx_score = max(1, max(st.display_score for st in tested_top))
             for idx, st in enumerate(tested_top, start=1):
                 p = by_id[st.perfume_id]
+                self._last_arena_top_lines.append(f"#{idx} {p.display_title} ({st.display_score} pkt)")
                 self._add_bar(
                     self._arena_box,
                     f"#{idx} {p.display_title}",
                     f"{st.display_score} pkt ({st.confidence_pct}%)",
                     max(10, int((st.display_score / mx_score) * 100)),
                     self._palette.blue,
-                    filter_kind="query",
-                    filter_value=p.display_title,
+                    jump_perfume_id=st.perfume_id,
                 )
+        scope_note = " · wyniki globalne z pełnej kolekcji" if is_filtered else ""
         meta = set_plain_text_format(
             QLabel(
                 f"Sesje: {ov.completed_sessions} · Przetestowane: {ov.tested_perfumes}/{ov.total_perfumes} "
-                f"· Śr. pewność: {ov.avg_confidence_pct}%"
+                f"· Śr. pewność: {ov.avg_confidence_pct}%{scope_note}"
             )
         )
         meta.setProperty("muted", True)

@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import webbrowser
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin
@@ -200,8 +200,8 @@ class _HostRateLimiter:
 
     def __init__(self, min_interval_sec: float = 0.8, host_intervals: dict[str, float] | None = None) -> None:
         self._min_interval = min_interval_sec
-        self._host_intervals = host_intervals or {}
-        self._host_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+        self._host_intervals = dict(host_intervals or {})
+        self._fixed_hosts = frozenset(self._host_intervals)
         self._last_request: dict[str, float] = {}
         self._map_lock = threading.Lock()
 
@@ -224,7 +224,6 @@ class _HostRateLimiter:
                 )
                 for h in stale_hosts[:64]:
                     self._last_request.pop(h, None)
-                    self._host_locks.pop(h, None)
 
         delay = slot - now
         if delay > 0:
@@ -241,6 +240,22 @@ class _HostRateLimiter:
                 time.sleep(delay)
         return True
 
+    def bump_interval(self, url_or_host: str, *, factor: float = 1.5, cap_sec: float = 20.0) -> float:
+        """Adaptacyjnie wydłuża odstęp dla hosta po otrzymaniu HTTP 429."""
+        raw_host = (safe_urlparse(url_or_host).hostname or url_or_host) if "://" in url_or_host else url_or_host
+        domain_key = HostCircuitBreaker._to_host(raw_host)
+        with self._map_lock:
+            cur = self._host_intervals.get(domain_key, self._min_interval)
+            if cur <= 0:
+                return cur
+            nxt = min(cap_sec, max(cur + 1.0, cur * factor))
+            self._host_intervals[domain_key] = nxt
+            if len(self._host_intervals) > 128:
+                removable = [h for h in self._host_intervals if h not in self._fixed_hosts and h != domain_key]
+                for h in removable[:32]:
+                    self._host_intervals.pop(h, None)
+            return nxt
+
 
 class HostCircuitBreaker:
     """Czasowo wstrzymuje automatyczne zapytania do domen blokujących ruchem Cloudflare / HTTP 429."""
@@ -256,16 +271,22 @@ class HostCircuitBreaker:
         return is_open, reason
 
     def status(self, url_or_host: str) -> tuple[bool, str, int]:
+        rem, reason, status_code = self.remaining_seconds(url_or_host)
+        return rem > 0, reason, status_code
+
+    def remaining_seconds(self, url_or_host: str) -> tuple[float, str, int]:
+        """Zwraca (pozostałe_sekundy, powód, status_code) lub (0.0, '', 0) gdy blokada wygasła."""
         host = self._to_host(url_or_host)
         with self._lock:
             info = self._tripped_until.get(host)
             if not info:
-                return False, "", 0
+                return 0.0, "", 0
             until, reason, status_code = info
-            if time.monotonic() < until:
-                return True, reason, status_code
+            rem = until - time.monotonic()
+            if rem > 0:
+                return rem, reason, status_code
             del self._tripped_until[host]
-            return False, "", 0
+            return 0.0, "", 0
 
     def trip(
         self,
@@ -443,8 +464,20 @@ class HttpClient:
         self._sessions: list[requests.Session] = []
         self._custom_session: requests.Session | None = None
         self.timeout = timeout
-        # Parfumo: maks. 1 zapytanie na 10 s (kolejka jest uruchamiana tylko ręcznie z UI)
-        self.limiter = limiter or _HostRateLimiter(min_interval_sec=min_interval_sec, host_intervals={"parfumo": 10.0})
+        # Limity per-host chroniące przed HTTP 429: Fragrantica maks. 1 zapytanie / 9.0 s (~6.5/min), Parfumo 1 / 10 s
+        default_host_intervals = (
+            {
+                "fragrantica.pl": 9.0,
+                "fragrantica.com": 9.0,
+                "parfumo": 10.0,
+            }
+            if min_interval_sec > 0
+            else {}
+        )
+        self.limiter = limiter or _HostRateLimiter(
+            min_interval_sec=min_interval_sec,
+            host_intervals=default_host_intervals,
+        )
         self.breaker = breaker or HostCircuitBreaker(cooldown_sec=900.0)
         self._stop_event = stop_event if stop_event is not None else threading.Event()
         self._cancel_event: threading.Event | None = None
@@ -471,6 +504,10 @@ class HttpClient:
         if cancel_ev is not None and not stop_ev.is_set():
             return cancel_ev
         return stop_ev
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._is_cancelled()
 
     def _is_cancelled(self) -> bool:
         with self._close_lock:
@@ -582,10 +619,13 @@ class HttpClient:
         current_url = url.strip()
         hop_params = params
         req_timeout = (min(5.0, float(self.timeout)), float(self.timeout))
+        deadline = time.monotonic() + max(float(self.timeout) * 2.5, 25.0)
 
         for _hop in range(MAX_REDIRECTS + 1):
             if self._is_cancelled():
                 return None, "Anulowano żądanie", "", 0
+            if _hop > 0 and time.monotonic() > deadline:
+                return None, "Przekroczono limit czasu przekierowań HTTP", "", 0
 
             if not is_safe_http_url(current_url):
                 return None, "Nieprawidłowy lub prywatny adres URL", "", 0
@@ -702,7 +742,13 @@ class HttpClient:
             except requests.RequestException as exc:
                 if not self._closed:
                     _log.warning("Błąd strumienia HTTP %s: %s", url, exc)
-                return HttpResult(ok=False, status_code=resp.status_code, error=str(exc))
+                    if respect_breaker:
+                        self.breaker.record_transient_failure(url, f"Błąd strumienia HTTP ({type(exc).__name__})")
+                return HttpResult(
+                    ok=False,
+                    status_code=resp.status_code,
+                    error=f"Błąd połączenia sieciowego ({type(exc).__name__})",
+                )
 
             if aborted or self._is_cancelled():
                 return HttpResult(ok=False, error="Anulowano żądanie", cancelled=True)
@@ -720,7 +766,8 @@ class HttpClient:
                 text = raw.decode("utf-8", errors="replace")
 
             if resp.status_code == 200:
-                if "html" in ctype.lower():
+                ctype_low = ctype.lower()
+                if not ctype_low or "html" in ctype_low or "text/plain" in ctype_low:
                     from src.enrichment._common import is_soft_blocked  # noqa: PLC0415
 
                     if is_soft_blocked(text):
@@ -734,7 +781,8 @@ class HttpClient:
                             content_type=ctype,
                             blocked_reason=soft_reason,
                         )
-                self.breaker.record_success(resp.url or url)
+                if respect_breaker:
+                    self.breaker.record_success(resp.url or url)
                 return HttpResult(
                     ok=True,
                     status_code=200,
@@ -815,12 +863,23 @@ class HttpClient:
                     return HttpResult(ok=False, error="Host rozwiązał się na adres prywatny lub niezweryfikowany")
 
             limit = max_bytes if (max_bytes is not None and max_bytes > 0) else MAX_RESPONSE_BYTES
+            if _content_length_exceeds(resp, limit):
+                return HttpResult(ok=False, status_code=resp.status_code, error="Odpowiedź przekracza limit rozmiaru")
             try:
                 raw, exceeded, aborted = _read_bounded_bytes(resp, limit, stop_event=self._active_stop_event())
             except requests.RequestException as exc:
                 if not self._closed:
                     _log.warning("Błąd strumienia HTTP POST %s: %s", current_url, exc)
-                return HttpResult(ok=False, status_code=resp.status_code, error=str(exc))
+                    if respect_breaker:
+                        self.breaker.record_transient_failure(
+                            current_url,
+                            f"Błąd strumienia HTTP ({type(exc).__name__})",
+                        )
+                return HttpResult(
+                    ok=False,
+                    status_code=resp.status_code,
+                    error=f"Błąd połączenia sieciowego ({type(exc).__name__})",
+                )
             if aborted or self._is_cancelled():
                 return HttpResult(ok=False, error="Anulowano żądanie", cancelled=True)
             if exceeded:
@@ -863,7 +922,16 @@ class HttpClient:
         blocked = _detect_block_reason(resp.status_code, target, hdrs, snippet_text)
         if blocked:
             cooldown = 900.0 if resp.status_code == 403 else (120.0 if resp.status_code == 202 else 180.0)
-            self.breaker.trip(target, blocked, cooldown_sec=cooldown, status_code=resp.status_code)
+            if resp.status_code == 429:
+                retry_hdr = (hdrs.get("retry-after") or "").strip()
+                if retry_hdr.isascii() and retry_hdr.isdigit():
+                    cooldown = max(cooldown, min(float(retry_hdr), 900.0))
+                if respect_breaker:
+                    new_iv = self.limiter.bump_interval(target, factor=1.5, cap_sec=20.0)
+                    if new_iv > 0:
+                        _log.info("Zwiększono odstęp zapytań dla %s do %.1fs po HTTP 429", target, new_iv)
+            if respect_breaker:
+                self.breaker.trip(target, blocked, cooldown_sec=cooldown, status_code=resp.status_code)
         elif 500 <= resp.status_code < 600:
             if respect_breaker:
                 self.breaker.record_transient_failure(
@@ -919,12 +987,13 @@ class HttpClient:
             resp, _err, _b_reason, _b_code = self._get_following_safe_redirects(
                 image_url,
                 headers=DEFAULT_HEADERS,
-                respect_breaker=True,
+                respect_breaker=False,
             )
             if resp is None:
                 return b""
             if resp.status_code != 200:
-                self._record_non_200_response(resp, image_url, "", respect_breaker=True, error_label="obraz")
+                # Pojedynczy błąd HTTP 403/404 na obrazku (np. hotlink/usunięty plik) nie może blokować całej domeny na 15 min!
+                self._record_non_200_response(resp, image_url, "", respect_breaker=False, error_label="obraz")
                 return b""
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if ctype and not ctype.startswith("image/"):
@@ -946,7 +1015,6 @@ class HttpClient:
             if len(raw) < 500 or not _is_valid_image_bytes(raw):
                 _log.warning("Odrzucono obraz %s — niepoprawne nagłówki magic bytes lub za mały plik", image_url)
                 return b""
-            self.breaker.record_success(resp.url or image_url)
             return raw
         except requests.RequestException as exc:
             _log.warning("Błąd pobierania obrazu %s: %s", image_url, exc)

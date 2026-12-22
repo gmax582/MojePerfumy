@@ -157,34 +157,46 @@ class _AccordBarCanvas(QWidget):
             painter.restore()
 
         painter.setFont(self._font)
-        fm = QFontMetrics(self._font)
-        text_w = fm.horizontalAdvance(self._name)
+        fm = getattr(self, "_fm", None)
+        if fm is None:
+            fm = QFontMetrics(self._font)
+            self._fm = fm
         text_rect = QRectF(8, 0, max(10.0, w - 16), h)
         elided = fm.elidedText(self._name, Qt.TextElideMode.ElideRight, int(text_rect.width()))
-        # Jeśli pasek pokrywa większość tekstu, użyj kontrastowego koloru tekstu paska; w przeciwnym razie koloru tła motywu
-        if fill_w >= min(text_w + 14, w * 0.55):
-            painter.setPen(self._fg_color)
-        else:
-            painter.setPen(self._text_color)
+        # Rysuj napis dwukrotnie z clipem: kolor motywu na pustym torze i kontrastowy kolor wewnątrz paska
+        painter.setPen(self._text_color)
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        if fill_w > 0:
+            painter.save()
+            painter.setClipPath(track_path)
+            clip_fill = QPainterPath()
+            clip_fill.addRoundedRect(QRectF(0, 0, fill_w, h), 6, 6)
+            painter.setClipPath(clip_fill, Qt.ClipOperation.IntersectClip)
+            painter.setPen(self._fg_color)
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+            painter.restore()
         painter.end()
 
 
 class AccordBarsWidget(QWidget):
+    termClicked = Signal(str)
+
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
         self._accords: list[Accord] = []
+        self._expanded = False
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(5)
 
     def set_palette_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
-        self.set_accords(self._accords)
+        self.set_accords(self._accords, expanded=self._expanded)
 
-    def set_accords(self, accords: list[Accord]) -> None:
+    def set_accords(self, accords: list[Accord], *, expanded: bool = False) -> None:
         self._accords = list(accords)
+        self._expanded = expanded
         clear_layout_widgets(self._layout)
 
         if not accords:
@@ -193,10 +205,13 @@ class AccordBarsWidget(QWidget):
             self._layout.addWidget(empty)
             return
 
-        for accord in accords[:10]:
+        shown = accords if expanded else accords[:10]
+        for accord in shown:
             row = QWidget()
             row.setObjectName("AccordRow")
             row.setStyleSheet("#AccordRow { background: transparent; }")
+            row.setCursor(Qt.CursorShape.PointingHandCursor)
+            row.setToolTip(f"Kliknij, aby filtrować po akordzie „{accord.name}”")
             rl = QHBoxLayout(row)
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(8)
@@ -212,6 +227,10 @@ class AccordBarsWidget(QWidget):
                 self._palette.progress_track,
                 self._palette.text,
             )
+            bar_canvas.setCursor(Qt.CursorShape.PointingHandCursor)
+            bar_canvas.mousePressEvent = lambda ev, nm=accord.name: (  # type: ignore[method-assign]
+                self.termClicked.emit(nm) if ev.button() == Qt.MouseButton.LeftButton else None
+            )
 
             pct_lbl = plain_label(f"{pct:.0f}%")
             pct_lbl.setFixedWidth(36)
@@ -223,8 +242,20 @@ class AccordBarsWidget(QWidget):
             rl.addWidget(pct_lbl)
             self._layout.addWidget(row)
 
+        if not expanded and len(accords) > 10:
+            from PySide6.QtWidgets import QPushButton  # noqa: PLC0415
+
+            more_btn = QPushButton(f"＋ Pokaż więcej akordów (+{len(accords) - 10})")
+            more_btn.setProperty("variant", "ghost")
+            more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            more_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+            more_btn.clicked.connect(lambda: self.set_accords(self._accords, expanded=True))
+            self._layout.addWidget(more_btn)
+
 
 class NotePyramidWidget(QWidget):
+    termClicked = Signal(str)
+
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
@@ -301,7 +332,13 @@ class NotePyramidWidget(QWidget):
         )
         flow = FlowLayout(chips_holder, margin=0, h_spacing=6, v_spacing=6)
         for text in items:
-            flow.addWidget(plain_label(text))
+            chip = plain_label(text)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setToolTip(f"Kliknij, aby filtrować po „{text}”")
+            chip.mousePressEvent = lambda ev, t=text: (  # type: ignore[method-assign]
+                self.termClicked.emit(t) if ev.button() == Qt.MouseButton.LeftButton else None
+            )
+            flow.addWidget(chip)
         vl.addWidget(chips_holder)
         self._layout.addWidget(box)
 
@@ -341,13 +378,16 @@ class MetricBarsWidget(QWidget):
             votes_s = f" ({m.fragrantica_votes:,} głosów)".replace(",", " ") if m.fragrantica_votes else ""
             score_rows.append(("Fragrantica", m.fragrantica_rating, 5.0, f"{m.fragrantica_rating:.2f} / 5{votes_s}", p.accent))
         if m.parfumo_scent is not None:
-            score_rows.append(("Zapach (Parfumo)", m.parfumo_scent, 10.0, f"{m.parfumo_scent:.1f} / 10", p.blue))
+            pv = f" ({m.parfumo_scent_votes:,} głosów)".replace(",", " ") if m.parfumo_scent_votes else ""
+            score_rows.append(("Zapach (Parfumo)", m.parfumo_scent, 10.0, f"{m.parfumo_scent:.1f} / 10{pv}", p.blue))
         if m.parfumo_longevity is not None:
-            score_rows.append(("Trwałość (Parfumo)", m.parfumo_longevity, 10.0, f"{m.parfumo_longevity:.1f} / 10", p.success))
+            pv = f" ({m.parfumo_longevity_votes:,} głosów)".replace(",", " ") if m.parfumo_longevity_votes else ""
+            score_rows.append(("Trwałość (Parfumo)", m.parfumo_longevity, 10.0, f"{m.parfumo_longevity:.1f} / 10{pv}", p.success))
         elif m.longevity_score_5 is not None:
             score_rows.append(("Trwałość (Fragr.)", m.longevity_score_5, 5.0, f"{m.longevity_score_5:.2f} / 5", p.success))
         if m.parfumo_sillage is not None:
-            score_rows.append(("Projekcja (Parfumo)", m.parfumo_sillage, 10.0, f"{m.parfumo_sillage:.1f} / 10", p.purple))
+            pv = f" ({m.parfumo_sillage_votes:,} głosów)".replace(",", " ") if m.parfumo_sillage_votes else ""
+            score_rows.append(("Projekcja (Parfumo)", m.parfumo_sillage, 10.0, f"{m.parfumo_sillage:.1f} / 10{pv}", p.purple))
         elif m.sillage_score_5 is not None:
             score_rows.append(("Projekcja (Fragr.)", m.sillage_score_5, 5.0, f"{m.sillage_score_5:.2f} / 5", p.purple))
         if m.parfumo_bottle is not None:
@@ -368,7 +408,7 @@ class MetricBarsWidget(QWidget):
         ):
             if val is not None:
                 added = True
-                iv = round(val)
+                iv = max(0, min(100, round(val)))
                 self._layout.addWidget(
                     LabeledProgressBar(f"{left} / {right} (Parfumo)", f"{left} {iv}% · {right} {100 - iv}%", iv, col, palette=p)
                 )

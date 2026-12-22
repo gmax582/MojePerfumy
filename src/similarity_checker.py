@@ -89,7 +89,7 @@ class CollectionSimilarityIndex:
         hits: list[CollectionSimilarityHit] = []
         for idx, item in enumerate(self._items):
             own = item.perfume
-            if candidate.id is not None and own.id is not None and candidate.id == own.id:
+            if own is candidate or (candidate.id is not None and own.id is not None and candidate.id == own.id):
                 continue
 
             direct_similar = idx in direct_indices
@@ -108,8 +108,15 @@ class CollectionSimilarityIndex:
                 combined = 0.0
 
             score_pct = round(combined * 100.0)
+            has_comparable_vectors = bool((cand_acc and own_acc) or (cand_notes and own_notes))
             if direct_similar:
-                score_pct = min(99, max(score_pct + 8, 90))
+                # Nie zawyżaj do 90% zupełnie różnych zapachów, ale nie gub jawnego linku przy braku wektorów
+                if not has_comparable_vectors:
+                    score_pct = min(99, max(score_pct, min_score_pct))
+                elif combined >= 0.35:
+                    score_pct = min(99, max(score_pct + 12, 82))
+                else:
+                    score_pct = min(99, max(score_pct + 15, 45))
 
             if score_pct < min_score_pct:
                 continue

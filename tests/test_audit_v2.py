@@ -60,6 +60,7 @@ def test_1_1_parfumo_sync_dialog_only_empty_radio_no_crash():
         parfumo_url="https://www.parfumo.com/Perfumes/A/Full",
         metrics=PerformanceMetrics(
             parfumo_scent=8.5,
+            parfumo_scent_votes=100,
             parfumo_longevity=8.0,
             parfumo_masculine=70.0,
             parfumo_modern=65.0,
@@ -751,12 +752,16 @@ def test_1_12_and_4_x_ui_fixes_and_main_window_isolation(monkeypatch, tmp_path):
         dp.flush_pending_edits()
         assert dp.last_save_included_metrics is False
 
-        # 4.7 Wyłączenie _sort_combo przy aktywnym filtrze w CollectionTab
+        # 4.7 Podczas filtrowania _sort_combo pozostaje aktywne jako sortowanie widoku (opcja „arena” wyłączona)
         win._collection_tab.search_edit.setText("asad")
         win._collection_tab.apply_filter()
-        assert win._collection_tab._sort_combo.isEnabled() is False
+        assert win._collection_tab._sort_combo.isEnabled() is True
+        arena_idx = win._collection_tab._sort_combo.findData("arena")
+        assert arena_idx >= 0
+        assert win._collection_tab._sort_combo.model().item(arena_idx).isEnabled() is False
         win._collection_tab.clear_all_filters()
         assert win._collection_tab._sort_combo.isEnabled() is True
+        assert win._collection_tab._sort_combo.model().item(arena_idx).isEnabled() is True
 
         # 1.12 WishlistTab.select_wishlist_perfume synchronicznie czyści filtr i zaznacza pozycję
         win._switch_page(2)
@@ -791,14 +796,16 @@ def test_1_12_and_4_x_ui_fixes_and_main_window_isolation(monkeypatch, tmp_path):
         assert db.get_setting("export_csv_decimal_comma") == "0"
         assert "7.0" in exp._last_full_text
 
-        # 1.12 ProfileCompareDialog nie zostawia starych cellWidget przy przerysowaniu
+        # 1.12 ProfileCompareDialog nie zostawia starych cellWidget przy przerysowaniu (kol. 6: Akcje)
         cmp_dlg = ProfileCompareDialog(db, win._current_profile, [p2_prof], parent=win)
         assert cmp_dlg.gifts_table.rowCount() == 2
-        assert cmp_dlg.gifts_table.cellWidget(0, 5) is not None
-        assert cmp_dlg.gifts_table.cellWidget(1, 5) is None
+        assert cmp_dlg.gifts_table.cellWidget(0, 6) is not None
+        assert cmp_dlg.gifts_table.cellWidget(0, 6).layout().count() == 2
+        assert cmp_dlg.gifts_table.cellWidget(1, 6) is not None
+        assert cmp_dlg.gifts_table.cellWidget(1, 6).layout().count() == 1
         # Ponowne wyrenderowanie z innym układem usuwa stare widgety
         cmp_dlg._render_gifts_tab(cmp_dlg.current_report)
-        assert cmp_dlg.gifts_table.cellWidget(1, 5) is None
+        assert cmp_dlg.gifts_table.cellWidget(1, 6).layout().count() == 1
         cmp_dlg.close()
 
         # 1.5 Przełączenie profilu zatrzymuje kolejkę mostka Parfumo i resetuje _worker_busy

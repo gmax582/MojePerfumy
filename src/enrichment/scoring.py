@@ -113,8 +113,21 @@ def _score_candidate(query: str, title: str, url: str) -> float:
 
     q_set = set(q_tokens)
     c_set = set(c_tokens)
-    overlap = q_set & c_set
-    if not overlap:
+    exact_overlap = q_set & c_set
+    matched_weight = float(len(exact_overlap))
+    rem_q = [t for t in q_set if t not in exact_overlap]
+    rem_c = [t for t in c_set if t not in exact_overlap]
+    used_c: set[str] = set()
+    for qt in rem_q:
+        best_ct = ""
+        for ct in rem_c:
+            if ct not in used_c and _tokens_close(qt, ct):
+                best_ct = ct
+                break
+        if best_ct:
+            used_c.add(best_ct)
+            matched_weight += 0.9
+    if matched_weight <= 0.0:
         return 0.0
 
     # Nazwa zapachu (ostatni segment URL) MUSI pasować do słów zapytania innych niż marka.
@@ -136,8 +149,8 @@ def _score_candidate(query: str, title: str, url: str) -> float:
         if distinct_other and not any(any(_tokens_close(t, c) for c in c_set) for t in distinct_other):
             return 0.0
 
-    recall = len(overlap) / len(q_set)
-    precision = len(overlap) / len(c_set)
+    recall = min(1.0, matched_weight / len(q_set))
+    precision = min(1.0, matched_weight / len(c_set))
     score = (recall * 0.65) + (precision * 0.35)
 
     if q_conc and c_conc == q_conc:

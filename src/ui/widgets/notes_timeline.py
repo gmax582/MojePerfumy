@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -65,14 +67,23 @@ def _build_latest_session_summary(timeline: list[tuple[PerfumeNoteEntry, str]]) 
     ]
     day_label = latest_dt.strftime("%d.%m")
     # Znajdź największy wyliczony czas od aplikacji w tym dniu
+    import re as _re  # noqa: PLC0415
+
+    best_minutes = -1
     max_elapsed = ""
     for _, elapsed in same_day:
         if elapsed and elapsed != "+0h 00m":
-            max_elapsed = elapsed.lstrip("+")
-            break
+            m_dur = _re.search(r"(\d+)\s*h\s*(\d+)\s*m", elapsed)
+            mins = (int(m_dur.group(1)) * 60 + int(m_dur.group(2))) if m_dur else 0
+            if mins > best_minutes:
+                best_minutes = mins
+                max_elapsed = elapsed.lstrip("+")
+    from src.text_utils import pl_plural  # noqa: PLC0415
+
+    cnt_lbl = f"{len(same_day)} {pl_plural(len(same_day), 'wpis', 'wpisy', 'wpisów')}"
     if max_elapsed:
-        return f"Ostatni test ({day_label}): {max_elapsed} od aplikacji · {len(same_day)} wpisów (łącznie {len(timeline)})"
-    return f"Ostatni dzień ({day_label}): {len(same_day)} wpisów (łącznie {len(timeline)})"
+        return f"Ostatni test ({day_label}): {max_elapsed} od aplikacji · {cnt_lbl} (łącznie {len(timeline)})"
+    return f"Ostatni dzień ({day_label}): {cnt_lbl} (łącznie {len(timeline)})"
 
 
 class _MultiLineNoteEdit(QPlainTextEdit):
@@ -144,7 +155,13 @@ class EditNoteEntryDialog(QDialog):
         )
         self._content_edit.setMinimumHeight(96)
         self._content_edit.submitRequested.connect(self._on_accept)
+        self._content_edit.setFocus()
         root.addWidget(self._content_edit, 1)
+
+        hint_lbl = QLabel("Wskazówka: Enter = nowa linia · Ctrl+Enter = zapisz zmiany")
+        hint_lbl.setProperty("muted", True)
+        hint_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        root.addWidget(hint_lbl)
 
         btns = QHBoxLayout()
         btns.addStretch()
@@ -159,8 +176,17 @@ class EditNoteEntryDialog(QDialog):
         root.addLayout(btns)
 
     def _on_accept(self) -> None:
-        self.edited_type = str(self._type_combo.currentData() or "note")
-        self.edited_content = self._content_edit.text().strip()
+        entry_type = str(self._type_combo.currentData() or "note")
+        content = self._content_edit.text().strip()
+        if not content:
+            if entry_type == "fade":
+                content = "Zapach wygasł / niewyczuwalny"
+            else:
+                self._content_edit.setPlaceholderText("Wpisz treść obserwacji (nie może być pusta)...")
+                self._content_edit.setFocus()
+                return
+        self.edited_type = entry_type
+        self.edited_content = content
         self.edited_created_at = self._dt_edit.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
         self.accept()
 
@@ -190,8 +216,10 @@ class PerfumeNotesTimelineWidget(QWidget):
         self._session_id: int | None = None
         self._default_spot: str = ""
         self._entries: list[PerfumeNoteEntry] = []
+        self._weather_map: dict[int, object] = {}
         self._show_all: bool = False
         self._preset_buttons: list[QPushButton] = []
+        self._deleted_notes_stack: list[PerfumeNoteEntry] = []
         self._copy_reset_timer = QTimer(self)
         self._copy_reset_timer.setSingleShot(True)
         self._copy_reset_timer.setInterval(2000)
@@ -220,6 +248,13 @@ class PerfumeNotesTimelineWidget(QWidget):
             "Zapisuje dokładną godzinę aplikacji (0h 00m) — kolejne notatki automatycznie pokażą czas od psiknięcia"
         )
         self._btn_start.clicked.connect(self._on_log_start_clicked)
+        self._btn_start_menu = QPushButton("▾")
+        self._btn_start_menu.setFixedWidth(26)
+        self._btn_start_menu.setToolTip("Szybki start z wyborem strefy aplikacji i liczby psiknięć")
+        start_menu = QMenu(self._btn_start_menu)
+        for spot_lbl in ("Nadgarstek (1 psik.)", "Nadgarstek (2 psik.)", "Szyja (2 psik.)", "Szyja + nadgarstki (4 psik.)", "Łokieć (1 psik.)", "Blotter (1 psik.)"):
+            start_menu.addAction(spot_lbl, lambda s=spot_lbl: self._on_log_start_custom(s))
+        self._btn_start_menu.setMenu(start_menu)
 
         self._type_combo = QComboBox()
         for key, lbl in NOTE_ENTRY_TYPES:
@@ -240,21 +275,29 @@ class PerfumeNotesTimelineWidget(QWidget):
         self._dt_edit.setDateTime(QDateTime.currentDateTime())
         install_no_wheel_without_focus(self._dt_edit)
         self._dt_edit.hide()
+        self._btn_dt_now = QPushButton("Teraz")
+        self._btn_dt_now.setProperty("variant", "ghost")
+        self._btn_dt_now.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        self._btn_dt_now.setToolTip("Ustaw bieżącą datę i godzinę")
+        self._btn_dt_now.clicked.connect(lambda: self._dt_edit.setDateTime(QDateTime.currentDateTime()))
+        self._btn_dt_now.hide()
 
         self._btn_remind = QPushButton("⏰ ▾")
         self._btn_remind.setToolTip("Ustaw przypomnienie o sprawdzeniu projekcji / bazy (30m, 1h, 2h, 4h)")
         self._btn_remind.setMenu(
             build_reminder_menu(
                 self._btn_remind,
-                self.reminderRequested.emit,
+                self._emit_reminder,
                 message_template="⏰ Minęło {duration} — sprawdź projekcję i dopisz obserwację w Dzienniku!",
             )
         )
 
         top_row.addWidget(self._btn_start)
+        top_row.addWidget(self._btn_start_menu)
         top_row.addWidget(self._type_combo)
         top_row.addWidget(self._chk_custom_time)
         top_row.addWidget(self._dt_edit)
+        top_row.addWidget(self._btn_dt_now)
         top_row.addWidget(self._btn_remind)
         top_row.addStretch()
         root.addLayout(top_row)
@@ -310,6 +353,20 @@ class PerfumeNotesTimelineWidget(QWidget):
         self._filter_combo.currentIndexChanged.connect(self._render_entries)
         tools_row.addWidget(self._filter_combo)
 
+        self._search_edit = QLineEdit()
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.setMaximumWidth(155)
+        self._search_edit.setPlaceholderText("🔎 Szukaj w wpisach...")
+        self._search_edit.textChanged.connect(self._render_entries)
+        tools_row.addWidget(self._search_edit)
+
+        self._btn_undo_del = QPushButton("↩ Cofnij")
+        self._btn_undo_del.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+        self._btn_undo_del.setToolTip("Przywraca ostatnio usunięty wpis dziennika")
+        self._btn_undo_del.clicked.connect(self._on_undo_delete_entry)
+        self._btn_undo_del.hide()
+        tools_row.addWidget(self._btn_undo_del)
+
         self._btn_copy_timeline = QPushButton("📋 Kopiuj dziennik")
         self._btn_copy_timeline.setStyleSheet("padding: 3px 9px; font-size: 11px;")
         self._btn_copy_timeline.setToolTip("Kopiuje chronologiczną oś czasu testów (z czasami od aplikacji) do schowka")
@@ -349,30 +406,77 @@ class PerfumeNotesTimelineWidget(QWidget):
         *,
         session_id: int | None = None,
         default_spot: str = "",
+        perfume_title: str = "",
+        blind_mode: bool = False,
     ) -> None:
         self._perfume_id = int(perfume_id) if perfume_id is not None else None
         self._session_id = int(session_id) if session_id is not None else None
         self._default_spot = default_spot.strip()
+        self._perfume_title = perfume_title.strip()
+        self._blind_mode = bool(blind_mode)
         self._show_all = False
         self._input_edit.clear()
         self._chk_custom_time.setChecked(False)
+        self._dt_edit.setDateTime(QDateTime.currentDateTime())
         self._filter_combo.blockSignals(True)
         self._filter_combo.setCurrentIndex(0)
         self._filter_combo.blockSignals(False)
+        self._deleted_notes_stack.clear()
+        if hasattr(self, "_btn_undo_del"):
+            self._btn_undo_del.hide()
+        if hasattr(self, "_search_edit"):
+            self._search_edit.blockSignals(True)
+            self._search_edit.clear()
+            self._search_edit.blockSignals(False)
         self.reload()
 
     def reload(self) -> None:
         if self._db is None or self._perfume_id is None:
             self._entries = []
+            self._weather_map = {}
             self._render_entries()
             return
-        self._entries = self._db.list_perfume_notes(self._perfume_id)
+        if hasattr(self._db, "get_wear_weather_map"):
+            self._weather_map = dict(self._db.get_wear_weather_map())
+        else:
+            self._weather_map = {}
+        if getattr(self, "_blind_mode", False):
+            if self._session_id is not None:
+                self._entries = [
+                    e for e in self._db.list_perfume_notes(self._perfume_id) if e.session_id == self._session_id
+                ]
+            else:
+                self._entries = []
+        else:
+            self._entries = self._db.list_perfume_notes(self._perfume_id)
         self._render_entries()
 
+    def _emit_reminder(self, minutes: int, message: str) -> None:
+        title = getattr(self, "_perfume_title", "").strip()
+        if minutes > 0 and title and title not in message:
+            message = f"[{title}] {message}"
+        self.reminderRequested.emit(minutes, message)
+
     def _on_custom_time_toggled(self, checked: bool) -> None:
+        self._dt_edit.setVisible(checked)
+        if hasattr(self, "_btn_dt_now"):
+            self._btn_dt_now.setVisible(checked)
         if checked:
             self._dt_edit.setDateTime(QDateTime.currentDateTime())
-        self._dt_edit.setVisible(checked)
+
+    def _on_log_start_custom(self, spot_label: str) -> None:
+        if self._db is None or self._perfume_id is None:
+            return
+        self._db.add_perfume_note(
+            self._perfume_id,
+            f"Aplikacja — {spot_label}",
+            entry_type="start",
+            created_at=self._selected_timestamp(),
+            session_id=self._session_id,
+        )
+        self._chk_custom_time.setChecked(False)
+        self.reload()
+        self.notesChanged.emit()
 
     def _selected_timestamp(self) -> str:
         if self._chk_custom_time.isChecked():
@@ -411,13 +515,27 @@ class PerfumeNotesTimelineWidget(QWidget):
         self.notesChanged.emit()
 
     def _filtered_timeline(self) -> list[tuple[PerfumeNoteEntry, str]]:
+        from src.collection_filter import parse_search_query  # noqa: PLC0415
+
         timeline = compute_note_timelines(self._entries)
         flt = str(self._filter_combo.currentData() or "all")
-        if flt == "all":
-            return timeline
         if flt == "arena":
-            return [(e, el) for e, el in timeline if e.session_id is not None]
-        return [(e, el) for e, el in timeline if e.entry_type == flt]
+            timeline = [(e, el) for e, el in timeline if e.session_id is not None]
+        elif flt != "all":
+            timeline = [(e, el) for e, el in timeline if e.entry_type == flt]
+        raw_q = self._search_edit.text().strip() if hasattr(self, "_search_edit") else ""
+        if raw_q:
+            from src.collection_filter import normalize_search_text  # noqa: PLC0415
+
+            inc_t, exc_t = parse_search_query(raw_q)
+            timeline = [
+                (e, el)
+                for e, el in timeline
+                if (hay := normalize_search_text(e.content or "")) is not None
+                and all(t in hay for t in inc_t)
+                and not any(t in hay for t in exc_t)
+            ]
+        return timeline
 
     def format_timeline_text(self) -> str:
         """Formatuje widoczne wpisy osi czasu (z czasami od aplikacji) do skopiowania."""
@@ -503,7 +621,43 @@ class PerfumeNotesTimelineWidget(QWidget):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
+        removed = next((e for e in self._entries if e.id == note_id), None)
+        if removed is not None:
+            w_snap = None
+            if hasattr(self._db, "get_wear_weather_map"):
+                w_snap = self._db.get_wear_weather_map().get(int(note_id))
+            self._deleted_notes_stack.append((removed, w_snap))
         self._db.delete_perfume_note(note_id)
+        if hasattr(self, "_btn_undo_del"):
+            self._btn_undo_del.setVisible(bool(self._deleted_notes_stack))
+        self.reload()
+        self.notesChanged.emit()
+
+    def _on_undo_delete_entry(self) -> None:
+        if self._db is None or not self._deleted_notes_stack:
+            return
+        raw_item = self._deleted_notes_stack.pop()
+        if isinstance(raw_item, tuple):
+            ent, w_snap = raw_item
+        else:
+            ent, w_snap = raw_item, None
+        restored = self._db.add_perfume_note(
+            int(ent.perfume_id),
+            ent.content,
+            entry_type=ent.entry_type,
+            created_at=ent.created_at,
+            session_id=ent.session_id,
+        )
+        if w_snap is not None and restored is not None and restored.id is not None and hasattr(self._db, "record_wear_weather"):
+            self._db.record_wear_weather(
+                int(restored.id),
+                float(w_snap.temp_c),
+                humidity_pct=w_snap.humidity_pct,
+                condition=w_snap.condition,
+                location_name=w_snap.location_name,
+            )
+        if hasattr(self, "_btn_undo_del"):
+            self._btn_undo_del.setVisible(bool(self._deleted_notes_stack))
         self.reload()
         self.notesChanged.emit()
 
@@ -569,6 +723,12 @@ class PerfumeNotesTimelineWidget(QWidget):
             type_lbl_txt = NOTE_ENTRY_TYPE_LABELS.get(entry.entry_type, "📝 Notatka")
             if entry.session_id is not None:
                 type_lbl_txt += " · ⚔️ Arena"
+            w_snap = self._weather_map.get(int(entry.id)) if entry.id is not None else None
+            if w_snap is not None:
+                w_icon = "🌧" if "deszcz" in str(getattr(w_snap, "condition", "")).lower() else "🌡"
+                cond_txt = f" {w_snap.condition}" if getattr(w_snap, "condition", "") else ""  # type: ignore[attr-defined]
+                hum_txt = f", {w_snap.humidity_pct:.0f}%" if getattr(w_snap, "humidity_pct", None) is not None else ""  # type: ignore[attr-defined]
+                type_lbl_txt += f" · {w_icon} {w_snap.temp_c:.1f}°C{hum_txt}{cond_txt}"  # type: ignore[attr-defined]
             tag_lbl = set_plain_text_format(QLabel(type_lbl_txt))
             tag_lbl.setStyleSheet(f"font-size: 10.5px; font-weight: 700; color: {p.blue}; background: transparent;")
             body_col.addWidget(tag_lbl)
@@ -625,6 +785,7 @@ class PerfumeNotesDialog(QDialog):
         *,
         session_id: int | None = None,
         spot_label: str = "",
+        blind_mode: bool = False,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -641,9 +802,25 @@ class PerfumeNotesDialog(QDialog):
         hdr.setProperty("sectionTitle", True)
         root.addWidget(hdr)
 
+        if blind_mode:
+            hint = set_plain_text_format(
+                QLabel(
+                    "🙈 Tryb ślepego testu: wcześniejsze notatki historyczne są ukryte, aby nie zdradzić tożsamości zapachu."
+                )
+            )
+            hint.setProperty("muted", True)
+            hint.setWordWrap(True)
+            root.addWidget(hint)
+
         self.timeline = PerfumeNotesTimelineWidget(palette=palette, compact=True, parent=self)
         self.timeline.set_database(db)
-        self.timeline.set_context(perfume_id, session_id=session_id, default_spot=spot_label)
+        self.timeline.set_context(
+            perfume_id,
+            session_id=session_id,
+            default_spot=spot_label,
+            perfume_title=title,
+            blind_mode=blind_mode,
+        )
         self.timeline.notesChanged.connect(self._mark_changed)
 
         scroll = QScrollArea()
@@ -656,7 +833,7 @@ class PerfumeNotesDialog(QDialog):
         btns.addStretch()
         btn_close = QPushButton("Zamknij")
         btn_close.setProperty("variant", "primary")
-        btn_close.clicked.connect(self.accept)
+        btn_close.clicked.connect(self.reject)
         btns.addWidget(btn_close)
         root.addLayout(btns)
 

@@ -94,7 +94,9 @@ class _PickPerfumeDialog(QDialog):
         self._search.setFocus()
 
     def _refill(self) -> None:
-        q = self._search.text().strip().casefold()
+        from src.collection_filter import normalize_search_text  # noqa: PLC0415
+
+        q = normalize_search_text(self._search.text())
         only_untested = self._chk_untested.isChecked()
         sort_mode = str(self._sort_combo.currentData() or "default")
 
@@ -102,7 +104,7 @@ class _PickPerfumeDialog(QDialog):
         for p in self._candidates:
             if p.id is None:
                 continue
-            if q and q not in p.display_title.casefold() and q not in (p.brand or "").casefold():
+            if q and q not in normalize_search_text(f"{p.display_title} {p.brand or ''}"):
                 continue
             st = self._stats_by_id.get(int(p.id))
             tests_cnt = st.sessions_count if st else 0
@@ -152,75 +154,154 @@ class _PickPerfumeDialog(QDialog):
 
 
 class _SessionPlanDialog(QDialog):
-    """Podgląd wygenerowanej serii kolejnych czwórek/par do zaplanowania jako testy w toku."""
+    """Podgląd wygenerowanej serii kolejnych czwórek/par z wyborem liczby rund i podzbioru do zapisania."""
 
     def __init__(
         self,
         plan: list[list[RankingSessionItem]],
         perfumes_by_id: dict[int, Perfume],
+        *,
+        generate_cb=None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self._plan = plan
-        self._perfumes_by_id = perfumes_by_id
-        self.save_as_active = False
+        from PySide6.QtWidgets import QSpinBox  # noqa: PLC0415
 
-        self.setWindowTitle(f"Plan serii testów ({len(plan)} rund)")
-        self.resize(680, 440)
+        super().__init__(parent)
+        self._plan = list(plan)
+        self._perfumes_by_id = perfumes_by_id
+        self._generate_cb = generate_cb
+        self.save_as_active = False
+        self.load_first_round = False
+        self.selected_rounds: list[list[RankingSessionItem]] = list(plan)
+
+        self.setWindowTitle(f"Plan serii testów ({len(self._plan)} rund)")
+        self.resize(720, 480)
         self.setModal(True)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
-        hdr = QLabel(f"📅 Wygenerowany plan {len(plan)} optymalnych rund (bez powtarzania par)")
-        hdr.setProperty("sectionTitle", True)
-        root.addWidget(hdr)
+        top_row = QHBoxLayout()
+        self._hdr = QLabel(f"📅 Wygenerowany plan {len(self._plan)} optymalnych rund (bez powtarzania par)")
+        self._hdr.setProperty("sectionTitle", True)
+        top_row.addWidget(self._hdr, 1)
+        if self._generate_cb is not None:
+            top_row.addWidget(QLabel("Rund:"))
+            self._count_spin = QSpinBox()
+            self._count_spin.setRange(1, 20)
+            self._count_spin.setValue(max(1, min(20, len(self._plan) or 5)))
+            self._btn_regen = QPushButton("🔄 Przelicz")
+            self._btn_regen.setAutoDefault(False)
+            self._btn_regen.clicked.connect(self._regenerate_plan)
+            top_row.addWidget(self._count_spin)
+            top_row.addWidget(self._btn_regen)
+        root.addLayout(top_row)
 
-        tbl = QTableWidget(len(plan), 2)
-        tbl.setHorizontalHeaderLabels(["Runda", "Skład i strefy aplikacji"])
-        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        tbl.verticalHeader().setVisible(False)
-        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for row, items in enumerate(plan):
-            r_it = QTableWidgetItem(f"Runda #{row + 1}")
-            r_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            parts = []
-            for it in items:
-                p = perfumes_by_id.get(it.perfume_id)
-                title = p.display_title if p else f"ID {it.perfume_id}"
-                parts.append(f"{it.spot_label}: {title}")
-            tbl.setItem(row, 0, r_it)
-            tbl.setItem(row, 1, QTableWidgetItem("  |  ".join(parts)))
-            tbl.setRowHeight(row, 34)
-        root.addWidget(tbl, 1)
+        self._tbl = QTableWidget(0, 2)
+        self._tbl.setHorizontalHeaderLabels(["Runda (zaznacz do zapisu)", "Skład i strefy aplikacji"])
+        self._tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._tbl.verticalHeader().setVisible(False)
+        self._tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self._tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self._tbl.itemChanged.connect(lambda _it: self._sync_save_btn_label())
+        root.addWidget(self._tbl, 1)
 
         btns = QHBoxLayout()
+        btn_all = QPushButton("Wszystkie")
+        btn_all.setAutoDefault(False)
+        btn_all.clicked.connect(lambda: self._set_all_rounds_checked(True))
+        btn_none = QPushButton("Żadne")
+        btn_none.setAutoDefault(False)
+        btn_none.clicked.connect(lambda: self._set_all_rounds_checked(False))
         self._btn_copy = QPushButton("📋 Kopiuj plan")
         self._btn_copy.setAutoDefault(False)
         self._btn_copy.clicked.connect(self._copy_plan)
+        self._btn_load_first = QPushButton("▶ Wczytaj Rundę #1")
+        self._btn_load_first.setAutoDefault(False)
+        self._btn_load_first.clicked.connect(self._on_load_first)
+        btns.addWidget(btn_all)
+        btns.addWidget(btn_none)
         btns.addWidget(self._btn_copy)
+        btns.addWidget(self._btn_load_first)
         btns.addStretch()
         btn_close = QPushButton("Zamknij")
         btn_close.setAutoDefault(False)
         btn_close.clicked.connect(self.reject)
-        btn_save = QPushButton("⏳ Zapisz wszystkie jako testy w toku")
-        btn_save.setProperty("variant", "primary")
-        btn_save.setDefault(True)
-        btn_save.clicked.connect(self._on_save_all)
+        self._btn_save = QPushButton("⏳ Zapisz zaznaczone jako testy w toku")
+        self._btn_save.setProperty("variant", "primary")
+        self._btn_save.setDefault(True)
+        self._btn_save.clicked.connect(self._on_save_all)
         btns.addWidget(btn_close)
-        btns.addWidget(btn_save)
+        btns.addWidget(self._btn_save)
         root.addLayout(btns)
 
         self._copy_reset_timer = QTimer(self)
         self._copy_reset_timer.setSingleShot(True)
         self._copy_reset_timer.setInterval(2000)
         self._copy_reset_timer.timeout.connect(lambda: self._btn_copy.setText("📋 Kopiuj plan"))
+        self._populate_plan()
+
+    def _populate_plan(self) -> None:
+        self._tbl.blockSignals(True)
+        try:
+            self._tbl.setRowCount(len(self._plan))
+            for row, items in enumerate(self._plan):
+                r_it = QTableWidgetItem(f"Runda #{row + 1}")
+                r_it.setFlags(r_it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                r_it.setCheckState(Qt.CheckState.Checked)
+                r_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                parts = []
+                for it in items:
+                    p = self._perfumes_by_id.get(it.perfume_id)
+                    title = p.display_title if p else f"ID {it.perfume_id}"
+                    parts.append(f"{it.spot_label}: {title}")
+                self._tbl.setItem(row, 0, r_it)
+                self._tbl.setItem(row, 1, QTableWidgetItem("  |  ".join(parts)))
+                self._tbl.setRowHeight(row, 34)
+        finally:
+            self._tbl.blockSignals(False)
+        self.setWindowTitle(f"Plan serii testów ({len(self._plan)} rund)")
+        self._hdr.setText(f"📅 Wygenerowany plan {len(self._plan)} optymalnych rund (bez powtarzania par)")
+        self._btn_copy.setEnabled(bool(self._plan))
+        self._btn_load_first.setEnabled(bool(self._plan))
+        self._sync_save_btn_label()
+
+    def _set_all_rounds_checked(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self._tbl.blockSignals(True)
+        for row in range(self._tbl.rowCount()):
+            it = self._tbl.item(row, 0)
+            if it is not None:
+                it.setCheckState(state)
+        self._tbl.blockSignals(False)
+        self._sync_save_btn_label()
+
+    def _selected_plan_rounds(self) -> list[list[RankingSessionItem]]:
+        out: list[list[RankingSessionItem]] = []
+        for row, items in enumerate(self._plan):
+            it = self._tbl.item(row, 0)
+            if it is None or it.checkState() == Qt.CheckState.Checked:
+                out.append(items)
+        return out
+
+    def _sync_save_btn_label(self) -> None:
+        cnt = len(self._selected_plan_rounds())
+        self._btn_save.setEnabled(cnt > 0)
+        self._btn_save.setText(f"⏳ Zapisz zaznaczone jako testy w toku ({cnt})")
+
+    def _regenerate_plan(self) -> None:
+        if self._generate_cb is None:
+            return
+        new_plan = list(self._generate_cb(int(self._count_spin.value())))
+        if new_plan:
+            self._plan = new_plan
+            self._populate_plan()
 
     def _copy_plan(self) -> None:
         lines = []
-        for idx, items in enumerate(self._plan, start=1):
+        chosen = self._selected_plan_rounds() or self._plan
+        for idx, items in enumerate(chosen, start=1):
             parts = []
             for it in items:
                 p = self._perfumes_by_id.get(it.perfume_id)
@@ -232,9 +313,27 @@ class _SessionPlanDialog(QDialog):
             self._btn_copy.setText("✓ Skopiowano")
             self._copy_reset_timer.start()
 
+    def _on_load_first(self) -> None:
+        chosen = self._selected_plan_rounds() or self._plan
+        if not chosen:
+            return
+        self.selected_rounds = [chosen[0]]
+        self.load_first_round = True
+        self.save_as_active = False
+        self.accept()
+
     def _on_save_all(self) -> None:
+        chosen = self._selected_plan_rounds()
+        if not chosen:
+            return
+        self.selected_rounds = chosen
         self.save_as_active = True
         self.accept()
+
+    def done(self, result: int) -> None:
+        if self._copy_reset_timer.isActive():
+            self._copy_reset_timer.stop()
+        super().done(result)
 
 
 class HeadToHeadDialog(QDialog):

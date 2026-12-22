@@ -55,7 +55,7 @@ def test_detail_panel_price_history_button_uses_self_perfume(tmp_path: Path, mon
         assert db.record_price_snapshot(added.id, 390.0, 100.0, 390.0) is True
 
         panel = PerfumeDetailPanel()
-        panel.notes_timeline.set_database(db)
+        panel.set_notes_db(db)
         panel.set_perfume(added)
         assert not panel._btn_price_history.isHidden()
 

@@ -1,0 +1,337 @@
+"""Opcjonalny, domyślnie WYŁĄCZONY serwer LAN Companion (Wi-Fi) do logowania noszenia i podglądu kolekcji z telefonu."""
+
+from __future__ import annotations
+
+import contextlib
+import html
+import json
+import secrets
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from PySide6.QtCore import QObject, Signal
+
+from src.models import Perfume
+
+_MAX_BODY_BYTES = 16_384
+
+
+def _local_lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            ip = str(s.getsockname()[0])
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip and not ip.startswith(("127.", "169.254.")):
+                return str(ip)
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def _companion_page_html(token: str) -> str:
+    safe_tok = html.escape(token)
+    return f"""<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MojePerfumy LAN</title>
+<style>
+body{{font-family:system-ui,sans-serif;background:#101218;color:#eceff4;margin:0;padding:12px}}
+h1{{font-size:18px;color:#e5b55c;margin:0 0 10px}}
+.card{{background:#181c26;border:1px solid #2b3242;border-radius:10px;padding:10px;margin-bottom:8px}}
+button,input,select{{background:#232838;color:#eceff4;border:1px solid #394157;border-radius:8px;padding:7px 10px;font-size:14px}}
+button.pri{{background:#e5b55c;color:#111;border:none;font-weight:700}}
+.row{{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}}
+.meta{{color:#9aa4b8;font-size:12px}}
+</style>
+</head>
+<body>
+<h1>📡 MojePerfumy — Tryb Telefonu (LAN)</h1>
+<div class="card">
+  <div class="row">
+    <input id="wn" placeholder="Szybko dodaj na Listę Życzeń..." style="flex:1">
+    <button class="pri" onclick="addWish()">+ Życzenie</button>
+  </div>
+  <div class="row">
+    <input id="note_txt" placeholder="Opcjonalna treść notatki do Dziennika..." style="flex:1">
+    <button onclick="load(true)">↻ Odśwież</button>
+  </div>
+  <div id="msg" class="meta" style="margin-top:6px"></div>
+</div>
+<div class="row"><input id="q" placeholder="Szukaj w kolekcji..." oninput="render(true)" style="flex:1"></div>
+<div id="cnt" class="meta" style="margin-bottom:6px"></div>
+<div id="list"></div>
+<div id="more-wrap"></div>
+<script>
+const TOK="{safe_tok}";
+const PAGE_SIZE=120;
+let ITEMS=[],currentLimit=PAGE_SIZE;
+function esc(s){{return String(s??'').replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));}}
+async function load(showFeedback=false){{
+  const r=await fetch('/api/items?token='+encodeURIComponent(TOK));
+  if(!r.ok){{document.getElementById('msg').textContent='Brak autoryzacji lub serwer zatrzymany';return;}}
+  ITEMS=await r.json();render(true);
+  if(showFeedback)document.getElementById('msg').textContent=`✓ Odświeżono listę (${{ITEMS.length}} pozycji)`;
+}}
+function render(resetLimit=true){{
+  if(resetLimit)currentLimit=PAGE_SIZE;
+  const q=document.getElementById('q').value.trim().toLowerCase();
+  const rows=ITEMS.filter(x=>!q||[x.name,x.tier||'',x.volume||''].join(' ').toLowerCase().includes(q));
+  const shown=rows.slice(0,currentLimit);
+  document.getElementById('cnt').textContent=`Pokazano: ${{shown.length}} / ${{rows.length}}`;
+  document.getElementById('list').innerHTML=shown.map(x=>`<div class="card">
+    <b>${{esc(x.name)}}</b> <span class="meta">${{esc(x.tier||'')}} ${{esc(x.volume||'')}}</span>
+    <div class="row">
+      <button onclick="logWearWithNote(${{x.id}},'start','Aplikacja z telefonu')">🧴 Start</button>
+      <button onclick="logWearWithNote(${{x.id}},'projection','Projekcja OK')">📡 Projekcja</button>
+      <button onclick="logWearWithNote(${{x.id}},'fade','Zanik')">💨 Zanik</button>
+      <button onclick="logNote(${{x.id}})">📝 Notatka</button>
+    </div>
+  </div>`).join('');
+  const rem=rows.length-shown.length;
+  document.getElementById('more-wrap').innerHTML=rem>0?`<button id="more-btn" style="width:100%;margin-top:6px">Pokaż więcej (pozostało ${{rem}})</button>`:'';
+  const mb=document.getElementById('more-btn');
+  if(mb)mb.onclick=()=>{{currentLimit+=PAGE_SIZE;render(false);}};
+}}
+async function logWear(id,t,txt){{
+  try{{
+    const r=await fetch('/api/wear?token='+encodeURIComponent(TOK),{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{perfume_id:id,entry_type:t,content:txt}})}});
+    if(r.ok){{document.getElementById('msg').textContent='✓ Zapisano wpis w Dzienniku';return true;}}
+    const d=await r.json().catch(()=>({{}}));
+    document.getElementById('msg').textContent='⚠ Błąd zapisu: '+(d.error||('HTTP '+r.status));
+    return false;
+  }}catch(_e){{
+    document.getElementById('msg').textContent='⚠ Brak połączenia z serwerem aplikacji';
+    return false;
+  }}
+}}
+async function logWearWithNote(id,t,fallback){{
+  const el=document.getElementById('note_txt');
+  const custom=(el.value||'').trim();
+  if(await logWear(id,t,custom||fallback)&&custom)el.value='';
+}}
+async function logNote(id){{
+  const el=document.getElementById('note_txt');
+  const txt=(el.value||'').trim()||'Notatka z telefonu';
+  if(await logWear(id,'note',txt))el.value='';
+}}
+async function addWish(){{
+  const n=document.getElementById('wn').value.trim();if(!n)return;
+  try{{
+    const r=await fetch('/api/wishlist?token='+encodeURIComponent(TOK),{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{name:n}})}});
+    if(r.ok){{document.getElementById('wn').value='';document.getElementById('msg').textContent='✓ Przekazano na Listę Życzeń: '+n;return;}}
+    const d=await r.json().catch(()=>({{}}));
+    document.getElementById('msg').textContent=r.status===409?('ℹ Już na Liście Życzeń: '+n):('⚠ Nie udało się dodać: '+(d.error||('HTTP '+r.status)));
+  }}catch(_e){{
+    document.getElementById('msg').textContent='⚠ Brak połączenia z serwerem aplikacji';
+  }}
+}}
+load(false);
+</script>
+</body></html>"""
+
+
+class _CompanionHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int], companion: LanCompanionServer) -> None:
+        self.companion = companion
+        super().__init__(server_address, _CompanionHandler)
+
+
+class _CompanionHandler(BaseHTTPRequestHandler):
+    def log_message(self, _format: str, *_args: object) -> None:
+        return
+
+    def _send_json(self, status: int, data: object) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_token(self) -> bool:
+        qs = parse_qs(urlparse(self.path).query)
+        tok = (qs.get("token") or [""])[0]
+        expected = self.server.companion.token  # type: ignore[attr-defined]
+        return bool(tok and expected and secrets.compare_digest(tok.encode("utf-8"), expected.encode("utf-8")))
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if not self._check_token():
+            self._send_json(403, {"error": "forbidden"})
+            return
+        if parsed.path in ("/", "/index.html"):
+            body = _companion_page_html(self.server.companion.token).encode("utf-8")  # type: ignore[attr-defined]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/api/items":
+            items = self.server.companion.snapshot_items()  # type: ignore[attr-defined]
+            self._send_json(200, items)
+            return
+        self._send_json(404, {"error": "not_found"})
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if not self._check_token():
+            self._send_json(403, {"error": "forbidden"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._send_json(400, {"error": "invalid_length"})
+            return
+        if length <= 0 or length > _MAX_BODY_BYTES:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "invalid_body"})
+            return
+        comp: LanCompanionServer = self.server.companion  # type: ignore[attr-defined]
+        if parsed.path == "/api/wear":
+            raw_pid = payload.get("perfume_id")
+            if isinstance(raw_pid, bool):
+                self._send_json(400, {"error": "invalid_wear"})
+                return
+            try:
+                pid = int(raw_pid or 0)
+            except (ValueError, TypeError):
+                self._send_json(400, {"error": "invalid_wear"})
+                return
+            etype = str(payload.get("entry_type") or "start")
+            content = str(payload.get("content") or "Aplikacja z telefonu")[:200]
+            if pid <= 0 or etype not in ("start", "projection", "fade", "note"):
+                self._send_json(400, {"error": "invalid_wear"})
+                return
+            if not comp.has_owned_item(pid):
+                self._send_json(404, {"error": "nieznany zapach w kolekcji"})
+                return
+            comp.wearLogged.emit(pid, etype, content)
+            self._send_json(200, {"ok": True})
+            return
+        if parsed.path == "/api/wishlist":
+            name = str(payload.get("name") or "").strip()[:120]
+            if not name:
+                self._send_json(400, {"error": "empty_name"})
+                return
+            if comp.has_wishlist_name(name):
+                self._send_json(409, {"error": "już na liście życzeń"})
+                return
+            comp.record_wishlist_name(name)
+            comp.wishlistAddRequested.emit(name)
+            self._send_json(200, {"ok": True})
+            return
+        self._send_json(404, {"error": "not_found"})
+
+
+class LanCompanionServer(QObject):
+    """Lekki, ręcznie uruchamiany serwer LAN z uwierzytelnianiem tokenem."""
+
+    wearLogged = Signal(int, str, str)  # perfume_id, entry_type, content
+    wishlistAddRequested = Signal(str)  # name
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        self._server: _CompanionHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._snapshot: list[dict[str, object]] = []
+        self._owned_ids: set[int] = set()
+        self._wishlist_names: set[str] = set()
+        self.token: str = ""
+        self.port: int = 0
+        self.bind_host: str = "127.0.0.1"
+
+    @property
+    def is_running(self) -> bool:
+        return self._server is not None
+
+    @property
+    def access_url(self) -> str:
+        if not self._server or not self.port:
+            return ""
+        shown_ip = _local_lan_ip() if self.bind_host == "0.0.0.0" else self.bind_host
+        return f"http://{shown_ip}:{self.port}/?token={self.token}"
+
+    def set_items_snapshot(self, perfumes: list[Perfume]) -> None:
+        snap = [
+            {"id": int(p.id), "name": p.display_title, "tier": p.tier, "volume": p.volume}
+            for p in perfumes
+            if p.id is not None and p.list_type == "owned"
+        ]
+        owned_ids = {int(p.id) for p in perfumes if p.id is not None and p.list_type == "owned"}
+        wl_names = {p.display_title.strip().casefold() for p in perfumes if p.list_type == "wishlist" and p.display_title.strip()}
+        with self._lock:
+            self._snapshot = snap
+            self._owned_ids = owned_ids
+            self._wishlist_names = wl_names
+
+    def has_owned_item(self, perfume_id: int) -> bool:
+        with self._lock:
+            return int(perfume_id) in self._owned_ids
+
+    def has_wishlist_name(self, name: str) -> bool:
+        key = (name or "").strip().casefold()
+        with self._lock:
+            return bool(key and key in self._wishlist_names)
+
+    def record_wishlist_name(self, name: str) -> None:
+        key = (name or "").strip().casefold()
+        if key:
+            with self._lock:
+                self._wishlist_names.add(key)
+
+    def snapshot_items(self) -> list[dict[str, object]]:
+        with self._lock:
+            return list(self._snapshot)
+
+    def start(self, *, port: int = 0, allow_lan: bool = False) -> bool:
+        if self._server is not None:
+            return True
+        host = "0.0.0.0" if allow_lan else "127.0.0.1"
+        self.token = secrets.token_urlsafe(16)
+        self.bind_host = host
+        try:
+            srv = _CompanionHTTPServer((host, int(port)), self)
+        except OSError:
+            return False
+        self._server = srv
+        self.port = int(srv.server_address[1])
+        self._thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        srv = self._server
+        self._server = None
+        self.port = 0
+        self.token = ""
+        if srv is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                srv.shutdown()
+                srv.server_close()
+        if self._thread is not None:
+            with contextlib.suppress(RuntimeError):
+                self._thread.join(timeout=1.5)
+            self._thread = None

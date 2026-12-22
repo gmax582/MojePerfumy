@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -50,6 +51,7 @@ class _DecodeImageTask(QRunnable):
             if p.exists():
                 reader = QImageReader(str(p))
                 reader.setAutoTransform(True)
+                reader.setAllocationLimit(64)
                 orig_size = reader.size()
                 if orig_size.isValid() and (orig_size.width() > self._target_w or orig_size.height() > self._target_h):
                     scaled = orig_size.scaled(self._target_w, self._target_h, Qt.AspectRatioMode.KeepAspectRatio)
@@ -78,6 +80,8 @@ class PixmapCache:
     """LRU cache miniaturek HiDPI z negatywnym cache'owaniem i asynchronicznym ładowaniem poza paint()."""
 
     MAX_ENTRIES: ClassVar[int] = 300
+    _MAX_PATH_GENERATIONS: ClassVar[int] = 1000
+    _gen_lock: ClassVar[threading.Lock] = threading.Lock()
     _cache: ClassVar[OrderedDict[str, QPixmap | None]] = OrderedDict()
     _in_flight: ClassVar[dict[str, tuple[int, list[Callable[[], None]]]]] = {}
     _global_generation: ClassVar[int] = 0
@@ -86,7 +90,8 @@ class PixmapCache:
 
     @classmethod
     def _current_generation_for_path(cls, path: str) -> int:
-        return max(cls._global_generation, cls._path_generations.get(path, 0))
+        with cls._gen_lock:
+            return max(cls._global_generation, cls._path_generations.get(path, 0))
 
     @classmethod
     def _path_from_key(cls, key: str) -> str:
@@ -135,8 +140,12 @@ class PixmapCache:
             cls._store(key, None)
 
         for cb in callbacks:
-            with contextlib.suppress(RuntimeError):
+            try:
                 cb()
+            except RuntimeError:
+                pass
+            except Exception:  # noqa: BLE001
+                pass
 
     @classmethod
     def get(cls, path: str, width: int, height: int, *, dpr: float = 1.0) -> QPixmap | None:
@@ -150,21 +159,32 @@ class PixmapCache:
             return cls._cache[key]
 
         p = Path(path)
-        if not p.exists():
+        if not p.is_file():
             cls._store(key, None)
             return None
 
-        pix = QPixmap(str(p))
-        if pix.isNull():
+        target_w = max(1, round(width * safe_dpr))
+        target_h = max(1, round(height * safe_dpr))
+        try:
+            reader = QImageReader(str(p))
+            reader.setAutoTransform(True)
+            reader.setAllocationLimit(64)
+            src_size = reader.size()
+            if src_size.isValid() and (src_size.width() > target_w or src_size.height() > target_h):
+                reader.setScaledSize(src_size.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio))
+            img = reader.read()
+        except OSError:
             cls._store(key, None)
             return None
-
-        scaled = pix.scaled(
-            max(1, round(width * safe_dpr)),
-            max(1, round(height * safe_dpr)),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
+        if img.isNull():
+            cls._store(key, None)
+            return None
+        if img.width() > target_w or img.height() > target_h:
+            img = img.scaled(target_w, target_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        scaled = QPixmap.fromImage(img)
+        if scaled.isNull():
+            cls._store(key, None)
+            return None
         scaled.setDevicePixelRatio(safe_dpr)
         cls._store(key, scaled)
         return scaled
@@ -225,7 +245,13 @@ class PixmapCache:
         """Usuwa wpisy dla wskazanej ścieżki (np. po pobraniu nowej miniatury na dysk)."""
         if not path:
             return
-        cls._path_generations[path] = cls._current_generation_for_path(path) + 1
+        with cls._gen_lock:
+            if len(cls._path_generations) >= cls._MAX_PATH_GENERATIONS:
+                cls._global_generation += 1
+                cls._path_generations.clear()
+            else:
+                cur_gen = max(cls._global_generation, cls._path_generations.get(path, 0))
+                cls._path_generations[path] = cur_gen + 1
         prefix = f"{path}|"
         for k in [key for key in cls._cache if key.startswith(prefix)]:
             cls._cache.pop(k, None)
@@ -234,7 +260,8 @@ class PixmapCache:
 
     @classmethod
     def clear(cls) -> None:
-        cls._global_generation += 1
-        cls._path_generations.clear()
+        with cls._gen_lock:
+            cls._global_generation += 1
+            cls._path_generations.clear()
         cls._cache.clear()
         cls._in_flight.clear()

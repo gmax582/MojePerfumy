@@ -6,12 +6,13 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QStringListModel, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QComboBox,
+    QCompleter,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -27,16 +28,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.enrichment import classify_supported_url, open_external_url, parse_parfumo_text
+from src.enrichment import classify_supported_url, open_external_url
 from src.models import ITEM_KINDS, QUICK_TAGS, Perfume, Shop
-from src.pricing import build_price_summary, format_cross_shop_offers
-from src.similarity_checker import find_similar_in_collection
+from src.ui.detail_panel_parfumo_mixin import DetailPanelParfumoMixin
+from src.ui.detail_panel_sections_mixin import DetailPanelSectionsMixin
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import (
-    AccordBarsWidget,
     FlowLayout,
-    MetricBarsWidget,
-    NotePyramidWidget,
     PerfumeNotesTimelineWidget,
     PixmapCache,
     clear_layout_widgets,
@@ -57,7 +55,7 @@ _NONE_RATING = -0.1
 _NONE_PCT = -1.0
 
 
-class PerfumeDetailPanel(QWidget):
+class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWidget):
     """Prawy panel ze wszystkimi właściwościami perfuma oraz edytorem notatek."""
 
     userFieldsChanged = Signal(object)  # Perfume
@@ -71,14 +69,24 @@ class PerfumeDetailPanel(QWidget):
     comparePairRequested = Signal(object, object)  # candidate Perfume, owned Perfume
     customImageRequested = Signal(object, object)  # Perfume, QImage | str | None
     layeringRequested = Signal(object)  # Perfume -> otwiera Konstruktor Layeringu
+    shopOfferClicked = Signal(int)  # perfume_id oferty sklepowej
+    quickWearRequested = Signal(object)  # Perfume -> szybkie „🧴 Start aplikacji”
+    sendToArenaRequested = Signal(object)  # Perfume -> szybkie wysłanie do Areny Testów
+    parfumoUndoSnapshot = Signal(object, object, str)  # Perfume, prev_state_dict, label
+    termFilterClicked = Signal(str)  # akord lub nuta kliknięta w panelu
+    openNotesDialogRequested = Signal(object)  # Perfume -> pełne okno Dziennika
+    rankBadgeClicked = Signal(object)  # Perfume -> ustaw #N
 
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
         self._perfume: Perfume | None = None
         self._owned_provider: Callable[[], list[Perfume]] | None = None
+        self._wishlist_provider: Callable[[], list[Perfume]] | None = None
         self._shop_provider: Callable[[], list[Perfume]] | None = None
         self._shop_offers_lookup: Callable[[Perfume], list[Perfume]] | None = None
+        self._price_history_provider: Callable[[int, int], list[dict]] | None = None
+        self._price_history_provider_is_custom: bool = False
         self._available_shops: list[Shop] = []
         self._loading = False
         self._metrics_dirty = False
@@ -88,6 +96,9 @@ class PerfumeDetailPanel(QWidget):
         self._saved_snapshot: tuple[str, str, str, float] | None = None
         self._pending_thumb: tuple[int | None, str] = (None, "")
         self._pf_expanded = False
+        self._spec_expanded = False
+        self._spec_dirty = False
+        self.last_save_included_specs = False
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(350)
@@ -143,7 +154,10 @@ class PerfumeDetailPanel(QWidget):
         self._build_section_jump_bar()
         self._build_notes_card()
         self._build_parfumo_card()
+        self._build_manual_specs_card()
         self._build_external_cards()
+        self._accord_bars.termClicked.connect(self.termFilterClicked.emit)
+        self._pyramid_widget.termClicked.connect(self.termFilterClicked.emit)
 
         self._content_layout.addStretch()
         self._scroll.setWidget(content)
@@ -176,8 +190,8 @@ class PerfumeDetailPanel(QWidget):
         act_file_img = img_menu.addAction("📂 Wybierz plik z dysku...")
         act_file_img.triggered.connect(self._on_pick_custom_image_file)
         img_menu.addSeparator()
-        act_clear_img = img_menu.addAction("✕ Usuń zdjęcie")
-        act_clear_img.triggered.connect(self._on_clear_custom_image)
+        self._act_clear_img = img_menu.addAction("✕ Usuń zdjęcie")
+        self._act_clear_img.triggered.connect(self._on_clear_custom_image)
         btn_img_menu.setMenu(img_menu)
         img_col.addWidget(btn_img_menu, 0, Qt.AlignmentFlag.AlignHCenter)
         top_row.addLayout(img_col, 0)
@@ -195,6 +209,13 @@ class PerfumeDetailPanel(QWidget):
         name_row.addWidget(self._name_edit, 1)
 
         self._rank_pill = set_plain_text_format(QLabel("#1"))
+        self._rank_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._rank_pill.setToolTip("Kliknij, aby ustawić dokładną pozycję w rankingu (#N)")
+        self._rank_pill.mousePressEvent = lambda ev: (  # type: ignore[method-assign]
+            self.rankBadgeClicked.emit(self._perfume)
+            if (ev.button() == Qt.MouseButton.LeftButton and self._perfume is not None)
+            else None
+        )
         name_row.addWidget(self._rank_pill)
         info_col.addLayout(name_row)
 
@@ -250,6 +271,14 @@ class PerfumeDetailPanel(QWidget):
         self._btn_layering.setToolTip("Dobierz partnera z Kolekcji do łączenia na skórze (Harmonia / Kontrast / Trwałość)")
         self._btn_layering.clicked.connect(self._on_layering_clicked)
 
+        self._btn_quick_wear = QPushButton("🧴 Start")
+        self._btn_quick_wear.setToolTip("Szybko zaloguj dzisiejszą aplikację tego zapachu w Dzienniku")
+        self._btn_quick_wear.clicked.connect(self._on_quick_wear_clicked)
+
+        self._btn_send_arena = QPushButton("⚔️ Arena")
+        self._btn_send_arena.setToolTip("Przejdź do Areny Testów z tym zapachem")
+        self._btn_send_arena.clicked.connect(self._on_send_arena_clicked)
+
         self._btn_delete = QPushButton("🗑 Usuń")
         self._btn_delete.setProperty("variant", "danger")
         self._btn_delete.clicked.connect(self._on_delete_clicked)
@@ -257,6 +286,8 @@ class PerfumeDetailPanel(QWidget):
         for btn in (
             self._btn_refresh,
             self._btn_manage_links,
+            self._btn_quick_wear,
+            self._btn_send_arena,
             self._btn_layering,
             self._btn_move_list,
             self._btn_move_to_owned,
@@ -325,13 +356,21 @@ class PerfumeDetailPanel(QWidget):
         self._rating_spin.setRange(0.0, 10.0)
         self._rating_spin.setSingleStep(0.5)
         self._rating_spin.setDecimals(1)
+        self._rating_spin.setSpecialValueText("—")
         self._rating_spin.setSuffix(" / 10")
         self._rating_spin.setFixedWidth(116)
         install_no_wheel_without_focus(self._rating_spin)
         self._rating_spin.valueChanged.connect(self._schedule_save)
 
+        btn_clr_rating = QPushButton("✕")
+        btn_clr_rating.setProperty("variant", "icon")
+        btn_clr_rating.setFixedSize(26, 26)
+        btn_clr_rating.setToolTip("Wyczyść ocenę (ustaw brak oceny)")
+        btn_clr_rating.clicked.connect(lambda: self._rating_spin.setValue(0.0))
+
         controls_row.addWidget(r_lbl)
         controls_row.addWidget(self._rating_spin)
+        controls_row.addWidget(btn_clr_rating)
 
         t_lbl = QLabel("Tier:")
         t_lbl.setProperty("muted", True)
@@ -350,13 +389,26 @@ class PerfumeDetailPanel(QWidget):
         controls_row.addStretch()
         nl.addLayout(controls_row)
 
-        meta_inputs = QHBoxLayout()
-        meta_inputs.setSpacing(10)
+        def _meta_cell(*widgets: QWidget) -> QWidget:
+            cell = QWidget()
+            cell.setObjectName("MetaCell")
+            cell.setStyleSheet("#MetaCell { background: transparent; }")
+            cl = QHBoxLayout(cell)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(5)
+            for w in widgets:
+                cl.addWidget(w)
+            return cell
+
+        meta_host = QWidget()
+        meta_host.setObjectName("MetaInputsHost")
+        meta_host.setStyleSheet("#MetaInputsHost { background: transparent; }")
+        meta_inputs = FlowLayout(meta_host, margin=0, h_spacing=12, v_spacing=6)
         v_lbl = QLabel("Pojemność:")
         v_lbl.setProperty("muted", True)
         self._volume_edit = QLineEdit()
         self._volume_edit.setPlaceholderText("np. 1ml, 10ml, 100ml")
-        self._volume_edit.setFixedWidth(130)
+        self._volume_edit.setFixedWidth(108)
         self._volume_edit.textChanged.connect(self._schedule_save)
 
         k_lbl = QLabel("Forma:")
@@ -364,30 +416,63 @@ class PerfumeDetailPanel(QWidget):
         self._kind_combo = QComboBox()
         self._kind_combo.setEditable(True)
         self._kind_combo.addItems(list(ITEM_KINDS))
-        self._kind_combo.setFixedWidth(130)
+        self._kind_combo.setFixedWidth(116)
         install_no_wheel_without_focus(self._kind_combo)
         self._kind_combo.currentTextChanged.connect(self._schedule_save)
 
-        rem_lbl = QLabel("Pozostało:")
-        rem_lbl.setProperty("muted", True)
+        pr_lbl = QLabel("Cena:")
+        pr_lbl.setProperty("muted", True)
+        self._price_edit = QLineEdit()
+        self._price_edit.setPlaceholderText("np. 120 zł")
+        self._price_edit.setToolTip("Własna cena zakupu lub oferty sklepowej (używana do przelicznika zł/100ml, okazji i koszyka)")
+        self._price_edit.setFixedWidth(96)
+        self._price_edit.textChanged.connect(self._schedule_save)
+
+        self._rem_lbl = QLabel("Pozostało:")
+        self._rem_lbl.setProperty("muted", True)
         self._remaining_spin = QSpinBox()
         self._remaining_spin.setRange(-1, 100)
         self._remaining_spin.setSingleStep(5)
         self._remaining_spin.setSpecialValueText("—")
         self._remaining_spin.setSuffix("%")
-        self._remaining_spin.setFixedWidth(84)
+        self._remaining_spin.setFixedWidth(78)
         self._remaining_spin.setToolTip("Szacowany poziom pozostałego płynu w flakonie/odlewce (0–100%, '—' = nieśledzony)")
         install_no_wheel_without_focus(self._remaining_spin)
         self._remaining_spin.valueChanged.connect(self._schedule_save)
 
-        meta_inputs.addWidget(v_lbl)
-        meta_inputs.addWidget(self._volume_edit)
-        meta_inputs.addWidget(k_lbl)
-        meta_inputs.addWidget(self._kind_combo)
-        meta_inputs.addWidget(rem_lbl)
-        meta_inputs.addWidget(self._remaining_spin)
-        meta_inputs.addStretch()
-        nl.addLayout(meta_inputs)
+        self._btn_rem_minus = QPushButton("−5%")
+        self._btn_rem_minus.setProperty("variant", "ghost")
+        self._btn_rem_minus.setStyleSheet("padding: 2px 6px; font-size: 10.5px;")
+        self._btn_rem_minus.setToolTip("Odejmij 5% z pozostałego poziomu płynu")
+        self._btn_rem_minus.clicked.connect(self._on_decrement_remaining_pct)
+
+        self._btn_rem_plus = QPushButton("+5%")
+        self._btn_rem_plus.setProperty("variant", "ghost")
+        self._btn_rem_plus.setStyleSheet("padding: 2px 6px; font-size: 10.5px;")
+        self._btn_rem_plus.setToolTip("Dodaj 5% do pozostałego poziomu płynu")
+        self._btn_rem_plus.clicked.connect(self._on_increment_remaining_pct)
+
+        self._btn_rem_full = QPushButton("100%")
+        self._btn_rem_full.setProperty("variant", "ghost")
+        self._btn_rem_full.setStyleSheet("padding: 2px 6px; font-size: 10.5px;")
+        self._btn_rem_full.setToolTip("Ustaw pełny flakon (100%)")
+        self._btn_rem_full.clicked.connect(lambda: self._remaining_spin.setValue(100))
+
+        btn_vol_presets = QPushButton("Poj. ▾")
+        btn_vol_presets.setProperty("variant", "ghost")
+        btn_vol_presets.setStyleSheet("padding: 2px 6px; font-size: 10.5px;")
+        btn_vol_presets.setToolTip("Szybkie presety pojemności")
+        vol_menu = QMenu(btn_vol_presets)
+        for vtxt in ("1ml", "2ml", "5ml", "10ml", "30ml", "50ml", "75ml", "100ml", "125ml", "200ml"):
+            vol_menu.addAction(vtxt, lambda v=vtxt: self._volume_edit.setText(v))
+        btn_vol_presets.setMenu(vol_menu)
+
+        meta_inputs.addWidget(_meta_cell(v_lbl, self._volume_edit, btn_vol_presets))
+        meta_inputs.addWidget(_meta_cell(k_lbl, self._kind_combo))
+        meta_inputs.addWidget(_meta_cell(pr_lbl, self._price_edit))
+        self._rem_cell = _meta_cell(self._rem_lbl, self._remaining_spin, self._btn_rem_minus, self._btn_rem_plus, self._btn_rem_full)
+        meta_inputs.addWidget(self._rem_cell)
+        nl.addWidget(meta_host)
 
         self._tags_holder = QWidget()
         self._tags_holder.setObjectName("TagsHolder")
@@ -401,6 +486,11 @@ class PerfumeDetailPanel(QWidget):
         self._custom_tag_edit = QLineEdit()
         self._custom_tag_edit.setPlaceholderText("＋ Własny tag (np. Jesień, Ślub, Prezent) i Enter...")
         self._custom_tag_edit.setFixedHeight(30)
+        self._custom_tag_model = QStringListModel(list(QUICK_TAGS), self)
+        tag_completer = QCompleter(self._custom_tag_model, self._custom_tag_edit)
+        tag_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        tag_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self._custom_tag_edit.setCompleter(tag_completer)
         self._custom_tag_edit.returnPressed.connect(self._on_add_custom_tag)
         btn_add_tag = QPushButton("＋ Tag")
         btn_add_tag.setFixedHeight(30)
@@ -430,254 +520,118 @@ class PerfumeDetailPanel(QWidget):
         tl = QVBoxLayout(timeline_card)
         tl.setContentsMargins(16, 12, 16, 14)
         tl.setSpacing(8)
+        t_hdr_row = QHBoxLayout()
         t_hdr = QLabel("🕒 Dziennik testów i notatek (oś czasu projekcji)")
         t_hdr.setProperty("cardHeader", True)
-        tl.addWidget(t_hdr)
+        btn_open_tl = QPushButton("↗ Otwórz w oknie")
+        btn_open_tl.setProperty("variant", "ghost")
+        btn_open_tl.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        btn_open_tl.setToolTip("Otwórz pełny dziennik testów w osobnym oknie")
+        btn_open_tl.clicked.connect(
+            lambda: self.openNotesDialogRequested.emit(self._perfume) if self._perfume is not None else None
+        )
+        t_hdr_row.addWidget(t_hdr)
+        t_hdr_row.addStretch()
+        t_hdr_row.addWidget(btn_open_tl)
+        tl.addLayout(t_hdr_row)
         self.notes_timeline = PerfumeNotesTimelineWidget(palette=self._palette, parent=timeline_card)
         tl.addWidget(self.notes_timeline)
         self._content_layout.addWidget(timeline_card)
 
         self._build_price_card()
 
-    def _build_price_card(self) -> None:
-        price_card = QFrame()
-        price_card.setProperty("card", "true")
-        pl = QVBoxLayout(price_card)
-        pl.setContentsMargins(16, 12, 16, 12)
-        pl.setSpacing(8)
+    def _build_manual_specs_card(self) -> None:
+        spec_card = QFrame()
+        spec_card.setProperty("card", "true")
+        sl = QVBoxLayout(spec_card)
+        sl.setContentsMargins(16, 11, 16, 11)
+        sl.setSpacing(8)
+        self._btn_spec_toggle = QPushButton("▸ SPECYFIKACJA (EDYTUJ RĘCZNIE)")
+        self._btn_spec_toggle.setProperty("variant", "collapse")
+        self._btn_spec_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_spec_toggle.clicked.connect(self._toggle_specs_card)
+        sl.addWidget(self._btn_spec_toggle)
 
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        p_hdr = QLabel("💰 Cena za 100 ml (PerfumeHub.pl)")
-        p_hdr.setProperty("cardHeader", True)
-        top.addWidget(p_hdr)
-        top.addStretch()
+        self._spec_body = QWidget()
+        self._spec_body.setObjectName("SpecBody")
+        self._spec_body.setStyleSheet("#SpecBody { background: transparent; }")
+        sbl = QVBoxLayout(self._spec_body)
+        sbl.setContentsMargins(0, 4, 0, 2)
+        sbl.setSpacing(6)
 
-        self._btn_ph_search = QPushButton("↗ Szukaj PerfumeHub")
-        self._btn_ph_search.setToolTip("Otwiera wyszukiwarkę PerfumeHub.pl w przeglądarce")
-        self._btn_ph_search.clicked.connect(self._open_perfumehub_search)
-        top.addWidget(self._btn_ph_search)
-        pl.addLayout(top)
+        holder = QWidget()
+        holder.setObjectName("SpecHolder")
+        holder.setStyleSheet("#SpecHolder { background: transparent; }")
+        flow = FlowLayout(holder, margin=0, h_spacing=12, v_spacing=6)
 
-        ph_url_row = QHBoxLayout()
-        ph_url_row.setSpacing(6)
-        self._ph_url_edit = QLineEdit()
-        self._ph_url_edit.setPlaceholderText("Wklej link https://perfumehub.pl/... i kliknij Pobierz cenę")
-        self._ph_url_edit.returnPressed.connect(self._on_fetch_perfumehub_clicked)
-        self._btn_ph_fetch = QPushButton("🔄 Pobierz cenę")
-        self._btn_ph_fetch.setToolTip("Pobiera aktualne ceny z PerfumeHub.pl i przelicza stawkę za 100 ml")
-        self._btn_ph_fetch.clicked.connect(self._on_fetch_perfumehub_clicked)
-        self._btn_price_history = QPushButton("📈 Historia")
-        self._btn_price_history.setToolTip("Pokaż pełną chronologiczną historię zapisanych cen z PerfumeHub.pl")
-        self._btn_price_history.clicked.connect(self._on_show_price_history)
-        self._btn_price_history.hide()
-        self._last_price_history: list[dict] = []
-        ph_url_row.addWidget(self._ph_url_edit, 1)
-        ph_url_row.addWidget(self._btn_ph_fetch)
-        ph_url_row.addWidget(self._btn_price_history)
-        pl.addLayout(ph_url_row)
-
-        self._price_main_lbl = set_plain_text_format(QLabel(""))
-        self._price_main_lbl.setWordWrap(True)
-        self._price_main_lbl.setStyleSheet("font-size: 13px; font-weight: 600; background: transparent;")
-        pl.addWidget(self._price_main_lbl)
-
-        self._price_variants_lbl = set_plain_text_format(QLabel(""))
-        self._price_variants_lbl.setWordWrap(True)
-        self._price_variants_lbl.setProperty("muted", True)
-        self._price_variants_lbl.setStyleSheet("font-size: 11px; background: transparent;")
-        self._price_variants_lbl.hide()
-        pl.addWidget(self._price_variants_lbl)
-
-        self._shop_offers_lbl = set_plain_text_format(QLabel(""))
-        self._shop_offers_lbl.setWordWrap(True)
-        self._shop_offers_lbl.setStyleSheet("font-size: 11.5px; background: transparent;")
-        self._shop_offers_lbl.hide()
-        pl.addWidget(self._shop_offers_lbl)
-
-        self._content_layout.addWidget(price_card)
-
-        # Karta detektora podobieństwa do posiadanej Kolekcji (widoczna dla Życzeń i Sklepów)
-        self._overlap_card = QFrame()
-        self._overlap_card.setProperty("card", "subtle")
-        ovl = QVBoxLayout(self._overlap_card)
-        ovl.setContentsMargins(16, 10, 16, 10)
-        ovl.setSpacing(6)
-        self._overlap_hdr = QLabel("🔍 Podobne zapachy już w Twojej Kolekcji (kliknij, aby porównać 1-na-1):")
-        self._overlap_hdr.setProperty("cardHeader", True)
-        ovl.addWidget(self._overlap_hdr)
-        self._overlap_holder = QWidget()
-        self._overlap_holder.setObjectName("OverlapHolder")
-        self._overlap_holder.setStyleSheet("#OverlapHolder { background: transparent; }")
-        self._overlap_flow = FlowLayout(self._overlap_holder, margin=0, h_spacing=6, v_spacing=6)
-        ovl.addWidget(self._overlap_holder)
-        self._overlap_card.hide()
-        self._content_layout.addWidget(self._overlap_card)
-
-    def _build_parfumo_card(self) -> None:
-        pf_card = QFrame()
-        pf_card.setProperty("card", "true")
-        pfl = QVBoxLayout(pf_card)
-        pfl.setContentsMargins(16, 11, 16, 11)
-        pfl.setSpacing(8)
-
-        pf_hdr_row = QHBoxLayout()
-        pf_hdr_row.setSpacing(6)
-
-        self._btn_pf_toggle = QPushButton("▸ DANE Z PARFUMO (WPISZ RĘCZNIE)")
-        self._btn_pf_toggle.setProperty("variant", "collapse")
-        self._btn_pf_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_pf_toggle.clicked.connect(self._toggle_parfumo_card)
-        pf_hdr_row.addWidget(self._btn_pf_toggle, 1)
-
-        self._btn_pf_open = QPushButton("↗ Parfumo")
-        self._btn_pf_open.setToolTip(
-            "Otwiera zapisany link Parfumo lub wyszukiwarkę Parfumo w Twojej przeglądarce"
-        )
-        self._btn_pf_open.setStyleSheet("padding: 3px 9px; font-size: 11px;")
-        self._btn_pf_open.clicked.connect(self._open_parfumo_in_browser)
-        pf_hdr_row.addWidget(self._btn_pf_open)
-
-        self._btn_pf_paste = QPushButton("📋 Wklej z Parfumo")
-        self._btn_pf_paste.setToolTip(
-            "Odczytuje oceny i parametry ze schowka (Ctrl+A → Ctrl+C na stronie Parfumo). Skrót: Ctrl+Shift+V"
-        )
-        self._btn_pf_paste.setStyleSheet("padding: 3px 9px; font-size: 11px;")
-        self._btn_pf_paste.clicked.connect(self._on_paste_parfumo_clicked)
-        pf_hdr_row.addWidget(self._btn_pf_paste)
-
-        pfl.addLayout(pf_hdr_row)
-
-        self._pf_paste_status = set_plain_text_format(QLabel(""))
-        self._pf_paste_status.setWordWrap(True)
-        self._pf_paste_status.setStyleSheet("font-size: 11px; background: transparent;")
-        self._pf_paste_status.hide()
-        pfl.addWidget(self._pf_paste_status)
-
-        self._pf_body = QWidget()
-        self._pf_body.setObjectName("PfBody")
-        self._pf_body.setStyleSheet("#PfBody { background: transparent; }")
-        pf_body_layout = QVBoxLayout(self._pf_body)
-        pf_body_layout.setContentsMargins(0, 4, 0, 2)
-        pf_body_layout.setSpacing(8)
-
-        pf_flow_holder = QWidget()
-        pf_flow_holder.setObjectName("PfHolder")
-        pf_flow_holder.setStyleSheet("#PfHolder { background: transparent; }")
-        pf_flow = FlowLayout(pf_flow_holder, margin=0, h_spacing=14, v_spacing=8)
-        self._pf_spins: dict[str, tuple[QDoubleSpinBox, float]] = {}
-        for attr, label, mn, mx, dec, suf in (
-            ("parfumo_scent", "Zapach", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_longevity", "Trwałość", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_sillage", "Projekcja", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_bottle", "Flakon", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_value", "Cena/Jakość", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_masculine", "Masculine", _NONE_PCT, 100.0, 0, " %"),
-            ("parfumo_modern", "Modern", _NONE_PCT, 100.0, 0, " %"),
-        ):
+        def _spec_input(lbl_txt: str, placeholder: str, width: int) -> QLineEdit:
             cell = QWidget()
-            cell.setObjectName("PfCell")
-            cell.setStyleSheet("#PfCell { background: transparent; }")
+            cell.setObjectName("SpecCell")
+            cell.setStyleSheet("#SpecCell { background: transparent; }")
             cl = QHBoxLayout(cell)
             cl.setContentsMargins(0, 0, 0, 0)
-            cl.setSpacing(6)
-            lb = QLabel(label + ":")
+            cl.setSpacing(5)
+            lb = QLabel(lbl_txt)
             lb.setProperty("muted", True)
-            sp = QDoubleSpinBox()
-            sp.setRange(mn, mx)
-            sp.setDecimals(dec)
-            sp.setSingleStep(0.1 if dec else 1.0)
-            sp.setSuffix(suf)
-            sp.setSpecialValueText("—")
-            sp.setValue(mn)
-            sp.setFixedWidth(96)
-            install_no_wheel_without_focus(sp)
-            sp.valueChanged.connect(self._schedule_metrics_save)
-            self._pf_spins[attr] = (sp, mn)
+            ed = QLineEdit()
+            ed.setPlaceholderText(placeholder)
+            ed.setFixedWidth(width)
+            ed.textChanged.connect(self._schedule_specs_save)
             cl.addWidget(lb)
-            cl.addWidget(sp)
-            pf_flow.addWidget(cell)
+            cl.addWidget(ed)
+            flow.addWidget(cell)
+            return ed
 
-        pf_body_layout.addWidget(pf_flow_holder)
+        self._spec_brand = _spec_input("Marka:", "np. Guerlain", 150)
+        self._spec_year = _spec_input("Rok:", "np. 2021", 80)
+        self._spec_gender = _spec_input("Płeć:", "np. Unisex", 130)
+        self._spec_conc = _spec_input("Koncentracja:", "np. EDP", 90)
+        self._spec_perfumer = _spec_input("Perfumiarz:", "np. Quentin Bisch", 160)
+        self._spec_family = _spec_input("Rodzina:", "np. Drzewne", 130)
+        self._spec_subfamily = _spec_input("Podrodzina:", "np. Przyprawowe", 130)
+        sbl.addWidget(holder)
 
-        pf_tip_row = QHBoxLayout()
-        pf_tip = QLabel("„—” oznacza brak wartości; dla Masculine/Modern możesz wpisać także 0% (100% Feminine/Classic).")
-        pf_tip.setProperty("muted", True)
-        pf_tip.setStyleSheet("font-size: 11px; background: transparent;")
-        btn_clear_pf = QPushButton("Wyczyść")
-        btn_clear_pf.setStyleSheet("padding: 3px 9px; font-size: 11px;")
-        btn_clear_pf.clicked.connect(self._clear_parfumo_inputs)
-        pf_tip_row.addWidget(pf_tip, 1)
-        pf_tip_row.addWidget(btn_clear_pf)
-        pf_body_layout.addLayout(pf_tip_row)
+        d_lbl = QLabel("Opis (opcjonalnie):")
+        d_lbl.setProperty("muted", True)
+        d_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        self._spec_desc = QPlainTextEdit()
+        self._spec_desc.setPlaceholderText("Krótki opis zapachu dla pozycji bez wpisu we Fragrantica...")
+        self._spec_desc.setMinimumHeight(46)
+        self._spec_desc.setMaximumHeight(92)
+        self._spec_desc.textChanged.connect(self._schedule_specs_save)
+        sbl.addWidget(d_lbl)
+        sbl.addWidget(self._spec_desc)
 
-        self._pf_body.setVisible(self._pf_expanded)
-        pfl.addWidget(self._pf_body)
-        self._content_layout.addWidget(pf_card)
+        self._spec_body.setVisible(self._spec_expanded)
+        sl.addWidget(self._spec_body)
+        self._content_layout.addWidget(spec_card)
 
-    def _build_external_cards(self) -> None:
-        acc_card = QFrame()
-        acc_card.setProperty("card", "true")
-        al = QVBoxLayout(acc_card)
-        al.setContentsMargins(16, 14, 16, 16)
-        al.setSpacing(10)
-        a_hdr = QLabel("Główne akordy")
-        a_hdr.setProperty("cardHeader", True)
-        self._accord_bars = AccordBarsWidget(palette=self._palette)
-        al.addWidget(a_hdr)
-        al.addWidget(self._accord_bars)
-        self._content_layout.addWidget(acc_card)
+    def _toggle_specs_card(self) -> None:
+        self._spec_expanded = not self._spec_expanded
+        self._spec_body.setVisible(self._spec_expanded)
+        arrow = "▾" if self._spec_expanded else "▸"
+        self._btn_spec_toggle.setText(f"{arrow} SPECYFIKACJA (EDYTUJ RĘCZNIE)")
 
-        pyr_card = QFrame()
-        pyr_card.setProperty("card", "true")
-        pl = QVBoxLayout(pyr_card)
-        pl.setContentsMargins(16, 14, 16, 16)
-        pl.setSpacing(10)
-        p_hdr = QLabel("Piramida nut i składniki")
-        p_hdr.setProperty("cardHeader", True)
-        self._pyramid_widget = NotePyramidWidget(palette=self._palette)
-        pl.addWidget(p_hdr)
-        pl.addWidget(self._pyramid_widget)
-        self._content_layout.addWidget(pyr_card)
+    def _schedule_specs_save(self) -> None:
+        if self._loading or self._perfume is None:
+            return
+        self._spec_dirty = True
+        self._saved_indicator.setText("Zapisywanie...")
+        self._save_timer.start()
 
-        met_card = QFrame()
-        met_card.setProperty("card", "true")
-        ml = QVBoxLayout(met_card)
-        ml.setContentsMargins(16, 14, 16, 16)
-        ml.setSpacing(10)
-        m_hdr = QLabel("Parametry, trwałość, projekcja i pory roku")
-        m_hdr.setProperty("cardHeader", True)
-        self._metrics_widget = MetricBarsWidget(palette=self._palette)
-        ml.addWidget(m_hdr)
-        ml.addWidget(self._metrics_widget)
-        self._content_layout.addWidget(met_card)
+    def _sync_manual_specs_inputs(self, perfume: Perfume) -> None:
+        self._spec_brand.setText(perfume.brand)
+        self._spec_year.setText(perfume.release_year)
+        self._spec_gender.setText(perfume.gender)
+        self._spec_conc.setText(perfume.concentration)
+        self._spec_perfumer.setText(perfume.perfumer)
+        self._spec_family.setText(perfume.family)
+        self._spec_subfamily.setText(perfume.subfamily)
+        self._spec_desc.setPlainText(perfume.description)
+        self._spec_dirty = False
 
-        desc_card = QFrame()
-        desc_card.setProperty("card", "true")
-        dl = QVBoxLayout(desc_card)
-        dl.setContentsMargins(16, 14, 16, 16)
-        dl.setSpacing(8)
-        d_hdr = QLabel("Opis i podobne zapachy")
-        d_hdr.setProperty("cardHeader", True)
-        self._desc_label = set_plain_text_format(QLabel())
-        self._desc_label.setWordWrap(True)
-        self._desc_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._desc_label.setStyleSheet("line-height: 1.45; background: transparent;")
 
-        self._similar_hdr = QLabel("Podobne / lubiane przez fanów (kliknij, aby wyszukać lub dodać do Listy Życzeń):")
-        self._similar_hdr.setProperty("muted", True)
-        self._similar_hdr.setStyleSheet("font-size: 11px; margin-top: 4px; background: transparent;")
 
-        self._similar_holder = QWidget()
-        self._similar_holder.setObjectName("SimilarHolder")
-        self._similar_holder.setStyleSheet("#SimilarHolder { background: transparent; }")
-        self._similar_flow = FlowLayout(self._similar_holder, margin=0, h_spacing=6, v_spacing=6)
-
-        dl.addWidget(d_hdr)
-        dl.addWidget(self._desc_label)
-        dl.addWidget(self._similar_hdr)
-        dl.addWidget(self._similar_holder)
-        self._content_layout.addWidget(desc_card)
 
     def _rebuild_tag_buttons(self, active_tags: list[str]) -> None:
         """Aktualizuje 9 stałych przycisków QUICK_TAGS bez ich niszczenia oraz odtwarza tylko własne tagi."""
@@ -741,140 +695,47 @@ class PerfumeDetailPanel(QWidget):
         raw = self._custom_tag_edit.text().strip()
         if not raw:
             return
-        low = raw.lower()
-        for existing_tag, btn in self._tag_buttons.items():
-            if existing_tag.lower() == low:
-                btn.setChecked(True)
-                self._custom_tag_edit.clear()
-                self._schedule_save()
-                return
-        is_custom = low not in _QUICK_TAGS_LOWER
-        created_btn = self._create_tag_button(raw, checked=True, is_custom=is_custom)
-        if is_custom:
-            self._custom_tag_buttons.append(created_btn)
+        tokens = [t.strip() for t in raw.split(",") if t.strip()]
+        if not tokens:
+            return
+        for tok in tokens:
+            low = tok.lower()
+            matched = False
+            for existing_tag, btn in self._tag_buttons.items():
+                if existing_tag.lower() == low:
+                    btn.setChecked(True)
+                    matched = True
+                    break
+            if matched:
+                continue
+            is_custom = low not in _QUICK_TAGS_LOWER
+            created_btn = self._create_tag_button(tok, checked=True, is_custom=is_custom)
+            if is_custom:
+                self._custom_tag_buttons.append(created_btn)
         self._custom_tag_edit.clear()
         self._schedule_save()
 
-    def _toggle_parfumo_card(self) -> None:
-        self._pf_expanded = not self._pf_expanded
-        self._pf_body.setVisible(self._pf_expanded)
-        self._update_parfumo_toggle_label()
-
-    def _clear_parfumo_inputs(self) -> None:
-        for sp, mn in self._pf_spins.values():
-            sp.setValue(mn)
-        if self._perfume is not None:
-            self._perfume.metrics.parfumo_scent_votes = 0
-            self._perfume.metrics.parfumo_longevity_votes = 0
-            self._perfume.metrics.parfumo_sillage_votes = 0
-        self._pf_paste_status.hide()
-        self._schedule_metrics_save()
-
-    def _open_parfumo_in_browser(self) -> None:
-        if self._perfume is None:
-            return
-        if self._perfume.parfumo_url:
-            open_external_url(self._perfume.parfumo_url)
-            return
-        qs = urlencode({"in": 1, "filter": self._perfume.display_title})
-        open_external_url(f"https://www.parfumo.com/s_perfumes_x.php?{qs}")
-
-    def _on_paste_parfumo_clicked(self) -> None:
-        self.paste_parfumo_from_clipboard()
-
-    def paste_parfumo_from_clipboard(self, text: str | None = None) -> tuple[bool, str]:
-        """Wkleja dane z Parfumo ze schowka (Ctrl+A → Ctrl+C na stronie Parfumo)."""
-        if self._perfume is None:
-            return False, "Wybierz najpierw perfum z listy."
-
-        raw = text
-        if raw is None:
-            cb = QApplication.clipboard()
-            raw = cb.text() if cb is not None else ""
-
-        parsed = parse_parfumo_text(raw)
-        metric_keys = tuple(self._pf_spins.keys())
-        found_keys = [k for k in metric_keys if parsed.get(k) is not None]
-        pasted_url = parsed.get("parfumo_url") or ""
-        if not found_keys and not pasted_url:
-            msg = (
-                "⚠ Nie rozpoznano danych Parfumo w schowku — kliknij przycisk skryptu Tampermonkey "
-                "na Parfumo albo naciśnij Ctrl+A → Ctrl+C."
-            )
-            self._pf_paste_status.setText(msg)
-            self._pf_paste_status.setProperty("tone", "danger")
-            self._pf_paste_status.setStyleSheet("font-size: 11px; background: transparent;")
-            self._pf_paste_status.style().unpolish(self._pf_paste_status)
-            self._pf_paste_status.style().polish(self._pf_paste_status)
-            self._pf_paste_status.show()
-            return False, msg
-
-        self._loading = True
-        try:
-            for attr in found_keys:
-                sp, _mn = self._pf_spins[attr]
-                sp.setValue(float(parsed[attr]))  # type: ignore[literal-required]
-            for vote_attr in ("parfumo_scent_votes", "parfumo_longevity_votes", "parfumo_sillage_votes"):
-                if parsed.get(vote_attr) is not None:
-                    setattr(self._perfume.metrics, vote_attr, int(parsed[vote_attr]))  # type: ignore[literal-required]
-            if pasted_url:
-                self._perfume.parfumo_url = pasted_url
-                self._render_header_and_links(self._perfume, update_name=False)
-        finally:
-            self._loading = False
-
-        self._metrics_dirty = True
-        self._save_timer.stop()
-        self._flush_user_edits()
-
-        labels_map = {
-            "parfumo_scent": ("Zapach", False),
-            "parfumo_longevity": ("Trwałość", False),
-            "parfumo_sillage": ("Projekcja", False),
-            "parfumo_bottle": ("Flakon", False),
-            "parfumo_value": ("Cena/Jakość", False),
-            "parfumo_masculine": ("Masc", True),
-            "parfumo_modern": ("Mod", True),
-        }
-        parts: list[str] = []
-        for k in found_keys:
-            lbl, is_pct = labels_map[k]
-            val = float(parsed[k])  # type: ignore[literal-required]
-            parts.append(f"{lbl} {round(val)}%" if is_pct else f"{lbl} {val:.1f}")
-        if pasted_url:
-            parts.append("Link URL")
-        msg = f"✓ Wklejono z Parfumo ({len(parts)}): " + " · ".join(parts)
-        self._pf_paste_status.setText(msg)
-        self._pf_paste_status.setProperty("tone", "success")
-        self._pf_paste_status.setStyleSheet("font-size: 11px; font-weight: 600; background: transparent;")
-        self._pf_paste_status.style().unpolish(self._pf_paste_status)
-        self._pf_paste_status.style().polish(self._pf_paste_status)
-        self._pf_paste_status.show()
-        return True, msg
-
-    def _update_parfumo_toggle_label(self) -> None:
-        arrow = "▾" if self._pf_expanded else "▸"
-        summary_parts: list[str] = []
-        if self._perfume is not None:
-            m = self._perfume.metrics
-            if m.parfumo_longevity is not None:
-                summary_parts.append(f"Trwałość {m.parfumo_longevity:.1f}")
-            if m.parfumo_sillage is not None:
-                summary_parts.append(f"Projekcja {m.parfumo_sillage:.1f}")
-            if m.parfumo_masculine is not None:
-                summary_parts.append(f"Masc {round(m.parfumo_masculine)}%")
-            if m.parfumo_modern is not None:
-                summary_parts.append(f"Mod {round(m.parfumo_modern)}%")
-        suffix = f"  —  {' · '.join(summary_parts)}" if summary_parts else ""
-        self._btn_pf_toggle.setText(f"{arrow} DANE Z PARFUMO (WPISZ RĘCZNIE){suffix}")
 
     def set_notes_db(self, db: PerfumeDatabase | None) -> None:
-        """Podpina bazę danych do widżetu osi czasu wielokrotnych notatek."""
+        """Podpina bazę danych do widżetu osi czasu wielokrotnych notatek oraz domyślnego dostawcy historii cen."""
         self.notes_timeline.set_database(db)
+        self._price_history_deleter = (lambda eid: db.delete_price_history_entry(eid)) if db is not None else None
+        self._price_history_restorer = (
+            (lambda pid, entry: db.restore_price_history_entry(pid, entry)) if db is not None else None
+        )
+        if not self._price_history_provider_is_custom:
+            if db is None:
+                self._price_history_provider = None
+            else:
+                self._price_history_provider = lambda pid, lim: db.list_price_history(pid, limit=lim)
 
     def set_owned_perfumes_provider(self, provider: Callable[[], list[Perfume]] | None) -> None:
         """Podpina źródło posiadanej Kolekcji dla detektora podobieństwa (Życzenia/Sklepy)."""
         self._owned_provider = provider
+
+    def set_wishlist_perfumes_provider(self, provider: Callable[[], list[Perfume]] | None) -> None:
+        """Podpina źródło Listy Życzeń dla autouzupełniania tagów i oznaczeń podobnych zapachów."""
+        self._wishlist_provider = provider
 
     def set_shop_perfumes_provider(self, provider: Callable[[], list[Perfume]] | None) -> None:
         """Podpina źródło wszystkich zapisanych ofert sklepowych dla porównywarki cen 'Gdzie najtaniej?'."""
@@ -883,6 +744,17 @@ class PerfumeDetailPanel(QWidget):
     def set_shop_offers_lookup(self, lookup: Callable[[Perfume], list[Perfume]] | None) -> None:
         """Podpina indeksowane O(1) wyszukiwanie ofert sklepowych dla porównywarki 'Gdzie najtaniej?'."""
         self._shop_offers_lookup = lookup
+
+    def set_price_history_provider(self, provider: Callable[[int, int], list[dict]] | None) -> None:
+        """Podpina źródło historii cen bez bezpośredniego sięgania do prywatnego `_db` osi czasu."""
+        self._price_history_provider = provider
+        self._price_history_provider_is_custom = provider is not None
+
+    def flush_deferred_render(self) -> None:
+        """Natychmiast kończy odroczone renderowanie sekcji zewnętrznych (np. przed otwarciem dialogu SOTD)."""
+        if self._heavy_render_timer.isActive():
+            self._heavy_render_timer.stop()
+            self._flush_deferred_heavy_sections()
 
     def stop_timers(self) -> None:
         """Zatrzymuje wewnętrzne timery (wywoływane przy zamykaniu okna)."""
@@ -921,7 +793,7 @@ class PerfumeDetailPanel(QWidget):
         self._metrics_widget.set_palette_theme(palette)
         self.notes_timeline.set_palette_theme(palette)
         if self._perfume is not None:
-            self._render_price_section(self._perfume)
+            self._render_price_section(self._perfume, skip_db_history=True)
         if self._scroll.widget() is not None:
             self._scroll.widget().updateGeometry()
             self._scroll.widget().adjustSize()
@@ -972,6 +844,7 @@ class PerfumeDetailPanel(QWidget):
             return
         self._heavy_render_timer.stop()
         self._perfume = perfume
+        self._rebuild_tag_completer(perfume)
         self._saved_snapshot = (perfume.name, perfume.parfumo_url, perfume.tier, float(perfume.user_rating or 0.0))
         self._loading = True
         try:
@@ -995,7 +868,7 @@ class PerfumeDetailPanel(QWidget):
         p = self._perfume
         self._loading = True
         try:
-            self.notes_timeline.set_context(p.id)
+            self.notes_timeline.set_context(p.id, perfume_title=p.display_title)
             self._render_external_sections(p)
         finally:
             self._loading = False
@@ -1027,6 +900,7 @@ class PerfumeDetailPanel(QWidget):
             self._scroll.hide()
             return
 
+        self._rebuild_tag_completer(perfume)
         self._saved_snapshot = (perfume.name, perfume.parfumo_url, perfume.tier, float(perfume.user_rating or 0.0))
         self._empty_box.hide()
         self._scroll.show()
@@ -1035,12 +909,23 @@ class PerfumeDetailPanel(QWidget):
 
         try:
             self._render_header_and_links(perfume, update_name=True)
+            self._sync_manual_specs_inputs(perfume)
             self._render_user_controls(perfume)
             if self.isVisible() and prev_id is not None and perfume.id != prev_id:
-                # Podczas szybkiego przewijania strzałkami odrocz ciężkie sekcje i SQL Dziennika o 65 ms
+                # Podczas szybkiego przewijania strzałkami natychmiast przełącz lekki kontekst ID (brak zapisu na złym perfumie),
+                # a ciężki render SQL/sekcji odrocz o 65 ms
+                self._last_price_history = []
+                self._btn_price_history.hide()
+                self.notes_timeline._perfume_id = perfume.id
+                self.notes_timeline._perfume_title = perfume.display_title
+                self.notes_timeline._input_edit.clear()
+                self.notes_timeline._chk_custom_time.setChecked(False)
+                self.notes_timeline._deleted_notes_stack.clear()
+                if hasattr(self.notes_timeline, "_btn_undo_del"):
+                    self.notes_timeline._btn_undo_del.hide()
                 self._heavy_render_timer.start()
             else:
-                self.notes_timeline.set_context(perfume.id)
+                self.notes_timeline.set_context(perfume.id, perfume_title=perfume.display_title)
                 self._render_external_sections(perfume)
             if perfume.id != prev_id:
                 self._scroll.verticalScrollBar().setValue(0)
@@ -1061,6 +946,8 @@ class PerfumeDetailPanel(QWidget):
             dpr=self.devicePixelRatioF(),
             on_ready=self._on_async_thumb_ready_bound if img_path else None,
         )
+        if hasattr(self, "_act_clear_img"):
+            self._act_clear_img.setEnabled(bool(perfume.image_local_path or perfume.image_url))
         if pix is not None:
             self._apply_img_label_style(True)
             self._img_label.setText("")
@@ -1112,18 +999,32 @@ class PerfumeDetailPanel(QWidget):
             no_l.setStyleSheet("font-size: 11px; background: transparent;")
             self._links_flow.addWidget(no_l)
 
+        is_owned = perfume.list_type == "owned"
+        if hasattr(self, "_rem_cell"):
+            self._rem_cell.setVisible(is_owned)
+        for w in (self._rem_lbl, self._remaining_spin, self._btn_rem_minus, self._btn_rem_plus, self._btn_rem_full):
+            w.setVisible(is_owned)
         if perfume.list_type == "shop":
             self._btn_move_list.setText("📋 Kopiuj na Życzenia")
             self._btn_move_list.setToolTip("Kopiuje zapach na Listę Życzeń (oryginał pozostaje w ofercie sklepu)")
             self._btn_move_to_owned.show()
+            self._btn_layering.hide()
+            self._btn_quick_wear.hide()
+            self._btn_send_arena.hide()
         elif perfume.list_type == "wishlist":
             self._btn_move_list.setText("✓ Mam! Do Kolekcji")
             self._btn_move_list.setToolTip("Przenosi zapach z Listy Życzeń do Mojej Kolekcji")
             self._btn_move_to_owned.hide()
+            self._btn_layering.hide()
+            self._btn_quick_wear.hide()
+            self._btn_send_arena.hide()
         else:
             self._btn_move_list.setText("☆ Na Listę życzeń")
             self._btn_move_list.setToolTip("Przenosi zapach z Kolekcji na Listę Życzeń")
             self._btn_move_to_owned.hide()
+            self._btn_layering.show()
+            self._btn_quick_wear.show()
+            self._btn_send_arena.show()
         self._rebuild_copy_to_menu(perfume)
 
         if perfume.enrichment_status == "fetching":
@@ -1144,6 +1045,7 @@ class PerfumeDetailPanel(QWidget):
         tier_btn.setChecked(True)
         self._volume_edit.setText(perfume.volume)
         self._kind_combo.setCurrentText(perfume.item_kind)
+        self._price_edit.setText(perfume.price)
         self._remaining_spin.setValue(int(perfume.remaining_pct) if perfume.remaining_pct is not None else -1)
         self._rebuild_tag_buttons(perfume.user_tags)
         self._notes_edit.setPlainText(perfume.user_notes)
@@ -1156,34 +1058,6 @@ class PerfumeDetailPanel(QWidget):
         self._update_parfumo_toggle_label()
         self._saved_indicator.setText("✓ Zapisano")
 
-    def _render_external_sections(self, perfume: Perfume, *, preserve_url_input: bool = False) -> None:
-        self._render_price_section(perfume, preserve_url_input=preserve_url_input)
-        if self.isVisible() and perfume.list_type in ("wishlist", "shop"):
-            self._overlap_timer.start()
-        else:
-            self._render_collection_overlap(perfume)
-        self._accord_bars.set_accords(perfume.accords)
-        self._pyramid_widget.set_notes(
-            perfume.notes,
-            character_words=perfume.character_words,
-            signature_materials=perfume.signature_materials,
-        )
-        self._metrics_widget.set_metrics(perfume.metrics)
-        self._desc_label.setText(perfume.description or "Brak opisu zapachu.")
-
-        clear_layout_widgets(self._similar_flow)
-        if perfume.similar_perfumes:
-            self._similar_hdr.show()
-            self._similar_holder.show()
-            for sim_name in perfume.similar_perfumes[:8]:
-                sbtn = QPushButton(escape_qt_mnemonic(sim_name))
-                sbtn.setProperty("variant", "chip")
-                sbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-                sbtn.clicked.connect(lambda _=False, n=sim_name: self.similarPerfumeClicked.emit(n))
-                self._similar_flow.addWidget(sbtn)
-        else:
-            self._similar_hdr.hide()
-            self._similar_holder.hide()
 
     def current_perfume_id(self) -> int | None:
         return self._perfume.id if self._perfume else None
@@ -1226,12 +1100,17 @@ class PerfumeDetailPanel(QWidget):
                 selected_tier = tval
                 break
         self._perfume.tier = selected_tier
+        prev_vol = self._perfume.volume
+        prev_price = self._perfume.price
         self._perfume.volume = self._volume_edit.text().strip()
         self._perfume.item_kind = self._kind_combo.currentText().strip()
+        self._perfume.price = self._price_edit.text().strip()
         rem_val = int(self._remaining_spin.value())
         self._perfume.remaining_pct = rem_val if rem_val >= 0 else None
         self._perfume.user_tags = [tag for tag, btn in self._tag_buttons.items() if btn.isChecked()]
         self._perfume.user_notes = self._notes_edit.toPlainText()
+        if self._perfume.volume != prev_vol or self._perfume.price != prev_price:
+            self._render_price_section(self._perfume, preserve_url_input=True, skip_db_history=True)
 
         metrics_changed = self._metrics_dirty
         if metrics_changed:
@@ -1242,6 +1121,19 @@ class PerfumeDetailPanel(QWidget):
             self._metrics_widget.set_metrics(self._perfume.metrics)
             self._metrics_dirty = False
 
+        specs_changed = self._spec_dirty
+        if specs_changed:
+            self._perfume.brand = self._spec_brand.text().strip()
+            self._perfume.release_year = self._spec_year.text().strip()
+            self._perfume.gender = self._spec_gender.text().strip()
+            self._perfume.concentration = self._spec_conc.text().strip()
+            self._perfume.perfumer = self._spec_perfumer.text().strip()
+            self._perfume.family = self._spec_family.text().strip()
+            self._perfume.subfamily = self._spec_subfamily.text().strip()
+            self._perfume.description = self._spec_desc.toPlainText().strip()
+            self._spec_dirty = False
+            self._render_header_and_links(self._perfume, update_name=False)
+
         prev_snap = self._saved_snapshot
         new_snap = (
             self._perfume.name,
@@ -1250,8 +1142,9 @@ class PerfumeDetailPanel(QWidget):
             float(self._perfume.user_rating or 0.0),
         )
         self.last_save_included_metrics = metrics_changed
+        self.last_save_included_specs = specs_changed
         self.last_save_name_or_url_changed = (
-            prev_snap is None or prev_snap[0] != new_snap[0] or prev_snap[1] != new_snap[1]
+            specs_changed or prev_snap is None or prev_snap[0] != new_snap[0] or prev_snap[1] != new_snap[1]
         )
         self.last_save_taste_changed = (
             metrics_changed or prev_snap is None or prev_snap[2] != new_snap[2] or prev_snap[3] != new_snap[3]
@@ -1283,155 +1176,31 @@ class PerfumeDetailPanel(QWidget):
             return
         raw = self._ph_url_edit.text().strip()
         if not raw:
+            self._ph_err_lbl.hide()
             self._open_perfumehub_search()
             return
         src, norm = classify_supported_url(raw)
         if src != "perfumehub":
-            self._price_main_lbl.setText("⚠ Podaj prawidłowy adres ze strony perfumehub.pl.")
-            self._price_main_lbl.setStyleSheet(
-                f"font-size: 12px; font-weight: 600; color: {self._palette.danger}; background: transparent;"
-            )
+            self._ph_err_lbl.setText("⚠ Podaj prawidłowy adres ze strony perfumehub.pl.")
+            self._ph_err_lbl.show()
             return
+        self._ph_err_lbl.hide()
         self.flush_pending_edits()
         self.refreshRequested.emit(self._perfume, norm)
 
-    def _render_price_section(self, perfume: Perfume, *, preserve_url_input: bool = False) -> None:
-        p_pal = self._palette
-        if not (preserve_url_input and self._ph_url_edit.hasFocus()):
-            self._ph_url_edit.setText(perfume.perfumehub_url)
-
-        view = build_price_summary(perfume)
-        main_txt = view.main_text
-        db_ref = getattr(self.notes_timeline, "_db", None)
-        raw_hist: list[dict] = []
-        if db_ref is not None and perfume.id is not None:
-            from src.pricing import PriceHistoryPoint, compute_price_trend, format_price_trend_badge  # noqa: PLC0415
-
-            raw_hist = db_ref.list_price_history(perfume.id, limit=50)
-            pts = [
-                PriceHistoryPoint(
-                    price_pln=float(h["price_pln"]),
-                    volume_ml=float(h["volume_ml"]),
-                    per_100ml=float(h["per_100ml"]),
-                    recorded_at=str(h["recorded_at"]),
-                )
-                for h in raw_hist
-            ]
-            trend_badge = format_price_trend_badge(compute_price_trend(pts))
-            if trend_badge:
-                main_txt = f"{main_txt}\n{trend_badge}" if main_txt else trend_badge
-        self._last_price_history = list(raw_hist)
-        if raw_hist:
-            self._btn_price_history.setText(f"📈 Historia ({len(raw_hist)})")
-            self._btn_price_history.show()
-        else:
-            self._btn_price_history.hide()
-        self._price_main_lbl.setText(main_txt)
-        if view.tone == "accent":
-            self._price_main_lbl.setStyleSheet(
-                f"font-size: 13px; font-weight: 600; color: {p_pal.accent}; background: transparent;"
-            )
-        elif view.tone == "success":
-            self._price_main_lbl.setStyleSheet(
-                f"font-size: 13px; font-weight: 600; color: {p_pal.success}; background: transparent;"
-            )
-        else:
-            self._price_main_lbl.setStyleSheet(
-                f"font-size: 12px; color: {p_pal.text_muted}; background: transparent;"
-            )
-
-        if view.variants_text:
-            self._price_variants_lbl.setText(view.variants_text)
-            self._price_variants_lbl.show()
-        else:
-            self._price_variants_lbl.hide()
-
-        self._render_cross_shop_offers(perfume)
-
-    def _on_show_price_history(self) -> None:
-        if not self._perfume or not self._last_price_history:
+    def _on_clear_perfumehub_clicked(self) -> None:
+        if self._perfume is None:
             return
-        from src.ui.price_history_dialog import PriceHistoryDialog  # noqa: PLC0415
+        self._ph_url_edit.clear()
+        self._ph_err_lbl.hide()
+        self._perfume.clear_perfumehub_fields()
+        self._perfume.enrichment_sources = [s for s in self._perfume.enrichment_sources if s != "PerfumeHub"]
+        self._metrics_dirty = True
+        self._render_header_and_links(self._perfume, update_name=False)
+        self._render_price_section(self._perfume, preserve_url_input=False)
+        self._save_timer.stop()
+        self._flush_user_edits()
 
-        dlg = PriceHistoryDialog(
-            self._perfume.display_title,
-            self._last_price_history,
-            palette=self._palette,
-            parent=self,
-        )
-        dlg.exec()
-
-    def _render_cross_shop_offers(self, perfume: Perfume) -> None:
-        """Porównywarka 'Gdzie najtaniej?' między wszystkimi zapisanymi sklepami."""
-        if self._shop_offers_lookup is not None:
-            matched_perfumes = self._shop_offers_lookup(perfume)
-        elif self._shop_provider is not None:
-            all_shop = self._shop_provider()
-            if not all_shop:
-                self._shop_offers_lbl.hide()
-                return
-            target_names = {
-                " ".join(raw.strip().casefold().split())
-                for raw in (perfume.name, perfume.official_name, perfume.display_title)
-                if raw and len(raw.strip()) >= 3
-            }
-            target_frag = (perfume.fragrantica_url or perfume.fragrantica_en_url or "").strip().casefold()
-            matched_perfumes = []
-            for sp in all_shop:
-                sp_frag = (sp.fragrantica_url or sp.fragrantica_en_url or "").strip().casefold()
-                if target_frag and sp_frag and target_frag == sp_frag:
-                    matched_perfumes.append(sp)
-                    continue
-                sp_names = {
-                    " ".join(raw.strip().casefold().split())
-                    for raw in (sp.name, sp.official_name, sp.display_title)
-                    if raw and len(raw.strip()) >= 3
-                }
-                if target_names & sp_names:
-                    matched_perfumes.append(sp)
-        else:
-            self._shop_offers_lbl.hide()
-            return
-
-        offers_text = format_cross_shop_offers(perfume, matched_perfumes)
-        if not offers_text:
-            self._shop_offers_lbl.hide()
-            return
-        self._shop_offers_lbl.setText(offers_text)
-        self._shop_offers_lbl.setStyleSheet(
-            f"font-size: 11.5px; font-weight: 600; color: {self._palette.blue}; background: transparent;"
-        )
-        self._shop_offers_lbl.show()
-
-    def _render_collection_overlap(self, perfume: Perfume) -> None:
-        clear_layout_widgets(self._overlap_flow)
-        if self._owned_provider is None or perfume.list_type not in ("wishlist", "shop"):
-            self._overlap_card.hide()
-            return
-        owned = self._owned_provider()
-        sig = tuple((p.id, p.updated_at, p.rank_position, p.name) for p in owned)
-        if getattr(self, "_sim_index_sig", None) != sig:
-            from src.similarity_checker import CollectionSimilarityIndex  # noqa: PLC0415
-
-            self._sim_index = CollectionSimilarityIndex(owned)
-            self._sim_index_sig = sig
-        hits = find_similar_in_collection(
-            perfume, owned, min_score_pct=58, top_k=3, similarity_index=self._sim_index
-        )
-        if not hits:
-            self._overlap_card.hide()
-            return
-        for hit in hits:
-            lbl = f"⚖️ {hit.owned_perfume.display_title} ({hit.score_pct}% · {hit.reason})"
-            btn = QPushButton(escape_qt_mnemonic(lbl))
-            btn.setProperty("variant", "chip")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setToolTip("Kliknij, aby porównać ten zapach z Twoim flakonem obok siebie")
-            btn.clicked.connect(
-                lambda _=False, cand=perfume, own=hit.owned_perfume: self.comparePairRequested.emit(cand, own)
-            )
-            self._overlap_flow.addWidget(btn)
-        self._overlap_card.show()
 
     def set_available_shops(self, shops: list[Shop]) -> None:
         self._available_shops = [s for s in shops if s.id is not None]
@@ -1461,6 +1230,45 @@ class PerfumeDetailPanel(QWidget):
         if self._perfume is not None:
             self.flush_pending_edits()
             self.copyToTargetRequested.emit(self._perfume, target_list, target_shop_id)
+
+    def _on_decrement_remaining_pct(self) -> None:
+        cur = int(self._remaining_spin.value())
+        new_val = 95 if cur < 0 else max(0, cur - 5)
+        self._remaining_spin.setValue(new_val)
+
+    def _on_increment_remaining_pct(self) -> None:
+        cur = int(self._remaining_spin.value())
+        new_val = 5 if cur < 0 else min(100, cur + 5)
+        self._remaining_spin.setValue(new_val)
+
+    def _rebuild_tag_completer(self, perfume: Perfume | None = None) -> None:
+        seen_low: dict[str, str] = {}
+        for t in QUICK_TAGS:
+            seen_low.setdefault(t.casefold(), t)
+        for prov in (self._owned_provider, self._wishlist_provider, self._shop_provider):
+            if prov is None:
+                continue
+            for p in prov():
+                for t in p.user_tags or ():
+                    ct = t.strip()
+                    if ct:
+                        seen_low.setdefault(ct.casefold(), ct)
+        if perfume is not None:
+            for t in perfume.user_tags or ():
+                ct = t.strip()
+                if ct:
+                    seen_low.setdefault(ct.casefold(), ct)
+        self._custom_tag_model.setStringList(sorted(seen_low.values(), key=str.casefold))
+
+    def _on_quick_wear_clicked(self) -> None:
+        if self._perfume is not None:
+            self.flush_pending_edits()
+            self.quickWearRequested.emit(self._perfume)
+
+    def _on_send_arena_clicked(self) -> None:
+        if self._perfume is not None:
+            self.flush_pending_edits()
+            self.sendToArenaRequested.emit(self._perfume)
 
     def _on_layering_clicked(self) -> None:
         if self._perfume is not None:
