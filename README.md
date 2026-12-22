@@ -299,7 +299,7 @@ Niezależne laboratorium porównań, w którym budujesz obiektywny ranking bez u
 
 - **Model:** Globalny Bayesowski **Bradley-Terry (MAP)** z aproksymacją Laplace'a (pełny Newton-Raphson z rozkładem Cholesky'ego dla składowych ≤ `150` węzłów, powyżej `150` — Gauss-Seidel).
 - **Skala punktowa:** $\mu_0 = 25.0$, $\sigma_0 = 25/3 \approx 8.33$, $\beta = 6.5$, $\sigma_{\min} = 1.2$. Wyświetlany wynik:
-  $$\text{Rating (pkt)} = \operatorname{round}\!\big(1500 + (\mu - 25.0) \cdot 40.0\big)$$
+  `Rating (pkt) = round(1500 + (μ − 25.0) × 40.0)`
 - **Sortowanie rankingu:** konserwatywna ocena dolna $\mu - 2\sigma$ (dlatego nowy zapach po 1 wygranej nie wyprzedza bezpodstawnie weterana po 6 rundach), dalej $\mu$, Winrate i pozycja w Kolekcji.
 - **Pewność (`confidence_pct`):** `0%` dla nietestowanych; `5%–100%` wg redukcji wariancji względem $\sigma_0^2$. Do pełnej kalibracji algorytm celuje w **`4` testy na zapach**.
 - **Wykrywanie niespójności:** szuka 3-elementowych cykli netto `A > B > C > A` (ikona `⚠` i filtr `⚠ Tylko niespójne`).
