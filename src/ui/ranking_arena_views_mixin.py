@@ -420,7 +420,27 @@ class RankingArenaViewsMixin:
                 tier_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
                 list_lbl = {"wishlist": "Lista Życzeń", "shop": "Sklep"}.get(p.list_type, p.list_type)
-                col_pos_it = QTableWidgetItem(f"#{p.rank_position + 1}" if p.list_type == "owned" else list_lbl)
+                if p.list_type == "owned":
+                    col_num = p.rank_position + 1
+                    diff = col_num - st.rank_index
+                    if st.sessions_count > 0 and diff > 0:
+                        col_pos_it = QTableWidgetItem(f"#{col_num} (▲+{diff})")
+                        if not is_excl:
+                            col_pos_it.setForeground(QColor(self._palette.success))
+                    elif st.sessions_count > 0 and diff < 0:
+                        col_pos_it = QTableWidgetItem(f"#{col_num} (▼{diff})")
+                        if not is_excl:
+                            col_pos_it.setForeground(QColor(self._palette.warning))
+                    else:
+                        col_pos_it = QTableWidgetItem(f"#{col_num}")
+                    col_pos_it.setToolTip(
+                        plain_tooltip(
+                            f"Kolekcja #{col_num} vs Arena #{st.rank_index}"
+                            + (f" (różnica: {diff:+d})" if st.sessions_count > 0 and diff != 0 else "")
+                        )
+                    )
+                else:
+                    col_pos_it = QTableWidgetItem(list_lbl)
                 col_pos_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
                 for col, item in enumerate(

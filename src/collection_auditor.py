@@ -60,6 +60,7 @@ def run_collection_health_audit(
                     "medium",
                     w_p.id,
                     f"Pozycja z Listy Życzeń jest już w Kolekcji: {w_p.display_title}",
+                    autofix_kind="remove_wishlist_owned_dup",
                 )
             )
 

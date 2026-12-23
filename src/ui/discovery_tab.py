@@ -160,6 +160,7 @@ class DiscoveryTab(QWidget):
         get_setting_cb: Callable[[str, str], str] | None = None,
         set_setting_cb: Callable[[str, str], None] | None = None,
         get_profile_id_cb: Callable[[], int | None] | None = None,
+        get_owned_cb: Callable[[], list] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -171,6 +172,7 @@ class DiscoveryTab(QWidget):
         self._get_setting = get_setting_cb
         self._set_setting = set_setting_cb
         self._get_profile_id = get_profile_id_cb
+        self._get_owned = get_owned_cb
         self._palette = palette
         self._worker: DiscoveryWorker | None = None
         self._results: list[DiscoveryResult] = []
@@ -409,6 +411,11 @@ class DiscoveryTab(QWidget):
         self._exclude_existing_cb.setChecked(True)
         row4.addWidget(self._exclude_existing_cb)
 
+        self._exclude_shop_cb = QCheckBox("Pomiń też ze Sklepów")
+        self._exclude_shop_cb.setChecked(False)
+        self._exclude_shop_cb.setToolTip("Pomija również zapachy obecne już na listach zapisanych sklepów")
+        row4.addWidget(self._exclude_shop_cb)
+
         self._auto_download_covers_cb = QCheckBox("Pobierz okładki po dodaniu")
         self._auto_download_covers_cb.setChecked(False)
         self._auto_download_covers_cb.setToolTip(
@@ -475,10 +482,11 @@ class DiscoveryTab(QWidget):
         root.addLayout(status_row)
 
         # Tabela wyników
-        self._table = QTableWidget(0, 7)
+        self._table = QTableWidget(0, 8)
         self._table.setHorizontalHeaderLabels([
             "Perfumy",
             "Ocena Fragrantica",
+            "DNA %",
             "Płeć (Fragrantica)",
             "Odlewki (PerfumeHub)",
             "Najtańsza odlewka",
@@ -499,15 +507,16 @@ class DiscoveryTab(QWidget):
         hdr = self._table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         self._table.setColumnWidth(1, 105)
-        self._table.setColumnWidth(2, 95)
-        self._table.setColumnWidth(4, 120)
-        self._table.setColumnWidth(5, 110)
+        self._table.setColumnWidth(3, 95)
+        self._table.setColumnWidth(5, 120)
+        self._table.setColumnWidth(6, 110)
         root.addWidget(self._table, 1)
 
         # Pasek akcji na dole
@@ -736,7 +745,31 @@ class DiscoveryTab(QWidget):
             return "owned"
         if self._get_match_index("wishlist").find_match(name) is not None:
             return "wishlist"
+        if self._get_match_index("shop").find_match(name) is not None:
+            return "shop"
         return ""
+
+    def _compute_dna_match_pct(self, accords: list[str]) -> int | None:
+        if not accords or self._get_owned is None:
+            return None
+        owned = self._get_owned()
+        if not owned:
+            return None
+        from src.models import Accord, Perfume  # noqa: PLC0415
+        from src.profile_compare import (  # noqa: PLC0415
+            build_collection_accord_vector,
+            score_candidate_recommendation,
+        )
+
+        my_acc, _ = build_collection_accord_vector(owned, weighted_by_preference=True)
+        if not my_acc:
+            return None
+        cand = Perfume(
+            name="cand",
+            accords=[Accord(name=a, percentage=max(20.0, 100.0 - i * 12.0)) for i, a in enumerate(accords[:8])],
+        )
+        score, _ma, _mn = score_candidate_recommendation(cand, my_acc, {})
+        return int(score)
 
     def unmark_added(self, results: list[DiscoveryResult], list_type: str = "") -> None:
         """Cofa oznaczenie ✓ dodano dla podanych wyników (np. po anulowaniu dialogu lub duplikatach)."""
@@ -835,13 +868,17 @@ class DiscoveryTab(QWidget):
             return None
         owned_idx = self._get_match_index("owned")
         wish_idx = self._get_match_index("wishlist")
+        incl_shop = hasattr(self, "_exclude_shop_cb") and self._exclude_shop_cb.isChecked()
+        shop_idx = self._get_match_index("shop") if incl_shop else None
 
         def _checker(name: str, _frag_url: str) -> bool:
             if not name or not name.strip():
                 return False
             if owned_idx.find_match(name) is not None:
                 return True
-            return wish_idx.find_match(name) is not None
+            if wish_idx.find_match(name) is not None:
+                return True
+            return bool(shop_idx is not None and shop_idx.find_match(name) is not None)
 
         return _checker
 
@@ -1017,6 +1054,8 @@ class DiscoveryTab(QWidget):
             name_txt = f"[Masz] {name_txt}"
         elif existing_stat == "wishlist":
             name_txt = f"[Życzenia] {name_txt}"
+        elif existing_stat == "shop":
+            name_txt = f"[Sklep] {name_txt}"
         it_name = QTableWidgetItem(name_txt)
         it_name.setData(Qt.ItemDataRole.UserRole, idx)
         tip_parts: list[str] = []
@@ -1026,6 +1065,9 @@ class DiscoveryTab(QWidget):
         elif existing_stat == "wishlist":
             tip_parts.append("Już na Twojej Liście Życzeń")
             it_name.setForeground(QColor(self._palette.warning))
+        elif existing_stat == "shop":
+            tip_parts.append("Już na jednej z list Sklepów")
+            it_name.setForeground(QColor(self._palette.accent))
         if result.description:
             tip_parts.append(result.description[:280])
         if tip_parts:
@@ -1036,6 +1078,13 @@ class DiscoveryTab(QWidget):
         it_rating = _NumericTableItem(rating_txt)
         it_rating.setData(Qt.ItemDataRole.UserRole, rating_val)
         it_rating.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        dna_pct = self._compute_dna_match_pct(result.accords)
+        it_dna = _NumericTableItem(f"{dna_pct}%" if dna_pct is not None else "—")
+        it_dna.setData(Qt.ItemDataRole.UserRole, dna_pct if dna_pct is not None else -1)
+        it_dna.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        if dna_pct is not None and dna_pct >= 70:
+            it_dna.setForeground(QColor(self._palette.success))
 
         it_gender = QTableWidgetItem(result.gender_label or "—")
         it_gender.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1073,7 +1122,7 @@ class DiscoveryTab(QWidget):
         accords_txt = ", ".join(result.accords[:4]) if result.accords else "—"
         it_accords = QTableWidgetItem(accords_txt)
 
-        for col, item in enumerate((it_name, it_rating, it_gender, it_decants, it_cheapest, it_bottle, it_accords)):
+        for col, item in enumerate((it_name, it_rating, it_dna, it_gender, it_decants, it_cheapest, it_bottle, it_accords)):
             self._table.setItem(row, col, item)
 
         self._style_row(row, rating_val)
@@ -1124,7 +1173,7 @@ class DiscoveryTab(QWidget):
                 self._table.setRowHidden(row, False)
                 continue
             name_txt = self._table.item(row, 0).text() if self._table.item(row, 0) else ""
-            acc_txt = self._table.item(row, 6).text() if self._table.item(row, 6) else ""
+            acc_txt = self._table.item(row, 7).text() if self._table.item(row, 7) else ""
             hay = normalize_search_text(f"{name_txt} {acc_txt}")
             hide = any(tok not in hay for tok in inc) or any(tok in hay for tok in exc)
             self._table.setRowHidden(row, hide)
@@ -1237,6 +1286,10 @@ class DiscoveryTab(QWidget):
         act_frag.setEnabled(any(bool(r.fragrantica_url) for r in selected))
         act_ph = menu.addAction("🛒 Otwórz odlewkę na PerfumeHub.pl")
         act_ph.setEnabled(any(bool(r.perfumehub_url) for r in selected))
+        act_cmp_closest = menu.addAction("⚖️ Porównaj z najbliższym w Mojej Kolekcji")
+        act_cmp_closest.setEnabled(
+            self._get_owned is not None and bool(self._get_owned()) and bool(selected[0].accords)
+        )
         act_info = menu.addAction("🔎 Szczegóły pozycji...")
 
         chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
@@ -1250,6 +1303,8 @@ class DiscoveryTab(QWidget):
             self._open_selected_fragrantica()
         elif chosen == act_ph:
             self._open_selected_perfumehub()
+        elif chosen == act_cmp_closest:
+            self._compare_with_closest_owned(selected[0])
         elif chosen == act_info:
             r = selected[0]
             lines = [
@@ -1271,3 +1326,24 @@ class DiscoveryTab(QWidget):
             if r.description:
                 lines.append("\n" + r.description[:600])
             show_plain_message(self, r.display_name, "\n".join(lines))
+
+    def _compare_with_closest_owned(self, result: DiscoveryResult) -> None:
+        if self._get_owned is None:
+            return
+        owned = self._get_owned()
+        if not owned:
+            return
+        from src.models import Accord, Perfume  # noqa: PLC0415
+        from src.profile_compare import compute_pairwise_similarity  # noqa: PLC0415
+        from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
+
+        cand = Perfume(
+            name=result.display_name,
+            release_year=result.release_year,
+            fragrantica_url=result.fragrantica_url,
+            perfumehub_url=result.perfumehub_url,
+            accords=[Accord(name=a, percentage=max(20.0, 100.0 - i * 12.0)) for i, a in enumerate(result.accords[:8])],
+        )
+        best = max(owned, key=lambda op: compute_pairwise_similarity(cand, op)[0])
+        dlg = ComparePerfumesDialog([cand, best], palette=self._palette, parent=self)
+        dlg.exec()

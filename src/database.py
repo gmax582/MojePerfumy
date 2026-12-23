@@ -1113,13 +1113,14 @@ class PerfumeDatabase(
         tier: str | None = None,
         item_kind: str | None = None,
         volume: str | None = None,
+        price: str | None = None,
         remaining_pct: int | None = None,
         update_remaining_pct: bool = False,
         add_tag: str | None = None,
         remove_tag: str | None = None,
         profile_id: int | None = None,
     ) -> int:
-        """Atomowo aktualizuje pola użytkownika (tier, forma, pojemność, poziom flakonu, tagi) dla wielu perfum naraz."""
+        """Atomowo aktualizuje pola użytkownika (tier, forma, pojemność, cena, poziom flakonu, tagi) dla wielu perfum naraz."""
         ids = list(dict.fromkeys(int(pid) for pid in perfume_ids))
         if not ids:
             return 0
@@ -1147,6 +1148,9 @@ class PerfumeDatabase(
         if volume is not None:
             static_fields.append("volume = ?")
             static_values.append(volume.strip())
+        if price is not None:
+            static_fields.append("price = ?")
+            static_values.append(price.strip())
         if update_remaining_pct:
             clamped_pct = max(0, min(100, int(remaining_pct))) if remaining_pct is not None else None
             static_fields.append("remaining_pct = ?")

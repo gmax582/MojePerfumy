@@ -43,6 +43,7 @@ def seed_participants(
     brand_filter: str = "",
     gender_filter: str = "",
     exclude_decants: bool = False,
+    skip_empty: bool = False,
 ) -> list[Perfume]:
     """Wybiera i rozstawia uczestników turnieju (najbliższa potęga dwójki 4/8/16/32) z opcjonalnymi filtrami."""
     pool = [p for p in perfumes if p.id is not None]
@@ -77,6 +78,8 @@ def seed_participants(
             return not (vol is not None and vol <= 10.0)
 
         pool = [p for p in pool if _is_full(p)]
+    if skip_empty:
+        pool = [p for p in pool if not (p.remaining_pct is not None and p.remaining_pct == 0)]
     target = max(4, min(32, 1 << round(math.log2(max(4, size)))))
     stats_map = arena_stats_by_id or {}
 

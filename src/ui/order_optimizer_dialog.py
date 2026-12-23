@@ -45,6 +45,7 @@ class OrderOptimizerDialog(QDialog):
         self._targets = list(targets)
         self._shops = list(shops)
         self._shop_perfumes = list(shop_perfumes)
+        self._tagged_targets = [p for p in self._shop_perfumes if "Do dokupienia" in (p.user_tags or [])]
         self._on_send_to_cart = on_send_to_cart
         self._on_jump_perfume = on_jump_perfume
         self._plans: list[OrderPlan] = []
@@ -68,6 +69,14 @@ class OrderOptimizerDialog(QDialog):
         root.addWidget(hint)
 
         opts_row = QHBoxLayout()
+        opts_row.addWidget(QLabel("Źródło celów:"))
+        self._target_source_combo = QComboBox()
+        self._target_source_combo.addItem("Bieżąca lista / Lista Życzeń", "base")
+        if self._tagged_targets:
+            self._target_source_combo.addItem("Tag „Do dokupienia” (Sklepy)", "tagged")
+            self._target_source_combo.addItem("Lista Życzeń + Do dokupienia", "both")
+        self._target_source_combo.currentIndexChanged.connect(self._reload_target_list)
+        opts_row.addWidget(self._target_source_combo)
         self._chk_same_kind = QCheckBox("Tylko ten sam rodzaj (flakon / odlewka)")
         self._chk_same_kind.setChecked(True)
         self._chk_same_kind.toggled.connect(self._recompute)
@@ -155,6 +164,32 @@ class OrderOptimizerDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         btns.addWidget(btn_close)
         root.addLayout(btns)
+
+    def _reload_target_list(self) -> None:
+        mode = str(self._target_source_combo.currentData() or "base") if hasattr(self, "_target_source_combo") else "base"
+        if mode == "tagged":
+            pool = list(self._tagged_targets)
+        elif mode == "both":
+            seen: set[int] = set()
+            pool = []
+            for p in (*self._targets, *self._tagged_targets):
+                if p.id is not None and int(p.id) in seen:
+                    continue
+                if p.id is not None:
+                    seen.add(int(p.id))
+                pool.append(p)
+        else:
+            pool = list(self._targets)
+        self._target_list.blockSignals(True)
+        self._target_list.clear()
+        for p in pool:
+            it = QListWidgetItem(p.display_title)
+            it.setData(Qt.ItemDataRole.UserRole, p)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked)
+            self._target_list.addItem(it)
+        self._target_list.blockSignals(False)
+        self._recompute()
 
     def _apply_target_filter(self) -> None:
         q = self._search_edit.text().strip().casefold()

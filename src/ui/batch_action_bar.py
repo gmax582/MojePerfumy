@@ -28,7 +28,11 @@ class BatchActionBar(QFrame):
     setTierRequested = Signal(str)  # "S".."D" lub "" (wyczyść)
     setKindRequested = Signal(str)  # "Flakon"... lub "" (wyczyść)
     setVolumeRequested = Signal(str)  # np. "100ml" lub "" (wyczyść)
+    setPriceRequested = Signal(str)  # np. "18 zł" lub "" (wyczyść)
     setRemainingPctRequested = Signal(object)  # int (0..100) lub None (wyczyść)
+    copyNamesRequested = Signal(str)  # "plain" | "details" | "links"
+    addToCapsuleRequested = Signal()
+    createPriceAlertsRequested = Signal()
     addTagRequested = Signal(str)
     removeTagRequested = Signal(str)
     refreshRequested = Signal()
@@ -79,6 +83,27 @@ class BatchActionBar(QFrame):
         self._btn_tags.setToolTip("Dodaj lub usuń tag dla wszystkich zaznaczonych pozycji")
         self._btn_tags.setMenu(self._build_tags_menu())
         row.addWidget(self._btn_tags)
+
+        self._btn_copy_clip = QPushButton("📋 Kopiuj ▾")
+        self._btn_copy_clip.setToolTip("Skopiuj listę zaznaczonych pozycji do schowka")
+        copy_clip_menu = QMenu(self._btn_copy_clip)
+        copy_clip_menu.addAction("Czyste nazwy", lambda: self.copyNamesRequested.emit("plain"))
+        copy_clip_menu.addAction("Nazwy z pojemnością i ceną", lambda: self.copyNamesRequested.emit("details"))
+        copy_clip_menu.addAction("Lista z linkami Fragrantica", lambda: self.copyNamesRequested.emit("links"))
+        self._btn_copy_clip.setMenu(copy_clip_menu)
+        row.addWidget(self._btn_copy_clip)
+
+        if self._list_type == "owned":
+            self._btn_add_capsule = QPushButton("🧳 Do Kapsuły")
+            self._btn_add_capsule.setToolTip("Dodaj zaznaczone flakony do istniejącej Kapsuły / Tacy Miesiąca")
+            self._btn_add_capsule.clicked.connect(self.addToCapsuleRequested.emit)
+            row.addWidget(self._btn_add_capsule)
+
+        if self._list_type in ("wishlist", "owned"):
+            self._btn_batch_alerts = QPushButton("🔔 Alerty cen.")
+            self._btn_batch_alerts.setToolTip("Utwórz lub zaktualizuj alerty cenowe dla zaznaczonych pozycji")
+            self._btn_batch_alerts.clicked.connect(self.createPriceAlertsRequested.emit)
+            row.addWidget(self._btn_batch_alerts)
 
         self._btn_refresh = QPushButton("🔄 Odśwież")
         self._btn_refresh.setToolTip("Pobierz lub odśwież dane z sieci dla zaznaczonych perfum")
@@ -193,6 +218,11 @@ class BatchActionBar(QFrame):
             vol_pre_sub.addAction(vtxt, lambda _=False, v=vtxt: self.setVolumeRequested.emit(v))
         act_clear_vol = menu.addAction("✕ Wyczyść pojemność")
         act_clear_vol.triggered.connect(lambda: self.setVolumeRequested.emit(""))
+        menu.addSeparator()
+        act_price = menu.addAction("💰 Ustaw cenę (zł)...")
+        act_price.triggered.connect(self._prompt_price)
+        act_clear_price = menu.addAction("✕ Wyczyść cenę")
+        act_clear_price.triggered.connect(lambda: self.setPriceRequested.emit(""))
         if self._list_type == "owned":
             menu.addSeparator()
             lvl_sub = menu.addMenu("💧 Poziom flakonu")
@@ -238,6 +268,15 @@ class BatchActionBar(QFrame):
         )
         if ok and text.strip():
             self.setVolumeRequested.emit(text.strip())
+
+    def _prompt_price(self) -> None:
+        text, ok = QInputDialog.getText(
+            self,
+            "Ustaw cenę zbiorczo",
+            f"Podaj cenę dla {self._count} zaznaczonych pozycji (np. 18 zł, 249.50 zł):",
+        )
+        if ok and text.strip():
+            self.setPriceRequested.emit(text.strip())
 
     def _prompt_add_tag(self) -> None:
         text, ok = QInputDialog.getText(

@@ -262,6 +262,24 @@ def test_parse_parfumo_text_en_de_edge_cases():
     assert parse_parfumo_text("https://google.com\nZakupy: mleko 2, chleb 1") == {}
     assert parse_parfumo_text("") == {}
 
+    # 4b. Poprzedzająca etykieta z innego wykresu (np. "Daily 38%", "Unisex 38%", "Evening 38%") nie może kraść % z Masculine 82%
+    for prefix in ("Unisex", "Daily", "Evening", "Leisure", "Synthetic", "Autumn", "Adults"):
+        sample = f"{prefix} 38% Masculine 82% Feminine 18%"
+        parsed_mix = parse_parfumo_text(sample)
+        assert parsed_mix["parfumo_masculine"] == 82.0, f"Failed for prefix={prefix}: {parsed_mix}"
+
+    # Format Parfumo (SVG) z zdublowanymi wartościami: "Fall 38% 38% Masculine 82% 82% Feminine 18% 18%" (rifaaqat-adorn)
+    real_svg = (
+        "Winter 34% | 34% | Fall 38% | 38% | Masculine 82% | 82% | Feminine 18% | 18% | "
+        "Modern 37% | 37% | Classic 63% | 63%"
+    ).replace(" | ", " ")
+    parsed_real = parse_parfumo_text(real_svg)
+    assert parsed_real["parfumo_masculine"] == 82.0
+    assert parsed_real["parfumo_modern"] == 37.0
+
+    # Format niemiecki po etykiecie sekcji nadal poprawnie daje 85%
+    assert parse_parfumo_text("Audience 85% Maskulin 15% Feminin")["parfumo_masculine"] == 85.0
+
     # 5. Ładunek JSON ze skryptu Tampermonkey (z walidacją URL i zakresów)
     tm_json = (
         '{"moje_perfumy_parfumo": 1, "parfumo_url": "https://www.parfumo.com/Perfumes/Lattafa/asad", '

@@ -377,6 +377,13 @@ class DeclutterDialog(QDialog):
 
             cl.addWidget(btn_jump)
             cl.addWidget(btn_tag)
+            if self._on_open_decant_studio is not None and pid > 0:
+                btn_dec_card = QPushButton("🧪 Stragan")
+                btn_dec_card.setProperty("variant", "chip")
+                btn_dec_card.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_dec_card.setToolTip("Wystaw część tego flakonu jako odlewkę w Straganie")
+                btn_dec_card.clicked.connect(lambda _=False, i=pid: self._pick("decant", i))
+                cl.addWidget(btn_dec_card)
             cl.addWidget(btn_arena)
             box.addWidget(card)
         if not show_all and len(filtered) > 40:

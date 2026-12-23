@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from src.models import LIST_TYPE_LABELS, Perfume
 from src.ranking_engine import PerfumeRatingStats
+from src.scent_vectors import build_accord_vector, build_note_set, cosine_similarity, jaccard_similarity
 from src.taste_profile import (
     FeatureAffinity,
     MapPoint2D,
@@ -225,6 +226,9 @@ class TasteMapDialog(QDialog):
         shop_perfumes: Sequence[Perfume] = (),
         arena_stats_by_id: dict[int, PerfumeRatingStats] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
+        on_add_wishlist: Callable[[Perfume], None] | None = None,
+        on_send_to_cart: Callable[[set[int]], None] | None = None,
+        on_compare_pair: Callable[[Perfume, Perfume], None] | None = None,
         get_setting_cb: Callable[[str, str], str] | None = None,
         set_setting_cb: Callable[[str, str], None] | None = None,
         settings_key: str = "taste_map_prefs",
@@ -239,6 +243,9 @@ class TasteMapDialog(QDialog):
         self._shop = list(shop_perfumes)
         self._stats = arena_stats_by_id or {}
         self._on_jump = on_jump_perfume
+        self._on_add_wishlist = on_add_wishlist
+        self._on_send_to_cart = on_send_to_cart
+        self._on_compare_pair = on_compare_pair
         self._get_setting_cb = get_setting_cb
         self._set_setting_cb = set_setting_cb
         self._settings_key = settings_key
@@ -352,10 +359,22 @@ class TasteMapDialog(QDialog):
         self._map_detail_lbl = set_plain_text_format(QLabel("Kliknij punkt na mapie, aby zobaczyć szczegóły zapachu."))
         self._map_detail_lbl.setProperty("muted", True)
         self._map_detail_lbl.setWordWrap(True)
+        self._btn_map_compare = QPushButton("⚖️ Porównaj z najbliższym")
+        self._btn_map_compare.setEnabled(False)
+        self._btn_map_compare.clicked.connect(self._on_map_compare_clicked)
+        self._btn_map_wishlist = QPushButton("☆ Na Życzenia")
+        self._btn_map_wishlist.setEnabled(False)
+        self._btn_map_wishlist.clicked.connect(self._on_map_wishlist_clicked)
+        self._btn_map_cart = QPushButton("🛒 Do Koszyka")
+        self._btn_map_cart.setEnabled(False)
+        self._btn_map_cart.clicked.connect(self._on_map_cart_clicked)
         self._btn_map_jump = QPushButton("👁 Pokaż zapach")
         self._btn_map_jump.setEnabled(False)
         self._btn_map_jump.clicked.connect(self._on_map_jump_clicked)
         detail_row.addWidget(self._map_detail_lbl, 1)
+        detail_row.addWidget(self._btn_map_compare)
+        detail_row.addWidget(self._btn_map_wishlist)
+        detail_row.addWidget(self._btn_map_cart)
         detail_row.addWidget(self._btn_map_jump)
         ml.addLayout(detail_row)
 
@@ -381,11 +400,23 @@ class TasteMapDialog(QDialog):
         self._chk_pred_shop.toggled.connect(self._refresh_pred_table)
         pred_bar.addWidget(self._chk_pred_shop)
         pred_bar.addStretch()
+        self._btn_pred_compare = QPushButton("⚖️ Porównaj z najbliższym")
+        self._btn_pred_compare.setEnabled(False)
+        self._btn_pred_compare.clicked.connect(self._on_pred_compare_clicked)
+        self._btn_pred_wishlist = QPushButton("☆ Na Życzenia")
+        self._btn_pred_wishlist.setEnabled(False)
+        self._btn_pred_wishlist.clicked.connect(self._on_pred_wishlist_clicked)
+        self._btn_pred_cart = QPushButton("🛒 Do Koszyka")
+        self._btn_pred_cart.setEnabled(False)
+        self._btn_pred_cart.clicked.connect(self._on_pred_cart_clicked)
         self._btn_pred_jump = QPushButton("👁 Pokaż wybranego")
         self._btn_pred_jump.setEnabled(False)
         self._btn_pred_jump.clicked.connect(self._on_pred_jump_clicked)
         self._btn_export_csv = QPushButton("📄 Eksportuj CSV...")
         self._btn_export_csv.clicked.connect(self._on_export_csv)
+        pred_bar.addWidget(self._btn_pred_compare)
+        pred_bar.addWidget(self._btn_pred_wishlist)
+        pred_bar.addWidget(self._btn_pred_cart)
         pred_bar.addWidget(self._btn_pred_jump)
         pred_bar.addWidget(self._btn_export_csv)
         pl.addLayout(pred_bar)
@@ -394,6 +425,7 @@ class TasteMapDialog(QDialog):
         self._pred_table.setHorizontalHeaderLabels(["Kandydat (Lista Życzeń)", "Prognoza /10 (pokrycie)", "Z plusów", "Z minusów"])
         self._pred_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._pred_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._pred_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._pred_table.verticalHeader().setVisible(False)
         self._pred_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._pred_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -527,10 +559,78 @@ class TasteMapDialog(QDialog):
             self._pred_table.setItem(r, 3, QTableWidgetItem(", ".join(pr.negative_drivers) or "—"))
         self._sync_pred_jump_button()
 
+    def _find_nearest_owned(self, candidate: Perfume) -> Perfume | None:
+        cand_acc = build_accord_vector(candidate)
+        cand_notes = build_note_set(candidate)
+        best_p: Perfume | None = None
+        best_sim = -1.0
+        for op in self._owned:
+            if candidate.id is not None and op.id == candidate.id:
+                continue
+            sim = 0.65 * cosine_similarity(cand_acc, build_accord_vector(op)) + 0.35 * jaccard_similarity(
+                cand_notes, build_note_set(op)
+            )
+            if sim > best_sim:
+                best_sim = sim
+                best_p = op
+        return best_p
+
+    def _selected_pred_perfumes(self) -> list[Perfume]:
+        sm = self._pred_table.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
+        if not rows:
+            cur = self._pred_table.currentRow()
+            if 0 <= cur < len(self._preds_shown):
+                rows = [cur]
+        return [self._preds_shown[r].perfume for r in rows if 0 <= r < len(self._preds_shown)]
+
     def _sync_pred_jump_button(self) -> None:
         row = self._pred_table.currentRow()
-        has_pid = 0 <= row < len(self._preds_shown) and self._preds_shown[row].perfume.id is not None
+        selected_ps = self._selected_pred_perfumes()
+        cur_p = self._preds_shown[row].perfume if 0 <= row < len(self._preds_shown) else (selected_ps[0] if selected_ps else None)
+        has_pid = cur_p is not None and cur_p.id is not None
         self._btn_pred_jump.setEnabled(self._on_jump is not None and has_pid)
+        if hasattr(self, "_btn_pred_compare"):
+            self._btn_pred_compare.setEnabled(
+                self._on_compare_pair is not None and cur_p is not None and self._find_nearest_owned(cur_p) is not None
+            )
+        if hasattr(self, "_btn_pred_wishlist"):
+            self._btn_pred_wishlist.setEnabled(
+                self._on_add_wishlist is not None and cur_p is not None and cur_p.list_type == "shop"
+            )
+        if hasattr(self, "_btn_pred_cart"):
+            cart_ids = {int(p.id) for p in selected_ps if p.id is not None and p.list_type in ("wishlist", "shop")}
+            self._btn_pred_cart.setEnabled(self._on_send_to_cart is not None and bool(cart_ids))
+
+    def _on_pred_compare_clicked(self) -> None:
+        selected_ps = self._selected_pred_perfumes()
+        if not selected_ps or self._on_compare_pair is None:
+            return
+        cand = selected_ps[0]
+        nearest = self._find_nearest_owned(cand)
+        if nearest is not None:
+            self._on_compare_pair(cand, nearest)
+
+    def _on_pred_wishlist_clicked(self) -> None:
+        selected_ps = self._selected_pred_perfumes()
+        if not selected_ps or self._on_add_wishlist is None:
+            return
+        cand = selected_ps[0]
+        if cand.list_type == "shop":
+            self._on_add_wishlist(cand)
+            self._status_lbl.setText(f"☆ Dodano „{cand.display_title}” na Listę Życzeń.")
+
+    def _on_pred_cart_clicked(self) -> None:
+        if self._on_send_to_cart is None:
+            return
+        ids = {
+            int(p.id)
+            for p in self._selected_pred_perfumes()
+            if p.id is not None and p.list_type in ("wishlist", "shop")
+        }
+        if ids:
+            self._on_send_to_cart(ids)
+            self._status_lbl.setText(f"🛒 Wysłano {len(ids)} poz. do Koszyka.")
 
     def _refresh_map(self) -> None:
         overlay: list[Perfume] = []
@@ -547,6 +647,9 @@ class TasteMapDialog(QDialog):
             self._selected_point = None
             self._map_detail_lbl.setText("Kliknij punkt na mapie, aby zobaczyć szczegóły zapachu.")
             self._btn_map_jump.setEnabled(False)
+            self._btn_map_compare.setEnabled(False)
+            self._btn_map_wishlist.setEnabled(False)
+            self._btn_map_cart.setEnabled(False)
             return
         self._selected_point = pt
         grp = LIST_TYPE_LABELS.get(pt.group, pt.group)
@@ -554,6 +657,38 @@ class TasteMapDialog(QDialog):
         accs = ", ".join(a.name for a in pt.perfume.accords[:4]) or "brak akordów"
         self._map_detail_lbl.setText(f"{pt.perfume.display_title} [{grp}]{sc} · Akordy: {accs}")
         self._btn_map_jump.setEnabled(self._on_jump is not None and pt.perfume.id is not None)
+        self._btn_map_compare.setEnabled(
+            self._on_compare_pair is not None and self._find_nearest_owned(pt.perfume) is not None
+        )
+        self._btn_map_wishlist.setEnabled(self._on_add_wishlist is not None and pt.perfume.list_type == "shop")
+        self._btn_map_cart.setEnabled(
+            self._on_send_to_cart is not None
+            and pt.perfume.id is not None
+            and pt.perfume.list_type in ("wishlist", "shop")
+        )
+
+    def _on_map_compare_clicked(self) -> None:
+        if self._selected_point is None or self._on_compare_pair is None:
+            return
+        nearest = self._find_nearest_owned(self._selected_point.perfume)
+        if nearest is not None:
+            self._on_compare_pair(self._selected_point.perfume, nearest)
+
+    def _on_map_wishlist_clicked(self) -> None:
+        if self._selected_point is None or self._on_add_wishlist is None:
+            return
+        p = self._selected_point.perfume
+        if p.list_type == "shop":
+            self._on_add_wishlist(p)
+            self._status_lbl.setText(f"☆ Dodano „{p.display_title}” na Listę Życzeń.")
+
+    def _on_map_cart_clicked(self) -> None:
+        if self._selected_point is None or self._on_send_to_cart is None:
+            return
+        p = self._selected_point.perfume
+        if p.id is not None and p.list_type in ("wishlist", "shop"):
+            self._on_send_to_cart({int(p.id)})
+            self._status_lbl.setText(f"🛒 Wysłano „{p.display_title}” do Koszyka.")
 
     def _on_map_point_double_clicked(self, pt: object) -> None:
         if isinstance(pt, MapPoint2D) and self._on_jump is not None and pt.perfume.id is not None:

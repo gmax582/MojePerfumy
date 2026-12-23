@@ -66,7 +66,7 @@ button.pri{{background:#e5b55c;color:#111;border:none;font-weight:700}}
   </div>
   <div id="msg" class="meta" style="margin-top:6px"></div>
 </div>
-<div class="row"><input id="q" placeholder="Szukaj w kolekcji..." oninput="render(true)" style="flex:1"></div>
+<div class="row"><input id="q" placeholder="Szukaj (np. dior irys -oud)..." oninput="render(true)" style="flex:1"></div>
 <div id="cnt" class="meta" style="margin-bottom:6px"></div>
 <div id="list"></div>
 <div id="more-wrap"></div>
@@ -75,6 +75,7 @@ const TOK="{safe_tok}";
 const PAGE_SIZE=120;
 let ITEMS=[],currentLimit=PAGE_SIZE;
 function esc(s){{return String(s??'').replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));}}
+function norm(s){{return String(s??'').toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g,'').replace(/ł/g,'l');}}
 async function load(showFeedback=false){{
   const r=await fetch('/api/items?token='+encodeURIComponent(TOK));
   if(!r.ok){{document.getElementById('msg').textContent='Brak autoryzacji lub serwer zatrzymany';return;}}
@@ -83,12 +84,19 @@ async function load(showFeedback=false){{
 }}
 function render(resetLimit=true){{
   if(resetLimit)currentLimit=PAGE_SIZE;
-  const q=document.getElementById('q').value.trim().toLowerCase();
-  const rows=ITEMS.filter(x=>!q||[x.name,x.tier||'',x.volume||''].join(' ').toLowerCase().includes(q));
+  const rawTokens=norm(document.getElementById('q').value.trim()).split(/\\s+/).filter(Boolean);
+  const inc=rawTokens.filter(t=>!t.startsWith('-'));
+  const exc=rawTokens.filter(t=>t.startsWith('-')&&t.length>1).map(t=>t.slice(1));
+  const rows=ITEMS.filter(x=>{{
+    if(!inc.length&&!exc.length)return true;
+    const hay=norm([x.name,x.tier||'',x.volume||'',(x.accords||[]).join(' ')].join(' '));
+    return inc.every(t=>hay.includes(t))&&exc.every(t=>!hay.includes(t));
+  }});
   const shown=rows.slice(0,currentLimit);
   document.getElementById('cnt').textContent=`Pokazano: ${{shown.length}} / ${{rows.length}}`;
   document.getElementById('list').innerHTML=shown.map(x=>`<div class="card">
-    <b>${{esc(x.name)}}</b> <span class="meta">${{esc(x.tier||'')}} ${{esc(x.volume||'')}}</span>
+    <b>${{esc(x.name)}}</b> <span class="meta">${{esc(x.tier||'')}} ${{esc(x.volume||'')}}${{x.remaining_pct!==null&&x.remaining_pct!==undefined?' · '+x.remaining_pct+'%':''}}</span>
+    ${{x.accords&&x.accords.length?`<div class="meta">${{esc(x.accords.join(', '))}}</div>`:''}}
     <div class="row">
       <button onclick="logWearWithNote(${{x.id}},'start','Aplikacja z telefonu')">🧴 Start</button>
       <button onclick="logWearWithNote(${{x.id}},'projection','Projekcja OK')">📡 Projekcja</button>
@@ -276,7 +284,14 @@ class LanCompanionServer(QObject):
 
     def set_items_snapshot(self, perfumes: list[Perfume]) -> None:
         snap = [
-            {"id": int(p.id), "name": p.display_title, "tier": p.tier, "volume": p.volume}
+            {
+                "id": int(p.id),
+                "name": p.display_title,
+                "tier": p.tier,
+                "volume": p.volume,
+                "remaining_pct": p.remaining_pct,
+                "accords": [a.name for a in p.accords[:3]],
+            }
             for p in perfumes
             if p.id is not None and p.list_type == "owned"
         ]

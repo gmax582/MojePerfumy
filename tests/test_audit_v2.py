@@ -752,13 +752,13 @@ def test_1_12_and_4_x_ui_fixes_and_main_window_isolation(monkeypatch, tmp_path):
         dp.flush_pending_edits()
         assert dp.last_save_included_metrics is False
 
-        # 4.7 Podczas filtrowania _sort_combo pozostaje aktywne jako sortowanie widoku (opcja „arena” wyłączona)
+        # 4.7 Podczas filtrowania _sort_combo pozostaje aktywne jako sortowanie widoku (QoL v20 #1: opcja „arena” odblokowana)
         win._collection_tab.search_edit.setText("asad")
         win._collection_tab.apply_filter()
         assert win._collection_tab._sort_combo.isEnabled() is True
         arena_idx = win._collection_tab._sort_combo.findData("arena")
         assert arena_idx >= 0
-        assert win._collection_tab._sort_combo.model().item(arena_idx).isEnabled() is False
+        assert win._collection_tab._sort_combo.model().item(arena_idx).isEnabled() is True
         win._collection_tab.clear_all_filters()
         assert win._collection_tab._sort_combo.isEnabled() is True
         assert win._collection_tab._sort_combo.model().item(arena_idx).isEnabled() is True

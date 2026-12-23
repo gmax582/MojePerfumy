@@ -186,6 +186,8 @@ class ShoppingCartDialog(QDialog):
         hh.sectionClicked.connect(self._on_header_clicked)
         self._table.verticalHeader().setVisible(False)
         self._table.itemChanged.connect(self._on_item_changed)
+        self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._table.customContextMenuRequested.connect(self._show_row_context_menu)
         root.addWidget(self._table, 1)
 
         self._summary_lbl = set_plain_text_format(QLabel(""))
@@ -218,6 +220,10 @@ class ShoppingCartDialog(QDialog):
         self._btn_copy = QPushButton("📋 Kopiuj zamówienie")
         self._btn_copy.clicked.connect(self._on_copy_order)
 
+        self._btn_optimize_cart = QPushButton("🧮 Optymalizuj koszyk...")
+        self._btn_optimize_cart.setToolTip("Otwiera Optymalizator Multi-Shop dla aktualnie zaznaczonych pozycji w koszyku")
+        self._btn_optimize_cart.clicked.connect(self._on_optimize_cart)
+
         self._btn_buy = QPushButton("✓ Przenieś kupione do Kolekcji")
         self._btn_buy.setProperty("variant", "primary")
         self._btn_buy.clicked.connect(lambda: self._on_mark_purchased(confirm=True))
@@ -226,6 +232,7 @@ class ShoppingCartDialog(QDialog):
         btn_close.clicked.connect(self.reject)
 
         btn_row.addWidget(self._btn_copy)
+        btn_row.addWidget(self._btn_optimize_cart)
         btn_row.addWidget(self._btn_buy)
         btn_row.addStretch()
         btn_row.addWidget(btn_close)
@@ -544,6 +551,97 @@ class ShoppingCartDialog(QDialog):
             self._updating_table = False
             self._table.setUpdatesEnabled(True)
         self._recompute_summary()
+
+    def _on_optimize_cart(self) -> None:
+        from src.ui.order_optimizer_dialog import OrderOptimizerDialog  # noqa: PLC0415
+
+        selected = self._selected_perfumes()
+        if not selected:
+            selected = list(self._candidates)
+        shop_offers = [p for p in self._candidates if p.list_type == "shop"]
+        dlg = OrderOptimizerDialog(
+            selected,
+            list(self._shops_by_id.values()),
+            shop_offers,
+            on_send_to_cart=self._apply_optimizer_selection,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _apply_optimizer_selection(self, ids: set[int]) -> None:
+        if not ids:
+            return
+        self._selected_ids = set(ids)
+        self._updating_table = True
+        self._table.setUpdatesEnabled(False)
+        try:
+            for row, p in enumerate(self._visible_candidates):
+                key = self._key_for(p, row)
+                if cell := self._table.item(row, 0):
+                    cell.setCheckState(Qt.CheckState.Checked if key in self._selected_ids else Qt.CheckState.Unchecked)
+        finally:
+            self._updating_table = False
+            self._table.setUpdatesEnabled(True)
+        self._recompute_summary()
+
+    def _find_cheaper_shop_offer(self, perfume: Perfume) -> Perfume | None:
+        from src.shopping_cart import _resolve_offer_pricing  # noqa: PLC0415
+        from src.text_utils import normalize_key  # noqa: PLC0415
+
+        _p, _v, cur_p100 = _resolve_offer_pricing(perfume)
+        target_key = normalize_key(perfume.display_title)
+        if not target_key:
+            return None
+        best: tuple[float, Perfume] | None = None
+        for cand in self._candidates:
+            if cand is perfume or cand.list_type != "shop":
+                continue
+            if normalize_key(cand.display_title) != target_key:
+                continue
+            _cp, _cv, cp100 = _resolve_offer_pricing(cand)
+            if cp100 is None:
+                continue
+            if (cur_p100 is None or cp100 < cur_p100 - 0.5) and (best is None or cp100 < best[0]):
+                best = (cp100, cand)
+        return best[1] if best is not None else None
+
+    def _find_similar_owned(self, perfume: Perfume) -> Perfume | None:
+        if not self._owned:
+            return None
+        from src.profile_compare import compute_pairwise_similarity  # noqa: PLC0415
+
+        best = max(self._owned, key=lambda op: compute_pairwise_similarity(perfume, op)[0])
+        score = compute_pairwise_similarity(perfume, best)[0]
+        return best if score >= 35.0 else None
+
+    def _show_row_context_menu(self, pos) -> None:
+        from PySide6.QtWidgets import QMenu  # noqa: PLC0415
+
+        row = self._table.rowAt(pos.y())
+        if not (0 <= row < len(self._visible_candidates)):
+            return
+        perf = self._visible_candidates[row]
+        cheaper = self._find_cheaper_shop_offer(perf)
+        sim_owned = self._find_similar_owned(perf)
+        menu = QMenu(self._table)
+        act_swap = None
+        if cheaper is not None and cheaper.id is not None:
+            act_swap = menu.addAction(f"🔄 Podmień na tańszą ofertę ({cheaper.shop_name or 'Sklep'})")
+        act_cmp = None
+        if sim_owned is not None:
+            act_cmp = menu.addAction(f"⚖️ Porównaj z podobnym w Kolekcji ({sim_owned.display_title})")
+        if menu.isEmpty():
+            return
+        chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
+        if chosen == act_swap and cheaper is not None and cheaper.id is not None:
+            old_key = self._key_for(perf, row)
+            self._selected_ids.discard(old_key)
+            self._selected_ids.add(int(cheaper.id))
+            self._populate_table()
+        elif chosen == act_cmp and sim_owned is not None:
+            from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
+
+            ComparePerfumesDialog([perf, sim_owned], palette=self._palette, parent=self).exec()
 
     def _on_copy_order(self) -> None:
         txt = format_order_text(self._last_summary)

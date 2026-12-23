@@ -310,6 +310,9 @@ class ShopTab(QWidget):
         self.sort_combo = QComboBox()
         self.sort_combo.addItem("Sortowanie: kolejność oferty", "")
         self.sort_combo.addItem("Inteligentnie (Fragr. + Parfumo + trwałość)", "smart")
+        self.sort_combo.addItem("Wg rankingu Areny Testów", "arena")
+        self.sort_combo.addItem("Wg Tieru (S→D)", "tier")
+        self.sort_combo.addItem("Wg mojej oceny (malejąco)", "user_rating")
         self.sort_combo.addItem("Cena za 1 ml / 100 ml (od najtańszych)", "price_100_asc")
         self.sort_combo.addItem("Cena za 1 ml / 100 ml (od najdroższych)", "price_100_desc")
         self.sort_combo.addItem("Dopasowanie do mojej kolekcji", "taste_match")
@@ -328,6 +331,13 @@ class ShopTab(QWidget):
 
         adv_row = QHBoxLayout()
         adv_row.setSpacing(8)
+
+        self.tier_filter = QComboBox()
+        self.tier_filter.addItem("Tier: wszystkie", "")
+        for t_code in ("S", "A", "B", "C", "D"):
+            self.tier_filter.addItem(f"Tier {t_code}", t_code)
+        self.tier_filter.addItem("Bez Tieru", "__none__")
+        self.tier_filter.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
 
         self.season_filter = QComboBox()
         populate_combo_options(self.season_filter, SEASON_FILTER_OPTIONS, all_label="Pora roku: wszystkie")
@@ -353,6 +363,8 @@ class ShopTab(QWidget):
         self.status_filter.addItem("Nie mam w kolekcji", "not_owned")
         self.status_filter.addItem("🔥 Okazje tańsze niż PerfumeHub", "deals_ph")
         self.status_filter.addItem("Z ceną za 100 ml", "has_price100")
+        self.status_filter.addItem("🏷 Bez ceny", "no_price")
+        self.status_filter.addItem("🖼 Brak zdjęcia", "no_image")
         self.status_filter.addItem("Brak linku / niepobrane", "missing")
         self.status_filter.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
 
@@ -362,6 +374,7 @@ class ShopTab(QWidget):
 
         for combo in (
             self.sort_combo,
+            self.tier_filter,
             self.season_filter,
             self.time_filter,
             self.gender_filter,
@@ -392,6 +405,17 @@ class ShopTab(QWidget):
         self._max_p100_spin.setToolTip("Pokazuje wyłącznie pozycje z wyliczoną ceną ≤ podanego limitu za 100 ml")
         self._max_p100_spin.valueChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
 
+        self._max_price_spin = QDoubleSpinBox()
+        self._max_price_spin.setRange(0.0, 20_000.0)
+        self._max_price_spin.setSingleStep(50.0)
+        self._max_price_spin.setDecimals(0)
+        self._max_price_spin.setPrefix("≤ ")
+        self._max_price_spin.setSuffix(" zł")
+        self._max_price_spin.setSpecialValueText("Cena: bez limitu")
+        self._max_price_spin.setToolTip("Pokazuje wyłącznie pozycje z ceną całkowitą ≤ podanej kwoty (zł)")
+        self._max_price_spin.valueChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
+
+        adv_row.addWidget(self.tier_filter, 1)
         adv_row.addWidget(self.season_filter, 1)
         adv_row.addWidget(self.time_filter, 1)
         adv_row.addWidget(self.gender_filter, 1)
@@ -399,6 +423,7 @@ class ShopTab(QWidget):
         adv_row.addWidget(self.status_filter, 1)
         adv_row.addWidget(self.tag_filter, 1)
         adv_row.addWidget(self._max_p100_spin)
+        adv_row.addWidget(self._max_price_spin)
         adv_row.addWidget(self._btn_copy_filtered)
         adv_row.addWidget(self._btn_clear_filters)
         layout.addLayout(adv_row)
@@ -617,8 +642,14 @@ class ShopTab(QWidget):
             "kind": str(self.kind_filter.currentData() or ""),
             "status": str(self.status_filter.currentData() or ""),
             "tag": str(self.tag_filter.currentData() or ""),
+            "tier": str(self.tier_filter.currentData() or "") if hasattr(self, "tier_filter") else "",
             "sort_key": str(self.sort_combo.currentData() or ""),
             "max_p100": f"{self._max_p100_spin.value():.0f}" if self._max_p100_spin.value() > 0 else "",
+            "max_price": (
+                f"{self._max_price_spin.value():.0f}"
+                if (hasattr(self, "_max_price_spin") and self._max_price_spin.value() > 0)
+                else ""
+            ),
         }
 
     def _rebuild_smart_chips(self) -> None:
@@ -667,6 +698,7 @@ class ShopTab(QWidget):
         self.search_edit.setText(str(cfg.get("query") or ""))
         self.search_edit.blockSignals(False)
         for combo, key in (
+            (self.tier_filter, "tier"),
             (self.season_filter, "season"),
             (self.time_filter, "time_of_day"),
             (self.gender_filter, "gender"),
@@ -683,6 +715,11 @@ class ShopTab(QWidget):
         self._max_p100_spin.blockSignals(True)
         self._max_p100_spin.setValue(float(raw_max) if raw_max.isdigit() else 0.0)
         self._max_p100_spin.blockSignals(False)
+        raw_max_pr = str(cfg.get("max_price") or "").strip()
+        if hasattr(self, "_max_price_spin"):
+            self._max_price_spin.blockSignals(True)
+            self._max_price_spin.setValue(float(raw_max_pr) if raw_max_pr.isdigit() else 0.0)
+            self._max_price_spin.blockSignals(False)
         self.apply_filter(emit_if_same_id=False)
 
     def _on_save_current_view(self) -> None:
@@ -974,6 +1011,7 @@ class ShopTab(QWidget):
         self.search_edit.clear()
         self.search_edit.blockSignals(False)
         for combo in (
+            self.tier_filter,
             self.season_filter,
             self.time_filter,
             self.gender_filter,
@@ -989,6 +1027,10 @@ class ShopTab(QWidget):
             self._max_p100_spin.blockSignals(True)
             self._max_p100_spin.setValue(0.0)
             self._max_p100_spin.blockSignals(False)
+        if hasattr(self, "_max_price_spin"):
+            self._max_price_spin.blockSignals(True)
+            self._max_price_spin.setValue(0.0)
+            self._max_price_spin.blockSignals(False)
         self.apply_filter(emit_if_same_id=emit_if_same_id)
 
     def _get_owned_taste_vectors(self) -> tuple[dict[str, float], dict[str, float], float, float, float]:
@@ -1033,9 +1075,35 @@ class ShopTab(QWidget):
             self._taste_score_cache[int(p.id)] = score
         return score
 
+    def set_arena_stats(self, stats_by_id: dict[int, object]) -> None:
+        self._arena_stats_by_id: dict[int, object] = dict(stats_by_id or {})
+        self.shop_list.set_arena_stats(self._arena_stats_by_id)
+
     def _sort_items(self, items: list[Perfume], sort_key: str) -> list[Perfume]:
         if not sort_key:
             return items
+        if sort_key == "arena":
+            arena_map = getattr(self, "_arena_stats_by_id", {})
+            return sorted(
+                items,
+                key=lambda p: (
+                    (st := arena_map.get(int(p.id)) if p.id is not None else None) is None
+                    or getattr(st, "sessions_count", 0) <= 0,
+                    -(float(getattr(st, "display_score", 0.0)) if st is not None else 0.0),
+                    p.rank_position,
+                ),
+            )
+        if sort_key == "tier":
+            tier_ord = {"S": 0, "A": 1, "B": 2, "C": 3, "D": 4}
+            return sorted(
+                items,
+                key=lambda p: (tier_ord.get(p.tier or "", 99), -(p.user_rating or 0.0), p.rank_position),
+            )
+        if sort_key == "user_rating":
+            return sorted(
+                items,
+                key=lambda p: (p.user_rating <= 0, -(p.user_rating or 0.0), p.rank_position),
+            )
         if sort_key == "price_100_asc":
             return sorted(
                 items,
@@ -1099,6 +1167,7 @@ class ShopTab(QWidget):
         emit_if_same_id: bool = False,
     ) -> None:
         q = self.search_edit.text().strip()
+        tier_f = str(self.tier_filter.currentData() or "") if hasattr(self, "tier_filter") else ""
         season_f = str(self.season_filter.currentData() or "")
         time_f = str(self.time_filter.currentData() or "")
         gender_f = str(self.gender_filter.currentData() or "")
@@ -1107,11 +1176,14 @@ class ShopTab(QWidget):
         tag_f = str(self.tag_filter.currentData() or "")
         sort_key = str(self.sort_combo.currentData() or "")
         max_p100 = float(self._max_p100_spin.value()) if hasattr(self, "_max_p100_spin") else 0.0
+        max_price = float(self._max_price_spin.value()) if hasattr(self, "_max_price_spin") else 0.0
 
-        active_count = sum(1 for x in (q, season_f, time_f, gender_f, kind_f, status_f, tag_f, sort_key) if x)
+        active_count = sum(1 for x in (q, tier_f, season_f, time_f, gender_f, kind_f, status_f, tag_f, sort_key) if x)
         if max_p100 > 0:
             active_count += 1
-        is_filtered = bool(q or season_f or time_f or gender_f or kind_f or status_f or tag_f or max_p100 > 0)
+        if max_price > 0:
+            active_count += 1
+        is_filtered = bool(q or tier_f or season_f or time_f or gender_f or kind_f or status_f or tag_f or max_p100 > 0 or max_price > 0)
         is_sorted = bool(sort_key)
         if active_count > 0:
             self._btn_clear_filters.setText(f"✕ Wyczyść ({active_count})")
@@ -1121,11 +1193,12 @@ class ShopTab(QWidget):
             cur = self.shop_list.current_perfume()
             keep_selected_id = cur.id if cur else None
 
-        base_status = status_f if status_f == "missing" else ""
+        base_status = status_f if status_f in ("missing", "no_price", "no_image") else ""
         filtered = (
             filter_perfumes(
                 self._all_shop,
                 query=q,
+                tier_f=tier_f,
                 season_f=season_f,
                 time_of_day_f=time_f,
                 gender_f=gender_f,
@@ -1134,7 +1207,7 @@ class ShopTab(QWidget):
                 tag_f=tag_f,
                 haystack_cache=self._haystack_cache,
             )
-            if (q or season_f or time_f or gender_f or kind_f or base_status or tag_f)
+            if (q or tier_f or season_f or time_f or gender_f or kind_f or base_status or tag_f)
             else list(self._all_shop)
         )
 
@@ -1154,6 +1227,14 @@ class ShopTab(QWidget):
                 p
                 for p in filtered
                 if (eff := _effective_price_per_100ml(p)) is not None and eff <= max_p100 + 1e-6
+            ]
+        if max_price > 0:
+            from src.models import parse_price_pln  # noqa: PLC0415
+
+            filtered = [
+                p
+                for p in filtered
+                if (pr := parse_price_pln(p.price)) is not None and pr <= max_price + 1e-6
             ]
 
         shown = self._sort_items(filtered, sort_key)

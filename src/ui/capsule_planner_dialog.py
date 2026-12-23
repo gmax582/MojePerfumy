@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
@@ -12,10 +13,12 @@ from PySide6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -57,6 +60,7 @@ class CapsulePlannerDialog(QDialog):
         self._loaded_capsule_id: int | None = None
         self._loaded_created_at: str = ""
         self._loaded_missing_count: int = 0
+        self.notes_changed: bool = False
         self._build_ui()
         self._update_mode_controls()
         self._refresh_saved()
@@ -139,14 +143,17 @@ class CapsulePlannerDialog(QDialog):
         root.addWidget(self._progress_lbl)
 
         self._list = QListWidget()
+        self._list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self._list.itemDoubleClicked.connect(lambda _it: self._on_jump_selected())
+        self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._list.customContextMenuRequested.connect(self._show_pick_context_menu)
         root.addWidget(self._list, 1)
 
         list_acts = QHBoxLayout()
         self._manual_add_combo = QComboBox()
         self._manual_add_combo.setEditable(True)
         self._manual_add_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self._manual_add_combo.setMinimumWidth(220)
+        self._manual_add_combo.setMinimumWidth(200)
         for p in self._owned:
             if p.id is not None:
                 self._manual_add_combo.addItem(p.display_title, int(p.id))
@@ -155,6 +162,27 @@ class CapsulePlannerDialog(QDialog):
             comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         btn_add_pick = QPushButton("＋ Dodaj do zestawu")
         btn_add_pick.clicked.connect(self._on_add_manual_pick)
+        self._btn_wear_today = QPushButton("🧴 Załóż dziś!")
+        self._btn_wear_today.setProperty("variant", "primary")
+        self._btn_wear_today.setToolTip("Zapisuje aplikację wybranego zapachu z Tacy w Dzienniku Noszenia")
+        self._btn_wear_today.clicked.connect(self._on_wear_selected_pick)
+        self._btn_roll_pending = QPushButton("🎲 Wylosuj z oczekujących")
+        self._btn_roll_pending.setToolTip("Losowo wybiera zapach ze statusem [○ czeka] z bieżącego zestawu")
+        self._btn_roll_pending.clicked.connect(self._on_roll_pending_pick)
+        self._btn_edit_role = QPushButton("✎ Zmień rolę")
+        self._btn_edit_role.setToolTip("Edytuje etykietę roli wybranej pozycji (np. Biuro, Ślub, Kolacja)")
+        self._btn_edit_role.clicked.connect(self._on_edit_selected_role)
+        self._btn_move_up = QPushButton("↑")
+        self._btn_move_up.setToolTip("Przesuń pozycję wyżej w kolejności rotacji (zapisywane dla .ics)")
+        self._btn_move_up.setFixedWidth(34)
+        self._btn_move_up.clicked.connect(lambda: self._move_selected_pick(-1))
+        self._btn_move_down = QPushButton("↓")
+        self._btn_move_down.setToolTip("Przesuń pozycję niżej w kolejności rotacji (zapisywane dla .ics)")
+        self._btn_move_down.setFixedWidth(34)
+        self._btn_move_down.clicked.connect(lambda: self._move_selected_pick(1))
+        self._btn_compare = QPushButton("⚖️ Porównaj (2–4)")
+        self._btn_compare.setToolTip("Porównuje 2–4 zaznaczone zapachy z kapsuły obok siebie")
+        self._btn_compare.clicked.connect(self._on_compare_selected_picks)
         btn_rm_item = QPushButton("✕ Usuń z listy")
         btn_rm_item.clicked.connect(self._on_remove_selected_pick)
         self._btn_undo_rm = QPushButton("↩ Cofnij usunięcie")
@@ -165,6 +193,12 @@ class CapsulePlannerDialog(QDialog):
         self._btn_jump.clicked.connect(self._on_jump_selected)
         list_acts.addWidget(self._manual_add_combo)
         list_acts.addWidget(btn_add_pick)
+        list_acts.addWidget(self._btn_wear_today)
+        list_acts.addWidget(self._btn_roll_pending)
+        list_acts.addWidget(self._btn_edit_role)
+        list_acts.addWidget(self._btn_move_up)
+        list_acts.addWidget(self._btn_move_down)
+        list_acts.addWidget(self._btn_compare)
         list_acts.addWidget(btn_rm_item)
         list_acts.addWidget(self._btn_undo_rm)
         list_acts.addWidget(self._btn_jump)
@@ -179,9 +213,13 @@ class CapsulePlannerDialog(QDialog):
         btns = QHBoxLayout()
         self._btn_copy = QPushButton("📋 Kopiuj listę pakowania")
         self._btn_copy.clicked.connect(self._copy_checklist)
+        self._btn_export_ics = QPushButton("📅 Eksportuj do .ics...")
+        self._btn_export_ics.setToolTip("Otwiera eksport kalendarza iCalendar (.ics) ustawiony na bieżącą kapsułę")
+        self._btn_export_ics.clicked.connect(self._on_export_ics)
         self._status_lbl = set_plain_text_format(QLabel(""))
         self._status_lbl.setProperty("muted", True)
         btns.addWidget(self._btn_copy)
+        btns.addWidget(self._btn_export_ics)
         btns.addWidget(self._status_lbl, 1)
         btn_close = QPushButton("Zamknij")
         btn_close.clicked.connect(self.accept)
@@ -300,6 +338,130 @@ class CapsulePlannerDialog(QDialog):
         if isinstance(pid, int) and self._on_jump is not None:
             self._on_jump(pid)
             self.accept()
+
+    def _on_wear_selected_pick(self) -> None:
+        row = self._list.currentRow()
+        if not (0 <= row < len(self._current_picks)):
+            self._status_lbl.setText("Wybierz najpierw pozycję na liście zestawu.")
+            return
+        pk = self._current_picks[row]
+        if pk.perfume.id is None:
+            return
+        cap_name = self._name_edit.text().strip() or "Kapsuła"
+        self._db.add_perfume_note(int(pk.perfume.id), f"Aplikacja z kapsuły: {cap_name}", entry_type="start")
+        self.notes_changed = True
+        self._render_picks(max_ml=self._current_max_ml())
+        self._list.setCurrentRow(min(row, self._list.count() - 1))
+        self._status_lbl.setText(f"🧴 Zalogowano aplikację: „{pk.perfume.display_title}”")
+
+    def _on_roll_pending_pick(self) -> None:
+        if not self._current_picks:
+            return
+        wear = self._db.get_wear_analytics()
+        pending_rows = [
+            idx
+            for idx, pk in enumerate(self._current_picks)
+            if not self._is_worn_in_period(pk.perfume.id, wear.last_worn_at)
+        ]
+        pool = pending_rows if pending_rows else list(range(len(self._current_picks)))
+        chosen_row = random.choice(pool)
+        self._list.setCurrentRow(chosen_row)
+        pk = self._current_picks[chosen_row]
+        prefix = "🎲 Wylosowano oczekujący" if pending_rows else "🎲 Wszystkie już noszone — wylosowano"
+        self._status_lbl.setText(f"{prefix}: „{pk.perfume.display_title}” ({pk.role_label})")
+
+    def _on_edit_selected_role(self) -> None:
+        row = self._list.currentRow()
+        if not (0 <= row < len(self._current_picks)):
+            return
+        pk = self._current_picks[row]
+        new_role, ok = QInputDialog.getText(
+            self,
+            "Zmień rolę w kapsule",
+            f"Nowa etykieta roli dla „{pk.perfume.display_title}”:",
+            text=pk.role_label,
+        )
+        clean = new_role.strip()
+        if ok and clean:
+            self._current_picks[row] = CapsulePick(perfume=pk.perfume, role_label=clean, volume_ml=pk.volume_ml)
+            self._render_picks(max_ml=self._current_max_ml())
+            self._list.setCurrentRow(min(row, self._list.count() - 1))
+            self._status_lbl.setText(f"✎ Zmieniono rolę „{pk.perfume.display_title}” → {clean}")
+
+    def _move_selected_pick(self, delta: int) -> None:
+        row = self._list.currentRow()
+        if not (0 <= row < len(self._current_picks)):
+            return
+        target = row + int(delta)
+        if not (0 <= target < len(self._current_picks)):
+            return
+        self._current_picks[row], self._current_picks[target] = self._current_picks[target], self._current_picks[row]
+        self._render_picks(max_ml=self._current_max_ml())
+        self._list.setCurrentRow(target)
+        self._status_lbl.setText(f"Kolejność zmieniona (#{row + 1} → #{target + 1}). Kliknij „Aktualizuj wczytaną”, aby zapisać.")
+
+    def _on_compare_selected_picks(self) -> None:
+        from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
+
+        rows = sorted({self._list.row(it) for it in self._list.selectedItems()})
+        picks = [self._current_picks[r].perfume for r in rows if 0 <= r < len(self._current_picks)][:4]
+        if len(picks) < 2:
+            self._status_lbl.setText("Zaznacz od 2 do 4 zapachów (Ctrl+klik), aby je porównać.")
+            return
+        dlg = ComparePerfumesDialog(picks, arena_stats_by_id=self._stats, parent=self)
+        dlg.exec()
+
+    def _on_export_ics(self) -> None:
+        from src.ui.calendar_export_dialog import CalendarExportDialog  # noqa: PLC0415
+
+        if not self._current_picks:
+            self._status_lbl.setText("Dodaj najpierw zapachy do kapsuły.")
+            return
+        temp_cap = FragranceCapsule(
+            id=self._loaded_capsule_id if self._loaded_capsule_id is not None else -999,
+            name=self._name_edit.text().strip() or "Kapsuła",
+            kind=str(self._kind_combo.currentData() or "monthly_tray"),
+            season=str(self._season_combo.currentData() or ""),
+            days=self._days_spin.value(),
+            max_total_ml=self._current_max_ml(),
+            items=[
+                CapsuleItem(perfume_id=int(pk.perfume.id), role_label=pk.role_label)
+                for pk in self._current_picks
+                if pk.perfume.id is not None
+            ],
+        )
+        all_caps = list(self._db.list_capsules())
+        if not any(c.id == temp_cap.id for c in all_caps):
+            all_caps.insert(0, temp_cap)
+        else:
+            all_caps = [temp_cap if c.id == temp_cap.id else c for c in all_caps]
+        dlg = CalendarExportDialog(
+            self._owned,
+            capsules=all_caps,
+            initial_capsule_id=temp_cap.id,
+            get_setting_cb=self._db.get_setting,
+            set_setting_cb=self._db.set_setting,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _show_pick_context_menu(self, pos) -> None:
+        it = self._list.itemAt(pos)
+        if it is None:
+            return
+        row = self._list.row(it)
+        self._list.setCurrentRow(row)
+        menu = QMenu(self._list)
+        act_wear = menu.addAction("🧴 Załóż dziś!")
+        act_role = menu.addAction("✎ Zmień rolę...")
+        act_rm = menu.addAction("✕ Usuń z listy")
+        chosen = menu.exec(self._list.mapToGlobal(pos))
+        if chosen == act_wear:
+            self._on_wear_selected_pick()
+        elif chosen == act_role:
+            self._on_edit_selected_role()
+        elif chosen == act_rm:
+            self._on_remove_selected_pick()
 
     def _save_capsule(self) -> None:
         if not self._current_picks:

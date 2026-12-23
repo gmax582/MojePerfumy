@@ -72,6 +72,11 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
     shopOfferClicked = Signal(int)  # perfume_id oferty sklepowej
     quickWearRequested = Signal(object)  # Perfume -> szybkie „🧴 Start aplikacji”
     sendToArenaRequested = Signal(object)  # Perfume -> szybkie wysłanie do Areny Testów
+    addToCartRequested = Signal(object)  # Perfume -> dodaj do Koszyka Zakupowego
+    priceAlertRequested = Signal(object)  # Perfume -> otwórz Centrum Okazji dla zapachu
+    dupeFinderRequested = Signal(object)  # Perfume -> otwórz Zamienniki DNA
+    decantStudioRequested = Signal(object)  # Perfume -> otwórz Stragan dla flakonu
+    ledgerHistoryRequested = Signal(object)  # Perfume -> otwórz Księgę Transakcji dla zapachu
     parfumoUndoSnapshot = Signal(object, object, str)  # Perfume, prev_state_dict, label
     termFilterClicked = Signal(str)  # akord lub nuta kliknięta w panelu
     openNotesDialogRequested = Signal(object)  # Perfume -> pełne okno Dziennika
@@ -222,11 +227,17 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         self._meta_label = set_plain_text_format(QLabel())
         self._meta_label.setWordWrap(True)
         self._meta_label.setProperty("muted", True)
+        self._meta_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._meta_label.setToolTip("Kliknij, aby przefiltrować listę po marce (Shift+klik = wyklucz)")
+        self._meta_label.mousePressEvent = self._on_meta_brand_clicked  # type: ignore[method-assign]
         info_col.addWidget(self._meta_label)
 
         self._specs_extra_label = set_plain_text_format(QLabel())
         self._specs_extra_label.setWordWrap(True)
         self._specs_extra_label.setStyleSheet("font-size: 12px; background: transparent;")
+        self._specs_extra_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._specs_extra_label.setToolTip("Kliknij, aby przefiltrować listę po perfumiarzu (Shift+klik = wyklucz)")
+        self._specs_extra_label.mousePressEvent = self._on_specs_perfumer_clicked  # type: ignore[method-assign]
         info_col.addWidget(self._specs_extra_label)
 
         self._links_holder = QWidget()
@@ -279,6 +290,28 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         self._btn_send_arena.setToolTip("Przejdź do Areny Testów z tym zapachem")
         self._btn_send_arena.clicked.connect(self._on_send_arena_clicked)
 
+        self._btn_add_cart = QPushButton("🛒 Do Koszyka")
+        self._btn_add_cart.setToolTip("Otwórz Koszyk Zakupowy z zaznaczoną tą pozycją")
+        self._btn_add_cart.clicked.connect(self._on_add_cart_clicked)
+        self._btn_add_cart.hide()
+
+        self._btn_tools_more = QPushButton("⋯ Narzędzia ▾")
+        self._btn_tools_more.setToolTip("Szybkie przejścia dla tego zapachu (Zamienniki DNA, Stragan, Księga, Alert cenowy)")
+        tools_menu = QMenu(self._btn_tools_more)
+        act_dupe = tools_menu.addAction("🔍 Szukaj zamienników i klonów DNA...")
+        act_dupe.triggered.connect(lambda: self._perfume is not None and self.dupeFinderRequested.emit(self._perfume))
+        self._act_tool_decant = tools_menu.addAction("🧪 Wystaw / edytuj w Straganie...")
+        self._act_tool_decant.triggered.connect(
+            lambda: self._perfume is not None and self.decantStudioRequested.emit(self._perfume)
+        )
+        act_ledger = tools_menu.addAction("💰 Historia w Księdze Transakcji...")
+        act_ledger.triggered.connect(
+            lambda: self._perfume is not None and self.ledgerHistoryRequested.emit(self._perfume)
+        )
+        act_alert_m = tools_menu.addAction("🔔 Alert cenowy...")
+        act_alert_m.triggered.connect(lambda: self._perfume is not None and self.priceAlertRequested.emit(self._perfume))
+        self._btn_tools_more.setMenu(tools_menu)
+
         self._btn_delete = QPushButton("🗑 Usuń")
         self._btn_delete.setProperty("variant", "danger")
         self._btn_delete.clicked.connect(self._on_delete_clicked)
@@ -288,10 +321,12 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
             self._btn_manage_links,
             self._btn_quick_wear,
             self._btn_send_arena,
+            self._btn_add_cart,
             self._btn_layering,
             self._btn_move_list,
             self._btn_move_to_owned,
             self._btn_copy_to,
+            self._btn_tools_more,
             self._btn_delete,
         ):
             action_flow.addWidget(btn)
@@ -762,6 +797,27 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         self._overlap_timer.stop()
         self._heavy_render_timer.stop()
 
+    def _on_meta_brand_clicked(self, ev) -> None:
+        if ev.button() != Qt.MouseButton.LeftButton or self._perfume is None:
+            return
+        brand = (self._perfume.brand or "").strip()
+        if not brand:
+            return
+        neg = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self.termFilterClicked.emit(f"-{brand}" if neg else brand)
+
+    def _on_specs_perfumer_clicked(self, ev) -> None:
+        if ev.button() != Qt.MouseButton.LeftButton or self._perfume is None:
+            return
+        raw_nose = (self._perfume.perfumer or "").strip()
+        if not raw_nose:
+            return
+        first_nose = raw_nose.split(",")[0].strip()
+        if not first_nose:
+            return
+        neg = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self.termFilterClicked.emit(f"-{first_nose}" if neg else first_nose)
+
     def _on_paste_custom_image(self) -> None:
         if self._perfume is None:
             return
@@ -1000,6 +1056,8 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
             self._links_flow.addWidget(no_l)
 
         is_owned = perfume.list_type == "owned"
+        if hasattr(self, "_act_tool_decant"):
+            self._act_tool_decant.setVisible(is_owned)
         if hasattr(self, "_rem_cell"):
             self._rem_cell.setVisible(is_owned)
         for w in (self._rem_lbl, self._remaining_spin, self._btn_rem_minus, self._btn_rem_plus, self._btn_rem_full):
@@ -1008,6 +1066,7 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
             self._btn_move_list.setText("📋 Kopiuj na Życzenia")
             self._btn_move_list.setToolTip("Kopiuje zapach na Listę Życzeń (oryginał pozostaje w ofercie sklepu)")
             self._btn_move_to_owned.show()
+            self._btn_add_cart.show()
             self._btn_layering.hide()
             self._btn_quick_wear.hide()
             self._btn_send_arena.hide()
@@ -1015,13 +1074,15 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
             self._btn_move_list.setText("✓ Mam! Do Kolekcji")
             self._btn_move_list.setToolTip("Przenosi zapach z Listy Życzeń do Mojej Kolekcji")
             self._btn_move_to_owned.hide()
+            self._btn_add_cart.show()
             self._btn_layering.hide()
-            self._btn_quick_wear.hide()
-            self._btn_send_arena.hide()
+            self._btn_quick_wear.show()
+            self._btn_send_arena.show()
         else:
             self._btn_move_list.setText("☆ Na Listę życzeń")
             self._btn_move_list.setToolTip("Przenosi zapach z Kolekcji na Listę Życzeń")
             self._btn_move_to_owned.hide()
+            self._btn_add_cart.hide()
             self._btn_layering.show()
             self._btn_quick_wear.show()
             self._btn_send_arena.show()
@@ -1269,6 +1330,16 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         if self._perfume is not None:
             self.flush_pending_edits()
             self.sendToArenaRequested.emit(self._perfume)
+
+    def _on_add_cart_clicked(self) -> None:
+        if self._perfume is not None:
+            self.flush_pending_edits()
+            self.addToCartRequested.emit(self._perfume)
+
+    def _on_price_alert_clicked(self) -> None:
+        if self._perfume is not None:
+            self.flush_pending_edits()
+            self.priceAlertRequested.emit(self._perfume)
 
     def _on_layering_clicked(self) -> None:
         if self._perfume is not None:

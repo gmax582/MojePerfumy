@@ -23,6 +23,12 @@ def build_pocket_html(
         short_notes = (raw_notes[:300].rstrip() + "…") if len(raw_notes) > 300 else raw_notes
         all_nt = p.notes.all_notes()
         short_nt = all_nt[:10]
+        seasons = p.metrics.seasons or {}
+        top_seasons = [
+            lbl
+            for key, lbl in (("winter", "❄️"), ("spring", "🌸"), ("summer", "☀️"), ("autumn", "🍂"))
+            if float(seasons.get(key, 0.0) or 0.0) >= 55.0
+        ]
         records.append(
             {
                 "n": p.display_title,
@@ -30,6 +36,8 @@ def build_pocket_html(
                 "l": p.list_type,
                 "t": p.tier,
                 "rt": round(float(p.user_rating), 1) if (p.user_rating or 0.0) > 0 else None,
+                "fr": round(float(p.metrics.fragrantica_rating), 2) if p.metrics.fragrantica_rating else None,
+                "se": "".join(top_seasons),
                 "k": p.item_kind,
                 "v": p.volume,
                 "r": p.remaining_pct,
@@ -83,10 +91,11 @@ input[type=search]{{flex:1;min-width:180px}}
   </div>
 </div>
 <div class="row">
-  <input id="q" type="search" placeholder="Szukaj nazwy, akordu, nuty...">
+  <input id="q" type="search" placeholder="Szukaj (np. dior irys -oud)...">
   <select id="lf"><option value="">Wszystkie listy</option><option value="owned">Kolekcja</option><option value="wishlist">Lista życzeń</option><option value="shop">Sklepy</option></select>
   <select id="sf" style="display:none"><option value="">Wszystkie sklepy</option></select>
   <select id="tf"><option value="">Tier</option><option value="S">S</option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option><option value="__none__">Bez Tier</option></select>
+  <select id="so"><option value="">Sortuj: domyślnie</option><option value="rt">Moja ocena ↓</option><option value="fr">Fragrantica ↓</option><option value="ph">zł/100ml ↑</option><option value="r">Pozostało % ↓</option><option value="n">Nazwa A–Z</option></select>
 </div>
 <div id="cnt" class="meta" style="margin-bottom:8px"></div>
 <div id="out"></div>
@@ -95,27 +104,36 @@ input[type=search]{{flex:1;min-width:180px}}
 const DATA={payload};
 const PAGE_SIZE=250;
 let currentLimit=PAGE_SIZE;
-const elQ=document.getElementById('q'),elL=document.getElementById('lf'),elS=document.getElementById('sf'),elT=document.getElementById('tf'),out=document.getElementById('out'),cnt=document.getElementById('cnt'),moreWrap=document.getElementById('more-wrap');
+const elQ=document.getElementById('q'),elL=document.getElementById('lf'),elS=document.getElementById('sf'),elT=document.getElementById('tf'),elSo=document.getElementById('so'),out=document.getElementById('out'),cnt=document.getElementById('cnt'),moreWrap=document.getElementById('more-wrap');
 const shops=[...new Set(DATA.filter(r=>r.l==='shop'&&r.sn).map(r=>r.sn))].sort((a,b)=>a.localeCompare(b,'pl'));
 if(shops.length){{elS.innerHTML='<option value="">Wszystkie sklepy</option>'+shops.map(s=>`<option value="${{esc(s)}}">${{esc(s)}}</option>`).join('');elS.style.display='';}}
 function esc(s){{return String(s??'').replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));}}
 function norm(s){{return String(s??'').toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g,'').replace(/ł/g,'l');}}
 function render(resetLimit=true){{
   if(resetLimit)currentLimit=PAGE_SIZE;
-  const q=norm(elQ.value.trim()),lf=elL.value,sf=elS.value,tf=elT.value;
+  const rawTokens=norm(elQ.value.trim()).split(/\\s+/).filter(Boolean);
+  const inc=rawTokens.filter(t=>!t.startsWith('-'));
+  const exc=rawTokens.filter(t=>t.startsWith('-')&&t.length>1).map(t=>t.slice(1));
+  const lf=elL.value,sf=elS.value,tf=elT.value,so=elSo.value;
   elS.style.display=(shops.length&&(!lf||lf==='shop'))?'':'none';
   const rows=DATA.filter(r=>{{
     if(lf&&r.l!==lf)return false;
     if(sf&&(!lf||lf==='shop')&&r.sn!==sf)return false;
     if(tf==='__none__'&&r.t)return false;
     if(tf&&tf!=='__none__'&&r.t!==tf)return false;
-    if(!q)return true;
-    return norm([r.n,r.b,r.conc,r.sn,r.un,(r.a||[]).join(' '),(r.nt||[]).join(' '),(r.tg||[]).join(' ')].join(' ')).includes(q);
+    if(!inc.length&&!exc.length)return true;
+    const hay=norm([r.n,r.b,r.conc,r.sn,r.un,(r.a||[]).join(' '),(r.nt||[]).join(' '),(r.tg||[]).join(' ')].join(' '));
+    return inc.every(t=>hay.includes(t))&&exc.every(t=>!hay.includes(t));
   }});
+  if(so==='rt')rows.sort((a,b)=>(b.rt??-1)-(a.rt??-1));
+  else if(so==='fr')rows.sort((a,b)=>(b.fr??-1)-(a.fr??-1));
+  else if(so==='ph')rows.sort((a,b)=>(a.ph??1e9)-(b.ph??1e9));
+  else if(so==='r')rows.sort((a,b)=>(b.r??-1)-(a.r??-1));
+  else if(so==='n')rows.sort((a,b)=>a.n.localeCompare(b.n,'pl'));
   const shown=rows.slice(0,currentLimit);
   cnt.textContent=`Pokazano: ${{shown.length}} / ${{rows.length}} (łącznie w pliku: ${{DATA.length}})`;
   out.innerHTML=shown.map(r=>`<div class="card">
-    <div>${{r.t?`<span class="badge">${{esc(r.t)}}</span>`:''}}<b>${{esc(r.n)}}</b>${{r.rt?` <span class="meta">♥ ${{r.rt}}/10</span>`:''}}</div>
+    <div>${{r.t?`<span class="badge">${{esc(r.t)}}</span>`:''}}<b>${{esc(r.n)}}</b>${{r.se?` <span>${{r.se}}</span>`:''}}${{r.rt?` <span class="meta">♥ ${{r.rt}}/10</span>`:''}}${{r.fr?` <span class="meta">★ ${{r.fr}}</span>`:''}}</div>
     <div class="meta">${{esc(r.l==='owned'?'Kolekcja':r.l==='wishlist'?'Lista życzeń':'Sklep')}}${{r.l==='shop'&&r.sn?' ('+esc(r.sn)+')':''}}${{r.conc?' · '+esc(r.conc):''}}${{r.k?' · '+esc(r.k):''}}${{r.v?' · '+esc(r.v):''}}${{r.r!==null&&r.r!==undefined?' · '+r.r+'%':''}}${{r.ph?' · PH: '+r.ph+' zł/100ml':''}}${{r.pr?' · '+esc(r.pr):''}}</div>
     ${{r.a&&r.a.length?`<div class="meta">Akordy: ${{esc(r.a.join(', '))}}</div>`:''}}
     ${{r.nt&&r.nt.length?`<div class="meta">Nuty: ${{esc(r.nt.join(', '))}}${{r.ntm?'…':''}}</div>`:''}}
@@ -131,7 +149,7 @@ function calc(){{
   const p=parseFloat(document.getElementById('cp').value),v=parseFloat(document.getElementById('cv').value);
   document.getElementById('cr').textContent=(p>0&&v>0)?`= ${{(p/v*100).toFixed(0)}} zł / 100 ml`:'';
 }}
-elQ.oninput=()=>render(true);elL.onchange=()=>render(true);elS.onchange=()=>render(true);elT.onchange=()=>render(true);
+elQ.oninput=()=>render(true);elL.onchange=()=>render(true);elS.onchange=()=>render(true);elT.onchange=()=>render(true);elSo.onchange=()=>render(true);
 document.getElementById('cp').oninput=calc;document.getElementById('cv').oninput=calc;
 render(true);
 </script>

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -26,8 +29,12 @@ from PySide6.QtWidgets import (
 
 from src.collection_filter import normalize_search_text, parse_search_query
 from src.models import Perfume
+from src.ui.layering_dialog import is_full_bottle_candidate
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import clear_layout_widgets, set_plain_text_format
+
+if TYPE_CHECKING:
+    from src.ranking_engine import PerfumeRatingStats
 
 _SEASON_LABELS = {"winter": "❄ Zima", "spring": "🌸 Wiosna", "summer": "☀ Lato", "autumn": "🍂 Jesień"}
 
@@ -43,6 +50,8 @@ def _group_perfumes(perfumes: Sequence[Perfume], mode: str) -> list[tuple[str, l
                 key = "Brak danych sezonowych"
         elif mode == "brand":
             key = p.brand.strip() or "Inna marka"
+        elif mode == "kind":
+            key = p.item_kind.strip() or "Nieokreślona forma"
         else:
             key = f"Tier {p.tier}" if p.tier else "Bez Tieru"
         buckets[key].append(p)
@@ -125,6 +134,7 @@ class ShelfGalleryDialog(QDialog):
         self,
         owned_perfumes: Sequence[Perfume],
         *,
+        arena_stats_by_id: Mapping[int, PerfumeRatingStats] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
@@ -133,6 +143,7 @@ class ShelfGalleryDialog(QDialog):
         self.setWindowTitle("🪞 Wirtualna Półka / Galeria Flakonów")
         self.resize(940, 640)
         self._owned = list(owned_perfumes)
+        self._arena_stats = arena_stats_by_id or {}
         self._on_jump = on_jump_perfume
         self._palette = palette
         self._last_cols = 0
@@ -151,12 +162,16 @@ class ShelfGalleryDialog(QDialog):
         self._group_combo.addItem("Grupuj: Tier S–D", "tier")
         self._group_combo.addItem("Grupuj: Pora roku", "season")
         self._group_combo.addItem("Grupuj: Marka", "brand")
+        self._group_combo.addItem("Grupuj: Forma", "kind")
         self._group_combo.currentIndexChanged.connect(self._render_shelves)
         self._zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self._zoom_slider.setRange(110, 190)
         self._zoom_slider.setValue(140)
         self._zoom_slider.setFixedWidth(120)
         self._zoom_slider.valueChanged.connect(self._render_shelves)
+        btn_copy_png = QPushButton("📋 Kopiuj plakat PNG")
+        btn_copy_png.setToolTip("Kopiuje wyrenderowany plakat widocznej półki bezpośrednio do schowka")
+        btn_copy_png.clicked.connect(self._on_copy_poster)
         btn_png = QPushButton("🖼️ Eksportuj plakat PNG...")
         btn_png.setProperty("variant", "primary")
         btn_png.clicked.connect(self._on_export_poster)
@@ -164,6 +179,7 @@ class ShelfGalleryDialog(QDialog):
         top.addWidget(self._group_combo)
         top.addWidget(QLabel("Rozmiar:"))
         top.addWidget(self._zoom_slider)
+        top.addWidget(btn_copy_png)
         top.addWidget(btn_png)
         root.addLayout(top)
 
@@ -172,13 +188,20 @@ class ShelfGalleryDialog(QDialog):
         self._search_edit.setClearButtonEnabled(True)
         self._search_edit.setPlaceholderText("🔎 Szukaj flakonu po nazwie lub marce...")
         self._search_edit.textChanged.connect(self._render_shelves)
+        self._chk_hide_empty = QCheckBox("Ukryj puste (0%)")
+        self._chk_hide_empty.toggled.connect(self._render_shelves)
+        self._chk_full_only = QCheckBox("Tylko pełne flakony")
+        self._chk_full_only.toggled.connect(self._render_shelves)
         self._sort_combo = QComboBox()
         self._sort_combo.addItem("Sortuj: domyślnie", "")
         self._sort_combo.addItem("Nazwa A→Z", "alpha")
         self._sort_combo.addItem("Ocena malejąco", "rating_desc")
+        self._sort_combo.addItem("Punkty Areny BT malejąco", "arena")
         self._sort_combo.addItem("Poziom płynu rosnąco", "rem_asc")
         self._sort_combo.currentIndexChanged.connect(self._render_shelves)
         flt.addWidget(self._search_edit, 1)
+        flt.addWidget(self._chk_hide_empty)
+        flt.addWidget(self._chk_full_only)
         flt.addWidget(self._sort_combo)
         root.addLayout(flt)
 
@@ -212,8 +235,14 @@ class ShelfGalleryDialog(QDialog):
 
     def _filtered_items(self) -> list[Perfume]:
         inc, exc = parse_search_query(self._search_edit.text()) if hasattr(self, "_search_edit") else ([], [])
+        hide_empty = hasattr(self, "_chk_hide_empty") and self._chk_hide_empty.isChecked()
+        full_only = hasattr(self, "_chk_full_only") and self._chk_full_only.isChecked()
         out: list[Perfume] = []
         for p in self._owned:
+            if hide_empty and p.remaining_pct is not None and p.remaining_pct == 0:
+                continue
+            if full_only and not is_full_bottle_candidate(p):
+                continue
             if inc or exc:
                 hay = normalize_search_text(f"{p.display_title} {p.brand}")
                 if any(t not in hay for t in inc) or any(t in hay for t in exc):
@@ -224,6 +253,16 @@ class ShelfGalleryDialog(QDialog):
             out.sort(key=lambda p: normalize_search_text(p.display_title))
         elif sort_key == "rating_desc":
             out.sort(key=lambda p: -(float(p.user_rating or 0.0)))
+        elif sort_key == "arena":
+            stats_map = self._arena_stats
+
+            def _arena_key(p: Perfume) -> tuple[bool, int, float, int]:
+                st = stats_map.get(int(p.id)) if p.id is not None else None
+                if st is not None and st.sessions_count > 0:
+                    return (False, -int(st.display_score), -float(st.conservative_rating), p.rank_position)
+                return (True, 0, 0.0, p.rank_position)
+
+            out.sort(key=_arena_key)
         elif sort_key == "rem_asc":
             out.sort(key=lambda p: (p.remaining_pct is None, int(p.remaining_pct or 100)))
         return out
@@ -310,6 +349,20 @@ class ShelfGalleryDialog(QDialog):
         if self._on_jump is not None:
             self._on_jump(pid)
             self.accept()
+
+    def _on_copy_poster(self) -> None:
+        mode = str(self._group_combo.currentData() or "tier")
+        items = self._filtered_items()
+        if not items:
+            if hasattr(self, "_status_lbl"):
+                self._status_lbl.setText("⚠ Brak flakonów do skopiowania.")
+            return
+        img = render_shelf_poster_png(items, group_by=mode, palette=self._palette)
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setImage(img)
+            if hasattr(self, "_status_lbl"):
+                self._status_lbl.setText(f"📋 Skopiowano plakat PNG do schowka ({len(items)} poz.).")
 
     def _on_export_poster(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Zapisz plakat półki PNG", "moja_polka.png", "PNG (*.png)")

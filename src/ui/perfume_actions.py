@@ -212,7 +212,13 @@ def build_perfume_context_menu(
     on_send_to_arena: Callable[[Perfume], None] | None = None,
     on_open_layering: Callable[[Perfume], None] | None = None,
     on_add_to_cart: Callable[[Perfume], None] | None = None,
+    on_open_price_alert: Callable[[Perfume], None] | None = None,
+    on_open_batch_tracker: Callable[[Perfume], None] | None = None,
     on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+    on_filter_brand: Callable[[str], None] | None = None,
+    on_open_dupe_finder: Callable[[Perfume], None] | None = None,
+    on_open_decant_studio: Callable[[Perfume], None] | None = None,
+    on_open_ledger_history: Callable[[Perfume], None] | None = None,
     other_profiles: list[UserProfile] | None = None,
 ) -> QMenu:
     """Buduje menu kontekstowe PPM dla karty perfuma (Kolekcja, Lista Życzeń, Oferta sklepu)."""
@@ -262,11 +268,21 @@ def build_perfume_context_menu(
         on_log_application is not None
         or on_open_notes_timeline is not None
         or on_send_to_arena is not None
+        or (on_filter_brand is not None and bool((perfume.brand or "").strip()))
+        or on_open_dupe_finder is not None
+        or (on_open_decant_studio is not None and list_type == "owned")
+        or on_open_ledger_history is not None
         or (on_open_layering is not None and list_type == "owned")
+        or (on_open_batch_tracker is not None and list_type == "owned")
+        or (on_open_price_alert is not None and list_type in ("owned", "wishlist"))
         or (on_add_to_cart is not None and list_type in ("wishlist", "shop"))
         or (on_set_remaining_pct is not None and list_type == "owned")
     ):
         menu.addSeparator()
+        if on_filter_brand is not None and (perfume.brand or "").strip():
+            b_name = perfume.brand.strip()
+            act_fb = menu.addAction(f"🔎 Filtruj listę po marce „{escape_qt_mnemonic(b_name)}”")
+            act_fb.triggered.connect(lambda: on_filter_brand(b_name))
         if on_log_application is not None:
             act_wear = menu.addAction("🧴 Zapisz aplikację teraz (Start)")
             act_wear.triggered.connect(lambda: on_log_application(perfume))
@@ -276,9 +292,24 @@ def build_perfume_context_menu(
         if on_send_to_arena is not None:
             act_ar = menu.addAction("⚔️ Wyślij do Areny Testów")
             act_ar.triggered.connect(lambda: on_send_to_arena(perfume))
+        if on_open_dupe_finder is not None:
+            act_df = menu.addAction("🔍 Szukaj zamienników i klonów DNA...")
+            act_df.triggered.connect(lambda: on_open_dupe_finder(perfume))
+        if on_open_decant_studio is not None and list_type == "owned":
+            act_ds = menu.addAction("🧪 Wystaw / edytuj w Straganie...")
+            act_ds.triggered.connect(lambda: on_open_decant_studio(perfume))
+        if on_open_ledger_history is not None:
+            act_lh = menu.addAction("💰 Historia w Księdze Transakcji...")
+            act_lh.triggered.connect(lambda: on_open_ledger_history(perfume))
         if on_open_layering is not None and list_type == "owned":
             act_lay = menu.addAction("🧪 Dobierz do layeringu...")
             act_lay.triggered.connect(lambda: on_open_layering(perfume))
+        if on_open_price_alert is not None and list_type in ("owned", "wishlist"):
+            act_alert = menu.addAction("🔔 Ustaw alert cenowy...")
+            act_alert.triggered.connect(lambda: on_open_price_alert(perfume))
+        if on_open_batch_tracker is not None and list_type == "owned":
+            act_batch = menu.addAction("🧴 Partie i maceracja...")
+            act_batch.triggered.connect(lambda: on_open_batch_tracker(perfume))
         if on_add_to_cart is not None and list_type in ("wishlist", "shop"):
             act_cart = menu.addAction("🛒 Dodaj do koszyka zakupowego")
             act_cart.triggered.connect(lambda: on_add_to_cart(perfume))
@@ -414,7 +445,13 @@ def exec_perfume_context_menu(
     on_send_to_arena: Callable[[Perfume], None] | None = None,
     on_open_layering: Callable[[Perfume], None] | None = None,
     on_add_to_cart: Callable[[Perfume], None] | None = None,
+    on_open_price_alert: Callable[[Perfume], None] | None = None,
+    on_open_batch_tracker: Callable[[Perfume], None] | None = None,
     on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+    on_filter_brand: Callable[[str], None] | None = None,
+    on_open_dupe_finder: Callable[[Perfume], None] | None = None,
+    on_open_decant_studio: Callable[[Perfume], None] | None = None,
+    on_open_ledger_history: Callable[[Perfume], None] | None = None,
     other_profiles: list[UserProfile] | None = None,
 ) -> None:
     """Buduje i wyświetla menu kontekstowe PPM dla karty perfuma (Kolekcja, Lista Życzeń, Oferta sklepu)."""
@@ -440,7 +477,13 @@ def exec_perfume_context_menu(
         on_send_to_arena=on_send_to_arena,
         on_open_layering=on_open_layering,
         on_add_to_cart=on_add_to_cart,
+        on_open_price_alert=on_open_price_alert,
+        on_open_batch_tracker=on_open_batch_tracker,
         on_set_remaining_pct=on_set_remaining_pct,
+        on_filter_brand=on_filter_brand,
+        on_open_dupe_finder=on_open_dupe_finder,
+        on_open_decant_studio=on_open_decant_studio,
+        on_open_ledger_history=on_open_ledger_history,
         other_profiles=other_profiles,
     )
     menu.exec(global_pos)

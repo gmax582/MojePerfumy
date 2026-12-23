@@ -59,6 +59,7 @@ class DecantStudioDialog(QDialog):
         *,
         on_perfume_remaining_changed: Callable[[int, int], None] | None = None,
         on_open_labels: Callable[[], None] | None = None,
+        initial_perfume_id: int | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -70,6 +71,7 @@ class DecantStudioDialog(QDialog):
         self._owned_by_id = {int(p.id): p for p in self._owned if p.id is not None}
         self._on_rem_changed = on_perfume_remaining_changed
         self._on_open_labels = on_open_labels
+        self._initial_perfume_id = int(initial_perfume_id) if initial_perfume_id is not None else None
         self._palette = palette
         self._avail_items: list[OfferAvailability] = []
         self._avail_by_offer_id: dict[int, OfferAvailability] = {}
@@ -77,6 +79,18 @@ class DecantStudioDialog(QDialog):
         self._temp_paused_offer_idx: int | None = None
         self._build_ui()
         self._refresh()
+        if self._initial_perfume_id is not None:
+            idx_p = self._perf_combo.findData(self._initial_perfume_id)
+            if idx_p >= 0:
+                self._perf_combo.setCurrentIndex(idx_p)
+            for r in range(self._offers_tbl.rowCount()):
+                it = self._offers_tbl.item(r, 0)
+                oid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+                av = self._avail_by_offer_id.get(int(oid)) if isinstance(oid, int) else None
+                if av is not None and av.offer.perfume_id == self._initial_perfume_id:
+                    self._offers_tbl.selectRow(r)
+                    self._on_load_offer_to_form()
+                    break
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -217,6 +231,7 @@ class DecantStudioDialog(QDialog):
         self._res_tbl.setHorizontalHeaderLabels(["Kupujący", "Perfum", "ml", "Razem (ze szkłem)", "Status", "Notatka"])
         self._res_tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._res_tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._res_tbl.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._res_tbl.verticalHeader().setVisible(False)
         self._res_tbl.itemDoubleClicked.connect(lambda _it: self._on_edit_reservation())
         self._res_tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -229,9 +244,14 @@ class DecantStudioDialog(QDialog):
         btn_edit_res = QPushButton("✏️ Edytuj")
         btn_edit_res.clicked.connect(self._on_edit_reservation)
         btn_paid = QPushButton("💰 Opłacone")
+        btn_paid.setToolTip("Oznacza wszystkie zaznaczone rezerwacje jako Opłacone")
         btn_paid.clicked.connect(lambda: self._set_res_status("paid"))
         btn_ship = QPushButton("📦 Wysłane")
+        btn_ship.setToolTip("Oznacza wszystkie zaznaczone rezerwacje jako Wysłane (odejmuje ml i księguje)")
         btn_ship.clicked.connect(self._on_mark_shipped)
+        btn_buyer_summary = QPushButton("🧾 Podsumowanie PM")
+        btn_buyer_summary.setToolTip("Grupuje aktywne/opłacone rezerwacje wybranego kupującego z kosztem wysyłki i kopiuje wiadomość")
+        btn_buyer_summary.clicked.connect(self._on_copy_buyer_summary)
         btn_unship = QPushButton("↩ Cofnij wysyłkę")
         btn_unship.clicked.connect(self._on_revert_shipped)
         btn_cancel = QPushButton("✕ Anuluj rez.")
@@ -247,6 +267,7 @@ class DecantStudioDialog(QDialog):
         r_acts.addWidget(btn_edit_res)
         r_acts.addWidget(btn_paid)
         r_acts.addWidget(btn_ship)
+        r_acts.addWidget(btn_buyer_summary)
         r_acts.addWidget(btn_unship)
         r_acts.addWidget(btn_cancel)
         r_acts.addWidget(btn_rm_res)
@@ -531,13 +552,22 @@ class DecantStudioDialog(QDialog):
         res = it.data(Qt.ItemDataRole.UserRole + 1) if it is not None else None
         return res if isinstance(res, DecantReservation) else None
 
+    def _selected_res_ids(self) -> list[int]:
+        sm = self._res_tbl.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
+        if not rows and self._res_tbl.currentRow() >= 0:
+            rows = [self._res_tbl.currentRow()]
+        ids: list[int] = []
+        for r in rows:
+            it = self._res_tbl.item(r, 0)
+            val = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+            if isinstance(val, int):
+                ids.append(int(val))
+        return ids
+
     def _selected_res_id(self) -> int | None:
-        row = self._res_tbl.currentRow()
-        if row < 0:
-            return None
-        it = self._res_tbl.item(row, 0)
-        val = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
-        return int(val) if isinstance(val, int) else None
+        ids = self._selected_res_ids()
+        return ids[0] if ids else None
 
     def _on_edit_reservation(self) -> None:
         res = self._selected_res()
@@ -568,29 +598,34 @@ class DecantStudioDialog(QDialog):
         if status == "shipped":
             self._on_mark_shipped()
             return
-        rid = self._selected_res_id()
-        if rid is None:
+        rids = self._selected_res_ids()
+        if not rids:
             return
-        res = next((r for r in self._db.list_decant_reservations() if r.id == rid), None)
-        if res is None:
-            return
-        if res.status == "shipped":
-            if confirm:
-                reply = show_plain_message(
-                    self,
-                    "Cofnij status „Wysłane”",
-                    f"Rezerwacja kupującego „{res.buyer_name}” ({res.volume_ml:g} ml) ma status „Wysłane”.\n"
-                    "Zmiana statusu przywróci płyn do flakonu i usunie wpis sprzedaży [rez#...] z Księgi. Kontynuować?",
-                    icon=QMessageBox.Icon.Question,
-                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    default_button=QMessageBox.StandardButton.No,
-                )
-                if reply != QMessageBox.StandardButton.Yes:
-                    return
-            self._revert_shipped_effects(res, target_status=status)
-            self._refresh()
-            return
-        self._db.update_decant_reservation_status(rid, status)
+        all_res = {int(r.id): r for r in self._db.list_decant_reservations() if r.id is not None}
+        changed = 0
+        for rid in rids:
+            res = all_res.get(rid)
+            if res is None:
+                continue
+            if res.status == "shipped":
+                if confirm and len(rids) == 1:
+                    reply = show_plain_message(
+                        self,
+                        "Cofnij status „Wysłane”",
+                        f"Rezerwacja kupującego „{res.buyer_name}” ({res.volume_ml:g} ml) ma status „Wysłane”.\n"
+                        "Zmiana statusu przywróci płyn do flakonu i usunie wpis sprzedaży [rez#...] z Księgi. Kontynuować?",
+                        icon=QMessageBox.Icon.Question,
+                        buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        default_button=QMessageBox.StandardButton.No,
+                    )
+                    if reply != QMessageBox.StandardButton.Yes:
+                        continue
+                self._revert_shipped_effects(res, target_status=status)
+            else:
+                self._db.update_decant_reservation_status(rid, status)
+            changed += 1
+        if changed:
+            self._status_lbl.setText(f"✓ Zmieniono status dla {changed} rezerwacji → {_RES_STATUS_LABELS.get(status, status)}")
         self._refresh()
 
     def _adjust_bottle_ml(self, perfume_id: int, delta_ml: float) -> None:
@@ -607,31 +642,93 @@ class DecantStudioDialog(QDialog):
                 self._on_rem_changed(perfume_id, new_pct)
 
     def _on_mark_shipped(self) -> None:
-        rid = self._selected_res_id()
-        if rid is None:
+        rids = self._selected_res_ids()
+        if not rids:
             return
-        res = next((r for r in self._db.list_decant_reservations() if r.id == rid), None)
-        if res is None or res.status == "shipped":
-            return
-        self._db.update_decant_reservation_status(rid, "shipped")
-        offer = next((o for o in self._db.list_decant_offers() if o.id == res.offer_id), None)
-        if offer is not None:
-            self._adjust_bottle_ml(offer.perfume_id, -float(res.volume_ml))
-            if self._chk_book_ledger.isChecked():
-                p = self._owned_by_id.get(offer.perfume_id)
-                self._db.add_transaction(
-                    LedgerTransaction(
-                        perfume_id=offer.perfume_id,
-                        perfume_name_snapshot=p.display_title if p is not None else f"Odlewka #{offer.perfume_id}",
-                        tx_type="sell",
-                        status="completed",
-                        amount_pln=float(res.total_pln),
-                        volume_ml=float(res.volume_ml),
-                        tracking_note=f"Rozlewka dla: {res.buyer_name} [rez#{rid}]",
+        all_res = {int(r.id): r for r in self._db.list_decant_reservations() if r.id is not None}
+        offers_by_id = {int(o.id): o for o in self._db.list_decant_offers() if o.id is not None}
+        shipped_cnt = 0
+        total_ml = 0.0
+        for rid in rids:
+            res = all_res.get(rid)
+            if res is None or res.status == "shipped":
+                continue
+            self._db.update_decant_reservation_status(rid, "shipped")
+            offer = offers_by_id.get(int(res.offer_id))
+            if offer is not None:
+                self._adjust_bottle_ml(offer.perfume_id, -float(res.volume_ml))
+                if self._chk_book_ledger.isChecked():
+                    p = self._owned_by_id.get(offer.perfume_id)
+                    self._db.add_transaction(
+                        LedgerTransaction(
+                            perfume_id=offer.perfume_id,
+                            perfume_name_snapshot=p.display_title if p is not None else f"Odlewka #{offer.perfume_id}",
+                            tx_type="sell",
+                            status="completed",
+                            amount_pln=float(res.total_pln),
+                            volume_ml=float(res.volume_ml),
+                            tracking_note=f"Rozlewka dla: {res.buyer_name} [rez#{rid}]",
+                        )
                     )
-                )
-        self._status_lbl.setText(f"✓ Wysłano odlewkę ({res.buyer_name}, {res.volume_ml:g} ml)")
+            shipped_cnt += 1
+            total_ml += float(res.volume_ml)
+        if shipped_cnt:
+            self._status_lbl.setText(f"✓ Wysłano {shipped_cnt} odlewek (łącznie {total_ml:g} ml)")
         self._refresh()
+
+    def _on_copy_buyer_summary(self) -> None:
+        from PySide6.QtWidgets import QApplication, QInputDialog  # noqa: PLC0415
+
+        sel = self._selected_res()
+        if sel is None:
+            self._status_lbl.setText("Wybierz rezerwację kupującego, aby wygenerować podsumowanie PM.")
+            return
+        buyer_cf = sel.buyer_name.strip().casefold()
+        buyer_rows = [
+            r
+            for r in self._db.list_decant_reservations()
+            if r.buyer_name.strip().casefold() == buyer_cf and r.status in ("reserved", "paid")
+        ]
+        if not buyer_rows:
+            self._status_lbl.setText(f"Brak aktywnych/opłaconych rezerwacji dla {sel.buyer_name}.")
+            return
+        saved_ship = self._db.get_setting("decant_default_shipping_pln", "17.0").strip()
+        try:
+            def_ship = float(saved_ship.replace(",", "."))
+        except ValueError:
+            def_ship = 17.0
+        ship_pln, ok = QInputDialog.getDouble(
+            self,
+            "Koszt wysyłki do podsumowania",
+            f"Wysyłka dla {sel.buyer_name} (zł, wpisz 0 jeśli odbiór/bez wysyłki):",
+            def_ship,
+            0.0,
+            200.0,
+            2,
+        )
+        if not ok:
+            return
+        self._db.set_setting("decant_default_shipping_pln", f"{ship_pln:.2f}")
+        offers_by_id = {int(o.id): o for o in self._db.list_decant_offers() if o.id is not None}
+        lines = [f"Cześć {sel.buyer_name}! Podsumowanie Twojej rozlewki:"]
+        subtotal = 0.0
+        for r in buyer_rows:
+            offer = offers_by_id.get(int(r.offer_id))
+            p = self._owned_by_id.get(offer.perfume_id) if offer is not None else None
+            name = p.display_title if p is not None else f"Odlewka #{r.offer_id}"
+            subtotal += float(r.total_pln)
+            glass_info = f" (w tym szkło {r.glass_cost_pln:.2f} zł)" if r.glass_cost_pln > 0 else ""
+            lines.append(f"• {name} — {r.volume_ml:g} ml: {r.total_pln:.2f} zł{glass_info}")
+        lines.append(f"Suma za odlewki: {subtotal:.2f} zł")
+        if ship_pln > 0:
+            lines.append(f"Wysyłka: {ship_pln:.2f} zł")
+        lines.append(f"Razem do zapłaty: {subtotal + ship_pln:.2f} zł")
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText("\n".join(lines))
+        self._status_lbl.setText(
+            f"🧾 Skopiowano podsumowanie PM dla {sel.buyer_name}: {len(buyer_rows)} poz. = {subtotal + ship_pln:.2f} zł"
+        )
 
     def _revert_shipped_effects(self, res: DecantReservation, *, target_status: str = "paid") -> None:
         if res.id is None:

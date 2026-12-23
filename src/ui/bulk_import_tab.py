@@ -233,6 +233,13 @@ class BulkImportTab(QWidget):
         self._default_price_edit.setPlaceholderText("Cena np. 35 zł")
         self._default_price_edit.setMaximumWidth(110)
         self._default_price_edit.textChanged.connect(self._apply_defaults_without_losing_edits)
+        self._default_tags_edit = QLineEdit()
+        self._default_tags_edit.setPlaceholderText("Tagi dla partii (np. Discovery Set, Wiosna)")
+        self._default_tags_edit.setMaximumWidth(210)
+        self._default_tier_combo = QComboBox()
+        self._default_tier_combo.addItem("Tier: brak", "")
+        for t_code in ("S", "A", "B", "C", "D"):
+            self._default_tier_combo.addItem(f"Tier {t_code}", t_code)
         self._btn_overwrite_defaults = QPushButton("Zastosuj do zazn.")
         self._btn_overwrite_defaults.setToolTip("Nadpisuje pojemność, formę i cenę we wszystkich zaznaczonych wierszach")
         self._btn_overwrite_defaults.clicked.connect(self._apply_defaults_overwrite_checked)
@@ -240,6 +247,8 @@ class BulkImportTab(QWidget):
         defaults_row.addWidget(self._default_kind_combo)
         defaults_row.addWidget(self._default_vol_edit)
         defaults_row.addWidget(self._default_price_edit)
+        defaults_row.addWidget(self._default_tags_edit)
+        defaults_row.addWidget(self._default_tier_combo)
         defaults_row.addWidget(self._btn_overwrite_defaults)
         defaults_row.addStretch()
         ll.addLayout(defaults_row)
@@ -782,6 +791,13 @@ class BulkImportTab(QWidget):
             self._table.setUpdatesEnabled(True)
             self._updating_table = False
         self._recompute_statuses_in_table()
+
+    def default_batch_tags(self) -> list[str]:
+        raw = self._default_tags_edit.text().strip() if hasattr(self, "_default_tags_edit") else ""
+        return [t.strip() for t in raw.split(",") if t.strip()]
+
+    def default_batch_tier(self) -> str:
+        return str(self._default_tier_combo.currentData() or "") if hasattr(self, "_default_tier_combo") else ""
 
     def _on_import_clicked(self) -> None:
         if self._preview_timer.isActive():

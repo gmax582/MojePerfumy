@@ -260,9 +260,11 @@ def test_wave2_quick_jump_scope_prefix_and_hint_restore() -> None:
     )
     try:
         orig_hint = dlg._hint_lbl.text()
+        assert "Alt+Enter = ⚔ Arena" in orig_hint
         dlg._hint_lbl.setText("Błąd tymczasowy")
         dlg.search_edit.setText("@mam kurkdjian")
-        assert dlg._hint_lbl.text() == orig_hint
+        assert dlg._hint_lbl.text() != "Błąd tymczasowy"
+        assert "Shift+Enter = 🧴 Noszenie" in dlg._hint_lbl.text()
         assert dlg.list_widget.count() == 1
         assert "Owned Scent" in dlg.list_widget.item(0).text()
 

@@ -48,6 +48,7 @@ class DetailPanelSectionsMixin:
         _shop_offers_lookup: Callable[[Perfume], list[Perfume]] | None
         _last_price_history: list[dict]
         _btn_price_history: QPushButton
+        _btn_price_alert: QPushButton
         _overlap_timer: Any
         _overlap_card: QFrame
         _overlap_holder: QWidget
@@ -55,9 +56,11 @@ class DetailPanelSectionsMixin:
         similarPerfumeClicked: Any
         comparePairRequested: Any
         shopOfferClicked: Any
+        priceAlertRequested: Any
 
         def _open_perfumehub_search(self) -> None: ...
         def _on_fetch_perfumehub_clicked(self) -> None: ...
+        def _on_price_alert_clicked(self) -> None: ...
 
     def _build_price_card(self) -> None:
         price_card = QFrame()
@@ -72,6 +75,12 @@ class DetailPanelSectionsMixin:
         p_hdr.setProperty("cardHeader", True)
         top.addWidget(p_hdr)
         top.addStretch()
+
+        self._btn_price_alert = QPushButton("🔔 Alert")
+        self._btn_price_alert.setToolTip("Otwórz Centrum Okazji z tym zapachem, aby ustawić lub edytować alert cenowy")
+        self._btn_price_alert.clicked.connect(self._on_price_alert_clicked)
+        self._btn_price_alert.hide()
+        top.addWidget(self._btn_price_alert)
 
         self._btn_ph_search = QPushButton("↗ Szukaj PerfumeHub")
         self._btn_ph_search.setToolTip("Otwiera wyszukiwarkę PerfumeHub.pl w przeglądarce")
@@ -310,6 +319,8 @@ class DetailPanelSectionsMixin:
         raw_hist: list[dict] = list(self._last_price_history) if skip_db_history else []
         if not skip_db_history and self._price_history_provider is not None and perfume.id is not None:
             raw_hist = self._price_history_provider(perfume.id, 50)
+        if hasattr(self, "_btn_price_alert"):
+            self._btn_price_alert.setVisible(perfume.list_type in ("owned", "wishlist"))
         if raw_hist:
             from src.pricing import PriceHistoryPoint, compute_price_trend, format_price_trend_badge  # noqa: PLC0415
 
@@ -326,6 +337,8 @@ class DetailPanelSectionsMixin:
             if trend_badge:
                 main_txt = f"{main_txt}\n{trend_badge}" if main_txt else trend_badge
         self._last_price_history = list(raw_hist)
+        if hasattr(self, "_btn_price_alert"):
+            self._btn_price_alert.setVisible(perfume.list_type in ("owned", "wishlist"))
         if raw_hist:
             self._btn_price_history.setText(f"📈 Historia ({len(raw_hist)})")
             self._btn_price_history.show()

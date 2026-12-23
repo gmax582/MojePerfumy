@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -67,6 +68,8 @@ class _QuickWearLogDialog(QDialog):
         all_perfumes: list[Perfume] | None = None,
         default_iso_date: str = "",
         last_worn_perfume_id: int | None = None,
+        default_sprays: int = 4,
+        default_deduct: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -80,6 +83,8 @@ class _QuickWearLogDialog(QDialog):
         self.selected_entry_type: str = "start"
         self.note_text: str = ""
         self.created_at_iso: str = ""
+        self.sprays_count: int = default_sprays
+        self.deduct_from_pct: bool = default_deduct
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -135,6 +140,19 @@ class _QuickWearLogDialog(QDialog):
         self._note_edit.setPlaceholderText("Opcjonalna notatka (np. 3 psiknięcia do biura)...")
         root.addWidget(self._note_edit)
 
+        spray_row = QHBoxLayout()
+        spray_row.addWidget(QLabel("Psiki:"))
+        self._sprays_spin = QSpinBox()
+        self._sprays_spin.setRange(1, 30)
+        self._sprays_spin.setValue(max(1, min(30, int(default_sprays))))
+        self._sprays_spin.setSuffix(" psik.")
+        self._chk_deduct_pct = QCheckBox("💧 Odejmuj psiki z poziomu flakonu (%)")
+        self._chk_deduct_pct.setChecked(bool(default_deduct))
+        self._chk_deduct_pct.setToolTip("Opcjonalnie (domyślnie OFF): przelicza 10 psik. = 1 ml i aktualizuje remaining_pct.")
+        spray_row.addWidget(self._sprays_spin)
+        spray_row.addWidget(self._chk_deduct_pct, 1)
+        root.addLayout(spray_row)
+
         btns = QHBoxLayout()
         btns.addStretch()
         btn_cancel = QPushButton("Anuluj")
@@ -188,6 +206,8 @@ class _QuickWearLogDialog(QDialog):
         self.selected_entry_type = str(self._type_combo.currentData() or "start")
         self.note_text = self._note_edit.text().strip()
         self.created_at_iso = self._dt_edit.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
+        self.sprays_count = int(self._sprays_spin.value())
+        self.deduct_from_pct = bool(self._chk_deduct_pct.isChecked())
         self.accept()
 
 
@@ -529,11 +549,22 @@ class WearLogTab(QWidget):
                 break
         if last_worn_pid is None and self._cached_notes:
             last_worn_pid = int(self._cached_notes[0].perfume_id)
+        pid_prof = self._db.active_profile_id
+        ded_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
+        sp_key = f"ledger_sprays_per_wear_p{int(pid_prof)}" if pid_prof is not None else "ledger_sprays_per_wear"
+        raw_sp = (self._db.get_setting(sp_key, "") or self._db.get_setting("ledger_sprays_per_wear", "4")).strip()
+        try:
+            def_sprays = max(1, min(30, round(float(raw_sp.replace(",", ".")))))
+        except ValueError:
+            def_sprays = 4
+        def_deduct = self._db.get_setting(ded_key, "0").strip() == "1"
         dlg = _QuickWearLogDialog(
             perfumes,
             all_perfumes=all_p,
             default_iso_date=self._selected_day,
             last_worn_perfume_id=last_worn_pid,
+            default_sprays=def_sprays,
+            default_deduct=def_deduct,
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.selected_perfume is None or dlg.selected_perfume.id is None:
@@ -551,9 +582,22 @@ class WearLogTab(QWidget):
         except (ValueError, Exception) as exc:  # noqa: BLE001 — bezpieczna granica slotu UI
             self.toastRequested.emit(f"⚠ Nie udało się zapisać aplikacji: {exc}")
             return
+        ded_part = ""
+        if etype == "start" and dlg.deduct_from_pct:
+            from src.models import parse_volume_ml  # noqa: PLC0415
+
+            p_cur = self._db.get_perfume(int(perf.id))
+            vol_ml = parse_volume_ml(p_cur.volume) if p_cur is not None else None
+            if p_cur is not None and vol_ml and vol_ml > 0:
+                used_ml = int(dlg.sprays_count) / 10.0
+                cur_pct = 100.0 if p_cur.remaining_pct is None else float(p_cur.remaining_pct)
+                new_pct = max(0, min(100, round(((cur_pct / 100.0) * vol_ml - used_ml) / vol_ml * 100.0)))
+                p_cur.remaining_pct = new_pct
+                self._db.update_perfume(p_cur)
+                ded_part = f" · −{used_ml:.1f} ml → {new_pct}%"
         self.refresh()
         self.notesChanged.emit()
-        self.toastRequested.emit(f"🧴 Zalogowano wpis ({NOTE_ENTRY_TYPE_LABELS.get(etype, etype)}): {perf.display_title}")
+        self.toastRequested.emit(f"🧴 Zalogowano wpis ({NOTE_ENTRY_TYPE_LABELS.get(etype, etype)}): {perf.display_title}{ded_part}")
 
     def _compute_streak_days(self, notes: list[PerfumeNoteEntry] | None = None) -> int:
         active_days: set[str] = set()
@@ -849,6 +893,11 @@ class WearLogTab(QWidget):
             return
         menu = QMenu(self)
         act_jump = menu.addAction("👁 Pokaż zapach")
+        act_flt = menu.addAction("🔎 Filtruj dziennik po tym zapachu")
+        act_flt.setEnabled(len(sel) == 1)
+        act_wear = menu.addAction("🧴 Zaloguj aplikację dzisiaj")
+        act_wear.setEnabled(len(sel) == 1 and self._db is not None)
+        menu.addSeparator()
         act_edit = menu.addAction("✎ Edytuj wpis (F2)")
         act_edit.setEnabled(len(sel) == 1 and self._db is not None)
         act_del = menu.addAction(f"🗑 Usuń ({len(sel)}) [Delete]")
@@ -856,6 +905,16 @@ class WearLogTab(QWidget):
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
         if chosen == act_jump:
             self.jumpToPerfumeRequested.emit(int(sel[0][0].perfume_id))
+        elif chosen == act_flt:
+            self.search_edit.setText(sel[0][1])
+            self.apply_filters()
+        elif chosen == act_wear and self._db is not None:
+            pid = int(sel[0][0].perfume_id)
+            title = sel[0][1]
+            self._db.add_perfume_note(pid, "Aplikacja zapachu", entry_type="start")
+            self.refresh()
+            self.notesChanged.emit()
+            self.toastRequested.emit(f"🧴 Zalogowano dzisiejszą aplikację: {title}")
         elif chosen == act_edit:
             self._edit_selected_entry()
         elif chosen == act_del:
@@ -898,8 +957,39 @@ class WearLogTab(QWidget):
             entry_word = pl_plural(len(self._last_rows), "wpis", "wpisy", "wpisów")
             self.toastRequested.emit(f"✓ Skopiowano {len(self._last_rows)} {entry_word} dziennika (Markdown)")
 
+    def _build_json_payload(self) -> list[dict]:
+        rows: list[dict] = []
+        for entry, title, el in self._last_rows:
+            w_snap = self._cached_weather.get(int(entry.id)) if entry.id is not None else None
+            weather_obj = (
+                {
+                    "temp_c": float(w_snap.temp_c),  # type: ignore[attr-defined]
+                    "humidity_pct": float(w_snap.humidity_pct) if getattr(w_snap, "humidity_pct", None) is not None else None,  # type: ignore[attr-defined]
+                    "condition": str(getattr(w_snap, "condition", "") or ""),
+                    "location_name": str(getattr(w_snap, "location_name", "") or ""),
+                }
+                if w_snap is not None
+                else None
+            )
+            rows.append(
+                {
+                    "id": entry.id,
+                    "perfume_id": int(entry.perfume_id),
+                    "perfume_name": title,
+                    "entry_type": entry.entry_type,
+                    "phase_label": NOTE_ENTRY_TYPE_LABELS.get(entry.entry_type, "Notatka"),
+                    "created_at": entry.created_at,
+                    "elapsed": el or "",
+                    "session_id": entry.session_id,
+                    "content": entry.content or "",
+                    "weather": weather_obj,
+                }
+            )
+        return rows
+
     def _export_filtered_file(self) -> None:
         import csv  # noqa: PLC0415
+        import json  # noqa: PLC0415
         from pathlib import Path  # noqa: PLC0415
 
         if not self._last_rows:
@@ -908,18 +998,28 @@ class WearLogTab(QWidget):
             self,
             "Eksportuj dziennik noszenia",
             "dziennik_noszenia.md",
-            "Markdown (*.md);;CSV (*.csv)",
+            "Markdown (*.md);;CSV (*.csv);;JSON (*.json)",
         )
         if not path:
             return
         out = Path(path)
-        is_csv = out.suffix.lower() == ".csv" or ("csv" in sel_flt.lower() and out.suffix.lower() != ".md")
-        if is_csv and out.suffix.lower() != ".csv":
+        suf = out.suffix.lower()
+        flt_low = sel_flt.lower()
+        is_json = suf == ".json" or ("json" in flt_low and suf not in (".md", ".csv"))
+        is_csv = (not is_json) and (suf == ".csv" or ("csv" in flt_low and suf != ".md"))
+        if is_json and suf != ".json":
+            out = out.with_suffix(".json")
+        elif is_csv and suf != ".csv":
             out = out.with_suffix(".csv")
-        elif not is_csv and out.suffix.lower() != ".md":
+        elif not is_json and not is_csv and suf != ".md":
             out = out.with_suffix(".md")
         try:
-            if is_csv:
+            if is_json:
+                out.write_text(
+                    json.dumps(self._build_json_payload(), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            elif is_csv:
                 with out.open("w", encoding="utf-8-sig", newline="") as fh:
                     w = csv.writer(fh, delimiter=";")
                     w.writerow(["Data_i_godzina", "Perfum", "Faza", "Od_aplikacji", "Arena", "Pogoda", "Obserwacja"])

@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 
 from src.collection_auditor import AuditIssue, run_collection_health_audit
 from src.database import PerfumeDatabase
-from src.models import LIST_TYPE_LABELS
+from src.models import LIST_TYPE_LABELS, Perfume
 from src.name_cleaner import extract_supported_urls_from_text
 from src.ui.widgets import set_plain_text_format
 
@@ -45,13 +45,15 @@ class HealthAuditorDialog(QDialog):
         db: PerfumeDatabase,
         *,
         on_jump_perfume: Callable[[int], None] | None = None,
+        on_enrich_perfumes: Callable[[list[Perfume]], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("🏥 Audytor Jakości i Higieny Danych Kolekcji")
-        self.resize(900, 600)
+        self.resize(920, 600)
         self._db = db
         self._on_jump = on_jump_perfume
+        self._on_enrich = on_enrich_perfumes
         self._issues: list[AuditIssue] = []
         self._undo_fixes: list[list[dict[str, object]]] = []
         self.fixed_any = False
@@ -120,11 +122,16 @@ class HealthAuditorDialog(QDialog):
         self._btn_undo = QPushButton("↩ Cofnij naprawy")
         self._btn_undo.setEnabled(False)
         self._btn_undo.clicked.connect(self._on_undo_last_fix)
+        self._btn_enrich_missing = QPushButton("🔄 Pobierz dane z sieci dla braków (0)")
+        self._btn_enrich_missing.setToolTip("Wysyła pozycje z brakującymi porami roku lub linkami do kolejki pobierania danych")
+        self._btn_enrich_missing.setVisible(self._on_enrich is not None)
+        self._btn_enrich_missing.clicked.connect(self._on_enrich_missing_clicked)
         btn_jump = QPushButton("👁 Pokaż pozycję")
         btn_jump.setEnabled(self._on_jump is not None)
         btn_jump.clicked.connect(self._on_jump_clicked)
         btns.addWidget(self._btn_fix_sel)
         btns.addWidget(btn_fix_all)
+        btns.addWidget(self._btn_enrich_missing)
         btns.addWidget(self._btn_undo)
         btns.addWidget(btn_jump)
         btns.addStretch()
@@ -139,7 +146,35 @@ class HealthAuditorDialog(QDialog):
         rep = run_collection_health_audit(perfumes, decant_offers=offers)
         self._issues = rep.issues
         self._score_lbl.setText(f"🏥 Zdrowie kolekcji: {rep.score_pct}%  ({len(rep.issues)} uwag na {rep.checked_count} pozycji)")
+        missing_pids = self._missing_enrich_perfume_ids()
+        if hasattr(self, "_btn_enrich_missing"):
+            self._btn_enrich_missing.setText(f"🔄 Pobierz dane z sieci dla braków ({len(missing_pids)})")
+            self._btn_enrich_missing.setEnabled(self._on_enrich is not None and bool(missing_pids))
         self._render_table()
+
+    def _missing_enrich_perfume_ids(self) -> list[int]:
+        seen: set[int] = set()
+        out: list[int] = []
+        for iss in self._issues:
+            if iss.perfume_id is not None and iss.category in ("seasons", "links") and iss.autofix_kind != "extract_raw_links":
+                pid = int(iss.perfume_id)
+                if pid not in seen:
+                    seen.add(pid)
+                    out.append(pid)
+        return out
+
+    def _on_enrich_missing_clicked(self) -> None:
+        if self._on_enrich is None:
+            return
+        targets: list[Perfume] = []
+        for pid in self._missing_enrich_perfume_ids():
+            p = self._db.get_perfume(pid)
+            if p is not None:
+                targets.append(p)
+        if targets:
+            self._on_enrich(targets)
+            self._detail_lbl.setText(f"🔄 Wysłano {len(targets)} pozycji do pobierania danych z sieci.")
+            self.accept()
 
     def _render_table(self) -> None:
         q = self._flt_search.text().strip().casefold()
@@ -165,11 +200,23 @@ class HealthAuditorDialog(QDialog):
                 it_s.setData(Qt.ItemDataRole.UserRole + 1, iss)
                 if iss.autofix_kind:
                     it_s.setFlags(it_s.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                    it_s.setCheckState(Qt.CheckState.Checked)
+                    # Usuwanie duplikatu z Listy Życzeń wymaga świadomego zaznaczenia użytkownika
+                    default_state = (
+                        Qt.CheckState.Unchecked
+                        if iss.autofix_kind == "remove_wishlist_owned_dup"
+                        else Qt.CheckState.Checked
+                    )
+                    it_s.setCheckState(default_state)
                 self._table.setItem(r, 0, it_s)
                 self._table.setItem(r, 1, QTableWidgetItem(_CATEGORY_LABELS.get(iss.category, iss.category)))
                 self._table.setItem(r, 2, QTableWidgetItem(iss.message))
-                self._table.setItem(r, 3, QTableWidgetItem("Dostępny" if iss.autofix_kind else "Ręcznie"))
+                if iss.autofix_kind == "remove_wishlist_owned_dup":
+                    fix_lbl = "Usuń z Życzeń (Cofnij)"
+                elif iss.autofix_kind:
+                    fix_lbl = "Dostępny"
+                else:
+                    fix_lbl = "Ręcznie"
+                self._table.setItem(r, 3, QTableWidgetItem(fix_lbl))
         finally:
             self._table.blockSignals(False)
         self._update_fix_button_label()
@@ -273,6 +320,13 @@ class HealthAuditorDialog(QDialog):
                         )
                         self._db.upsert_decant_offer(off.perfume_id, price_per_ml=off.price_per_ml, keep_ml=off.keep_ml, active=False, note=off.note)
                         changed += 1
+            elif iss.autofix_kind == "remove_wishlist_owned_dup":
+                p = self._db.get_perfume(iss.perfume_id)
+                if p is not None and p.list_type == "wishlist" and p.id is not None:
+                    snaps = self._db.snapshot_perfumes_for_undo([int(p.id)])
+                    self._db.delete_perfume(int(p.id))
+                    undo_batch.append({"kind": "delete_wl_dup", "snapshots": snaps})
+                    changed += 1
         if changed:
             self.fixed_any = True
             self._undo_fixes.append(undo_batch)
@@ -291,7 +345,9 @@ class HealthAuditorDialog(QDialog):
         self._apply_fixes_for(selected)
 
     def _on_autofix_all(self) -> None:
-        self._apply_fixes_for([iss for iss in self._issues if iss.autofix_kind])
+        self._apply_fixes_for(
+            [iss for iss in self._issues if iss.autofix_kind and iss.autofix_kind != "remove_wishlist_owned_dup"]
+        )
 
     def _on_undo_last_fix(self) -> None:
         if not self._undo_fixes:
@@ -319,6 +375,10 @@ class HealthAuditorDialog(QDialog):
                     active=True,
                     note=str(item.get("note") or ""),
                 )
+            elif kind == "delete_wl_dup":
+                snaps = list(item.get("snapshots") or [])  # type: ignore[arg-type]
+                if snaps:
+                    self._db.restore_deleted_snapshots(snaps)
         self._btn_undo.setEnabled(bool(self._undo_fixes))
         self.fixed_any = bool(self._undo_fixes)
         self._detail_lbl.setText("↩ Cofnięto ostatnią paczkę napraw.")

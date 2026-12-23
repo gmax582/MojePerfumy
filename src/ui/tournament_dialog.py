@@ -115,6 +115,9 @@ class TournamentDialog(QDialog):
         self._brand_flt.setClearButtonEnabled(True)
         self._brand_flt.setPlaceholderText("Filtr marki / nazwy (opcjonalnie)...")
         self._chk_no_decants = QCheckBox("Tylko pełne flakony")
+        self._chk_skip_empty = QCheckBox("Pomiń puste (0%)")
+        self._chk_skip_empty.setChecked(True)
+        self._chk_skip_empty.setToolTip("Wyklucza z turnieju flakony z poziomem pozostałego płynu 0%")
         self._filter_count_lbl = set_plain_text_format(QLabel(""))
         self._filter_count_lbl.setProperty("muted", True)
         flt_row.addWidget(self._tier_flt)
@@ -122,6 +125,7 @@ class TournamentDialog(QDialog):
         flt_row.addWidget(self._gender_flt)
         flt_row.addWidget(self._brand_flt, 1)
         flt_row.addWidget(self._chk_no_decants)
+        flt_row.addWidget(self._chk_skip_empty)
         flt_row.addWidget(self._filter_count_lbl)
         root.addLayout(flt_row)
         self._size_combo.currentIndexChanged.connect(self._update_filter_preview_count)
@@ -130,6 +134,7 @@ class TournamentDialog(QDialog):
         self._season_flt.currentIndexChanged.connect(self._update_filter_preview_count)
         self._brand_flt.textChanged.connect(self._update_filter_preview_count)
         self._chk_no_decants.toggled.connect(self._update_filter_preview_count)
+        self._chk_skip_empty.toggled.connect(self._update_filter_preview_count)
         self._update_filter_preview_count()
 
         load_row = QHBoxLayout()
@@ -194,6 +199,7 @@ class TournamentDialog(QDialog):
             gender_filter=str(self._gender_flt.currentData() or ""),
             brand_filter=self._brand_flt.text().strip(),
             exclude_decants=self._chk_no_decants.isChecked(),
+            skip_empty=self._chk_skip_empty.isChecked(),
         )
         cnt = len(matched)
         if cnt < 2:
@@ -233,6 +239,7 @@ class TournamentDialog(QDialog):
             gender_filter=str(self._gender_flt.currentData() or ""),
             brand_filter=self._brand_flt.text().strip(),
             exclude_decants=self._chk_no_decants.isChecked(),
+            skip_empty=self._chk_skip_empty.isChecked(),
         )
         if len(parts) < 2:
             self._status_lbl.setText("Potrzebujesz co najmniej 2 perfum spełniających wybrane filtry.")

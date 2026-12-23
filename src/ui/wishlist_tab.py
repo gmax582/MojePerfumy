@@ -76,6 +76,7 @@ class WishlistAndDedupeTab(QWidget):
     """Filtr listy ze sklepu (usuwa duplikaty z posiadaną kolekcją) + zapisana Lista Życzeń."""
 
     addEntriesToWishlist = Signal(list, bool)  # list[CleanedPerfumeEntry], auto_enrich
+    addEntriesToOwned = Signal(list, bool)  # list[CleanedPerfumeEntry], auto_enrich
     saveEntriesToShop = Signal(list, bool, bool, object, str)  # entries, replace, auto_enrich, shop_id, new_shop_name
     wishlistOrderChanged = Signal(list)
     wishlistAutoSortRequested = Signal(str)
@@ -256,15 +257,16 @@ class WishlistAndDedupeTab(QWidget):
         kt.addWidget(self._kept_search)
         kl.addLayout(kt)
 
-        self._kept_table = QTableWidget(0, 4)
-        self._kept_table.setHorizontalHeaderLabels(["Czysta nazwa", "Pojemność", "Cena", "Oryginał ze sklepu"])
+        self._kept_table = QTableWidget(0, 5)
+        self._kept_table.setHorizontalHeaderLabels(["Czysta nazwa", "Pojemność", "Cena", "zł/100ml", "Oryginał ze sklepu"])
         self._kept_table.setAlternatingRowColors(True)
         self._kept_table.verticalHeader().setVisible(False)
         kh = self._kept_table.horizontalHeader()
         kh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         kh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         kh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        kh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        kh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        kh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self._kept_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._kept_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._kept_table.itemChanged.connect(self._on_kept_item_changed)
@@ -298,12 +300,16 @@ class WishlistAndDedupeTab(QWidget):
         self._btn_save_shop = QPushButton("🛒 Zapisz do sklepu...")
         self._btn_save_shop.setToolTip("Wybierz istniejący sklep lub utwórz nowy (np. dv44) dla tej oczyszczonej listy")
         self._btn_save_shop.clicked.connect(self._save_kept_to_shop)
+        self._btn_add_owned = QPushButton("🏆 Dodaj do Kolekcji")
+        self._btn_add_owned.setToolTip("Dodaje pozycje z czystej listy bezpośrednio do Mojej Kolekcji")
+        self._btn_add_owned.clicked.connect(self._add_kept_to_owned)
         self._btn_add_wl = QPushButton("⭐ Dodaj do Listy Życzeń")
         self._btn_add_wl.setProperty("variant", "primary")
         self._btn_add_wl.clicked.connect(self._add_kept_to_wishlist)
         kept_actions_2.addWidget(self._chk_enrich_wl)
         kept_actions_2.addStretch()
         kept_actions_2.addWidget(self._btn_save_shop)
+        kept_actions_2.addWidget(self._btn_add_owned)
         kept_actions_2.addWidget(self._btn_add_wl)
         kl.addLayout(kept_actions_2)
 
@@ -433,6 +439,7 @@ class WishlistAndDedupeTab(QWidget):
         self._wl_sort_combo = QComboBox()
         self._wl_sort_combo.addItem("Sortuj listę...", "")
         self._wl_sort_combo.addItem("Inteligentnie (Fragr. + Parfumo + trwałość)", "smart")
+        self._wl_sort_combo.addItem("Wg rankingu Areny Testów", "arena")
         self._wl_sort_combo.addItem("Wg mojej oceny (malejąco)", "user_rating")
         self._wl_sort_combo.addItem("Wg Tieru (S→D)", "tier")
         self._wl_sort_combo.addItem("Wg oceny Fragrantica", "fragrantica")
@@ -467,6 +474,7 @@ class WishlistAndDedupeTab(QWidget):
         for t in VALID_TIERS:
             if t:
                 self._wl_tier_filter.addItem(f"Tier {t}", t)
+        self._wl_tier_filter.addItem("Bez Tieru", "__none__")
         self._wl_tier_filter.currentIndexChanged.connect(lambda: self._apply_wishlist_filter(emit_if_same_id=False))
         self._wl_season_filter = populate_combo_options(
             QComboBox(), SEASON_FILTER_OPTIONS, all_label="Pora roku: wszystkie"
@@ -491,8 +499,13 @@ class WishlistAndDedupeTab(QWidget):
         self._wl_status_filter.addItem("Brak linku / niepobrane", "missing")
         self._wl_status_filter.addItem("Z moimi notatkami", "with_notes")
         self._wl_status_filter.addItem("⭐ Bez oceny", "unrated")
+        self._wl_status_filter.addItem("★ Ocenione", "rated")
         self._wl_status_filter.addItem("🧪 Tylko odlewki i próbki", "samples_decants")
         self._wl_status_filter.addItem("💰 Z ceną za 100 ml", "has_price100")
+        self._wl_status_filter.addItem("🏷 Bez ceny", "no_price")
+        self._wl_status_filter.addItem("🖼 Brak zdjęcia", "no_image")
+        self._wl_status_filter.addItem("⚔ Przetestowane w Arenie", "in_arena")
+        self._wl_status_filter.addItem("⚔ Jeszcze nie w Arenie", "not_in_arena")
         self._wl_status_filter.currentIndexChanged.connect(lambda: self._apply_wishlist_filter(emit_if_same_id=False))
         self._wl_tag_filter = QComboBox()
         self._wl_tag_filter.addItem("Tag: wszystkie", "")
@@ -678,6 +691,10 @@ class WishlistAndDedupeTab(QWidget):
             emit_if_same_id=True,
         )
 
+    def set_arena_stats(self, stats_by_id: dict[int, object]) -> None:
+        self._arena_stats_by_id: dict[int, object] = dict(stats_by_id or {})
+        self.wishlist_list.set_arena_stats(self._arena_stats_by_id)
+
     def _apply_wishlist_filter(
         self,
         *,
@@ -711,6 +728,8 @@ class WishlistAndDedupeTab(QWidget):
             cur = self.wishlist_list.current_perfume()
             keep_selected_id = cur.id if cur else None
 
+        arena_map = getattr(self, "_arena_stats_by_id", {})
+        base_status = status_f if status_f not in ("in_arena", "not_in_arena") else ""
         shown = (
             filter_perfumes(
                 self._all_wishlist,
@@ -720,15 +739,36 @@ class WishlistAndDedupeTab(QWidget):
                 time_of_day_f=time_f,
                 gender_f=gender_f,
                 kind_f=kind_f,
-                status_f=status_f,
+                status_f=base_status,
                 tag_f=tag_f,
                 haystack_cache=self._haystack_cache,
             )
-            if is_filtered
+            if (q or tier_f or season_f or time_f or gender_f or kind_f or base_status or tag_f)
             else list(self._all_wishlist)
         )
+        if status_f == "in_arena":
+            shown = [
+                p for p in shown
+                if p.id is not None and (st := arena_map.get(int(p.id))) is not None and getattr(st, "sessions_count", 0) > 0
+            ]
+        elif status_f == "not_in_arena":
+            shown = [
+                p for p in shown
+                if p.id is None or (st := arena_map.get(int(p.id))) is None or getattr(st, "sessions_count", 0) == 0
+            ]
         if is_filtered and self._wl_view_sort_key:
-            shown = sort_perfumes_by_key(shown, self._wl_view_sort_key)
+            if self._wl_view_sort_key == "arena":
+                shown = sorted(
+                    shown,
+                    key=lambda p: (
+                        (st := arena_map.get(int(p.id)) if p.id is not None else None) is None
+                        or getattr(st, "sessions_count", 0) <= 0,
+                        -(float(getattr(st, "display_score", 0.0)) if st is not None else 0.0),
+                        p.rank_position,
+                    ),
+                )
+            else:
+                shown = sort_perfumes_by_key(shown, self._wl_view_sort_key)
         if is_filtered:
             self.wishlist_list.set_empty_state(
                 "Brak pozycji pasujących do filtrów",
@@ -1167,9 +1207,42 @@ class WishlistAndDedupeTab(QWidget):
         elif col == 1:
             vol = item.text().strip()
             entry.extracted_volume = "" if vol == "—" else vol
+            self._refresh_kept_row_p100(row)
         elif col == 2:
             pr = item.text().strip()
             entry.extracted_price = "" if pr == "—" else pr
+            self._refresh_kept_row_p100(row)
+
+    @staticmethod
+    def _compute_entry_price_per_100ml(entry) -> float | None:
+        from src.models import parse_price_pln, parse_volume_ml  # noqa: PLC0415
+
+        vol = parse_volume_ml(entry.extracted_volume or "")
+        pr = parse_price_pln(entry.extracted_price or "")
+        if vol and vol > 0 and pr is not None and pr > 0:
+            return (float(pr) / float(vol)) * 100.0
+        return None
+
+    def _refresh_kept_row_p100(self, row: int) -> None:
+        if not (0 <= row < len(self._report.kept)):
+            return
+        p100 = self._compute_entry_price_per_100ml(self._report.kept[row])
+        txt = f"{p100:.0f} zł" if p100 is not None else "—"
+        prev_block = self._updating_kept_table
+        self._updating_kept_table = True
+        try:
+            it = QTableWidgetItem(txt)
+            it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._kept_table.setItem(row, 3, it)
+        finally:
+            self._updating_kept_table = prev_block
+
+    def _add_kept_to_owned(self) -> None:
+        entries = self._selected_or_all_kept()
+        if not entries:
+            return
+        self.addEntriesToOwned.emit(entries, self._chk_enrich_wl.isChecked())
 
     def _render_report(self) -> None:
         kept = self._report.kept
@@ -1183,9 +1256,14 @@ class WishlistAndDedupeTab(QWidget):
                 self._kept_table.setItem(row, 0, QTableWidgetItem(entry.clean_name))
                 self._kept_table.setItem(row, 1, QTableWidgetItem(entry.extracted_volume))
                 self._kept_table.setItem(row, 2, QTableWidgetItem(entry.extracted_price))
+                p100 = self._compute_entry_price_per_100ml(entry)
+                i_p100 = QTableWidgetItem(f"{p100:.0f} zł" if p100 is not None else "—")
+                i_p100.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                i_p100.setFlags(i_p100.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self._kept_table.setItem(row, 3, i_p100)
                 i_raw = QTableWidgetItem(entry.raw_line)
                 i_raw.setFlags(i_raw.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self._kept_table.setItem(row, 3, i_raw)
+                self._kept_table.setItem(row, 4, i_raw)
         finally:
             self._updating_kept_table = False
             self._kept_table.setUpdatesEnabled(True)

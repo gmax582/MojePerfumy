@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import statistics
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from src.models import Perfume, effective_perfumehub_price_per_100ml, parse_price_pln, parse_volume_ml
 from src.text_utils import pl_plural
@@ -223,3 +225,90 @@ def format_price_trend_badge(trend: PriceTrend | None) -> str:
     if trend.current_per_100ml <= trend.min_per_100ml + 0.5 and trend.diff_vs_avg_pct <= -3.0:
         return f"🔥 Najniższa cena w historii! ({arrow}{extra})"
     return f"Trend PerfumeHub: {arrow}{extra}"
+
+
+def _sorted_percentile(sorted_vals: Sequence[float], q: float) -> float:
+    """Liniowa interpolacja percentyla q in [0, 1] dla posortowanej niepustej listy."""
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = (len(sorted_vals) - 1) * q
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = pos - lo
+    return float(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac)
+
+
+def detect_price_history_outliers(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    min_samples: int = 4,
+    min_rel_dev: float = 0.35,
+) -> dict[int, str]:
+    """Wykrywa statystyczne anomalie (outliery) w historii cen metodą hybrydową IQR/MAD + odchylenie wzgl. mediany.
+
+    Zwraca mapę ``row_id -> komunikat`` (jeśli wszystkie wiersze mają int ``id``) lub ``indeks -> komunikat``.
+    """
+    valid_entries: list[tuple[int, float, float]] = []
+    use_ids = bool(rows) and all(isinstance(r.get("id"), int) for r in rows)
+    for idx, r in enumerate(rows):
+        try:
+            p100 = float(r.get("per_100ml") or 0.0)
+            vol = float(r.get("volume_ml") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(p100) or p100 <= 0:
+            continue
+        if not math.isfinite(vol) or vol < 0:
+            vol = 0.0
+        key = int(r["id"]) if use_ids else idx
+        valid_entries.append((key, vol, p100))
+
+    if len(valid_entries) < min_samples:
+        return {}
+
+    outliers: dict[int, str] = {}
+    for key, vol, p100 in valid_entries:
+        if vol > 0:
+            same_vol = [val for _k, v, val in valid_entries if v > 0 and abs(v - vol) <= 0.5]
+            if len(same_vol) >= min_samples:
+                peers = same_vol
+            elif vol >= 15.0:
+                peers = [val for _k, v, val in valid_entries if v >= 15.0]
+            else:
+                peers = [val for _k, v, val in valid_entries if 0 < v < 15.0]
+        else:
+            peers = [val for _k, _v, val in valid_entries]
+
+        if len(peers) < min_samples:
+            continue
+
+        s_vals = sorted(peers)
+        med = float(statistics.median(s_vals))
+        if med <= 0:
+            continue
+        rel_dev = abs(p100 - med) / med
+        if rel_dev < min_rel_dev:
+            continue
+
+        q1 = _sorted_percentile(s_vals, 0.25)
+        q3 = _sorted_percentile(s_vals, 0.75)
+        iqr = q3 - q1
+        if iqr > 1e-6:
+            low = q1 - 1.5 * iqr
+            high = q3 + 1.5 * iqr
+            is_out = p100 < low or p100 > high
+        else:
+            mad = float(statistics.median(abs(v - med) for v in s_vals))
+            if mad > 1e-6:
+                sigma = 1.4826 * mad
+                is_out = p100 < (med - 3.0 * sigma) or p100 > (med + 3.0 * sigma)
+            else:
+                is_out = True
+
+        if is_out:
+            pct = ((p100 - med) / med) * 100.0
+            sign = "+" if pct > 0 else "−"
+            outliers[key] = f"Anomalia: {p100:.0f} zł/100ml ({sign}{abs(pct):.0f}% od mediany {med:.0f} zł)"
+    return outliers

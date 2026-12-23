@@ -71,6 +71,7 @@ class MainWindowBatchMixin:
         tier: str | None = None,
         item_kind: str | None = None,
         volume: str | None = None,
+        price: str | None = None,
         add_tag: str | None = None,
         remove_tag: str | None = None,
     ) -> None:
@@ -90,6 +91,8 @@ class MainWindowBatchMixin:
                 snap["item_kind"] = p.item_kind
             if volume is not None:
                 snap["volume"] = p.volume
+            if price is not None:
+                snap["price"] = p.price
             if add_tag is not None or remove_tag is not None:
                 snap["user_tags"] = list(p.user_tags)
             if snap:
@@ -103,6 +106,7 @@ class MainWindowBatchMixin:
             tier=tier,
             item_kind=item_kind,
             volume=volume,
+            price=price,
             add_tag=add_tag,
             remove_tag=remove_tag,
         )
@@ -152,6 +156,67 @@ class MainWindowBatchMixin:
         selected = self._selected_perfumes_for(list_type)
         ids = {int(p.id) for p in selected if p.id is not None}
         self._on_open_shopping_cart(initial_selected_ids=ids)
+
+    def _on_batch_add_to_capsule(self, list_type: str) -> None:
+        from src.db_capsules_mixin import CapsuleItem  # noqa: PLC0415
+
+        self._flush_detail_for(list_type)
+        selected = [p for p in self._selected_perfumes_for(list_type) if p.id is not None]
+        if not selected:
+            return
+        caps = self.db.list_capsules()
+        if not caps:
+            self.show_toast("Utwórz najpierw kapsułę w „🧳 Garderoba Kapsułowa”")
+            return
+        labels = [f"{c.name} ({len(c.items)} poz.)" for c in caps]
+        picked, ok = QInputDialog.getItem(
+            self,  # type: ignore[arg-type]
+            "Dodaj zaznaczone do Kapsuły",
+            f"Wybierz kapsułę dla {len(selected)} zaznaczonych pozycji:",
+            labels,
+            0,
+            False,
+        )
+        if not ok or picked not in labels:
+            return
+        cap = caps[labels.index(picked)]
+        if cap.id is None:
+            return
+        existing_ids = {int(it.perfume_id) for it in cap.items}
+        added = 0
+        new_items = list(cap.items)
+        for p in selected:
+            if p.id is not None and int(p.id) not in existing_ids:
+                new_items.append(CapsuleItem(perfume_id=int(p.id), role_label="Ręczny wybór"))
+                existing_ids.add(int(p.id))
+                added += 1
+        if added > 0:
+            self.db.replace_capsule_items(int(cap.id), new_items)
+        self.show_toast(f"🧳 Dodano {added} nowych pozycji do kapsuły „{cap.name}”")
+
+    def _on_batch_create_price_alerts(self, list_type: str) -> None:
+        self._flush_detail_for(list_type)
+        selected = [p for p in self._selected_perfumes_for(list_type) if p.id is not None]
+        if not selected:
+            return
+        pct, ok = QInputDialog.getDouble(
+            self,  # type: ignore[arg-type]
+            "Utwórz alerty cenowe zbiorczo",
+            f"Powiadamiaj przy spadku ceny co najmniej o (%) dla {len(selected)} pozycji:",
+            10.0,
+            1.0,
+            80.0,
+            1,
+        )
+        if not ok:
+            return
+        created = 0
+        for p in selected:
+            if p.id is None:
+                continue
+            self.db.upsert_price_alert(int(p.id), min_drop_pct=float(pct), enabled=True)
+            created += 1
+        self.show_toast(f"🔔 Utworzono / zaktualizowano {created} alertów cenowych (−{pct:g}%)")
 
     def _on_batch_refresh(self, list_type: str) -> None:
         self._flush_detail_for(list_type)

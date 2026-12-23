@@ -307,13 +307,18 @@
     const CLASSIC_LABELS = "Classic|Klassisch|Klasyczne|Klasyczny";
     const ALL_STYLE_LABELS = `(?:${MASC_LABELS}|${FEM_LABELS}|${MOD_LABELS}|${CLASSIC_LABELS})`;
     const NEXT_LABEL_RE = new RegExp(
-        `^[\\s|•·,;/–—-]+${ALL_STYLE_LABELS}(?!\\s*:?\\s*\\d{1,3}\\s*%)`,
+        `^[\\s|•·,;/–—-]+${ALL_STYLE_LABELS}(?![A-Za-zÀ-ž\\u0100-\\u017F])(?!\\s*:?\\s*\\d{1,3}\\s*%)`,
         "i"
     );
     const PREV_LABEL_RE = new RegExp(
         `(?:^|[\\s|•·,;(])(?:${ALL_STYLE_LABELS})(?:[ \\t]*:[ \\t]*|\\s+)$`,
         "i"
     );
+    // Para "etykieta procent" w tej samej linii tuz za wartoscia (np. "Masculine 82% Feminine 18%")
+    const AFTER_LABEL_PAIR_RE = new RegExp(`^[ \\t|]+(?:${ALL_STYLE_LABELS})[ \\t:]+\\d{1,3}\\s*%`, "i");
+
+    // Procent po innej etykiecie (np. "Fall 38% 38%" - wykres Parfumo dubluje wartosci w SVG) nalezy do tamtej etykiety
+    const PREV_VALUE_RE = /[^\W\d_]{2,}[ \t:]*\d{1,3}\s*%[\s|]*$/i;
 
     function buildStyleMatchers(labelsRegex) {
         return {
@@ -460,6 +465,7 @@
         let mAfter = null;
         let afterVal = null;
         let afterHasColon = false;
+        let afterPair = false;
         let candAfter;
         while ((candAfter = rxAfter.exec(text)) !== null) {
             const afterEnd = candAfter.index + candAfter[0].length;
@@ -470,6 +476,7 @@
                     mAfter = candAfter;
                     afterVal = val;
                     afterHasColon = candAfter[0].includes(":");
+                    afterPair = AFTER_LABEL_PAIR_RE.test(tail);
                     break;
                 }
             }
@@ -485,7 +492,7 @@
                 const headStart = Math.max(0, candBefore.index - 32);
                 const leadOffset = /^\s/.test(candBefore[0]) ? 1 : 0;
                 const head = text.slice(headStart, candBefore.index + leadOffset);
-                const belongsPrev = PREV_LABEL_RE.test(head);
+                const belongsPrev = PREV_LABEL_RE.test(head) || PREV_VALUE_RE.test(head);
                 if (!belongsPrev) {
                     mBefore = candBefore;
                     beforeVal = val;
@@ -503,7 +510,7 @@
         if (afterVal !== null && beforeVal !== null && mAfter && mBefore) {
             const beforeEnd = mBefore.index + mBefore[0].length;
             if (beforeEnd >= mAfter.index) {
-                return afterHasColon || beforeBelongsToPrev ? afterVal : beforeVal;
+                return afterHasColon || beforeBelongsToPrev || afterPair ? afterVal : beforeVal;
             }
             return mBefore.index < mAfter.index && !beforeBelongsToPrev ? beforeVal : afterVal;
         }

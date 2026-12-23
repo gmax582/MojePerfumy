@@ -130,7 +130,16 @@ class MainWindowFeaturesMixin:
             if dlg.selected_worn_id is not None:
                 p = self.db.get_perfume(dlg.selected_worn_id)
                 name = p.display_title if p else f"ID {dlg.selected_worn_id}"
-                self.show_toast(f"🧴 Zapisano start aplikacji dla: {name}", duration_ms=3400)
+                mins = int(getattr(dlg, "selected_reminder_minutes", 0) or 0)
+                if mins > 0:
+                    hrs = mins // 60 if mins % 60 == 0 else None
+                    dur_lbl = f"{hrs}h" if hrs else f"{mins} min"
+                    self._schedule_reminder(mins, f"⏰ Minęło {dur_lbl} — sprawdź projekcję i drydown: {name}")
+                ded_info = str(getattr(dlg, "deducted_ml_info", "") or "")
+                ded_part = f" · {ded_info}" if ded_info else ""
+                if ded_info:
+                    self._reload_all()
+                self.show_toast(f"🧴 Zapisano start aplikacji dla: {name}{ded_part}", duration_ms=3400)
 
     def _on_batch_compare(self, list_type: str) -> None:
         selected = self._selected_perfumes_for(list_type)[:4]
@@ -169,11 +178,33 @@ class MainWindowFeaturesMixin:
         if perfume.id is None:
             return
         self.db.add_perfume_note(int(perfume.id), "Aplikacja zapachu", entry_type="start")
+        ded_part = ""
+        pid_prof = self.db.active_profile_id
+        ded_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
+        if self.db.get_setting(ded_key, "0").strip() == "1":
+            from src.models import parse_volume_ml  # noqa: PLC0415
+
+            p_cur = self.db.get_perfume(int(perfume.id))
+            vol_ml = parse_volume_ml(p_cur.volume) if p_cur is not None else None
+            if p_cur is not None and vol_ml and vol_ml > 0:
+                sp_key = f"ledger_sprays_per_wear_p{int(pid_prof)}" if pid_prof is not None else "ledger_sprays_per_wear"
+                raw_sp = (self.db.get_setting(sp_key, "") or self.db.get_setting("ledger_sprays_per_wear", "4")).strip()
+                try:
+                    sprays = max(1, min(30, round(float(raw_sp.replace(",", ".")))))
+                except ValueError:
+                    sprays = 4
+                used_ml = sprays / 10.0
+                cur_pct = 100.0 if p_cur.remaining_pct is None else float(p_cur.remaining_pct)
+                new_pct = max(0, min(100, round(((cur_pct / 100.0) * vol_ml - used_ml) / vol_ml * 100.0)))
+                p_cur.remaining_pct = new_pct
+                self.db.update_perfume(p_cur)
+                self._reload_all()
+                ded_part = f" · −{used_ml:.1f} ml → {new_pct}%"
         for panel in self._all_detail_panels():
             if panel.current_perfume_id() == perfume.id:
                 panel.notes_timeline.reload()
         self._stats_tab.mark_dirty()
-        self.show_toast(f"🧴 Zapisano start aplikacji dla: {perfume.display_title}")
+        self.show_toast(f"🧴 Zapisano start aplikacji dla: {perfume.display_title}{ded_part}")
 
     def _on_open_perfume_notes_dialog(self, perfume: Perfume) -> None:
         if perfume.id is None:
@@ -232,18 +263,37 @@ class MainWindowFeaturesMixin:
                 self.show_toast("Wyczyszczono filtry Sklepu, aby pokazać wybrany zapach")
 
     def _open_quick_jump(self) -> None:
+        from src.ranking_engine import compute_rankings  # noqa: PLC0415
         from src.ui.quick_jump_dialog import QuickJumpDialog  # noqa: PLC0415
 
         all_perfumes = [*self._owned_cache, *self._wishlist_cache, *self._shop_cache]
+        sessions = self.db.list_ranking_sessions(status="completed")
+        if sessions:
+            stats, _ = compute_rankings(all_perfumes, sessions, compute_last_delta=False)
+            arena_stats_by_id = {st.perfume_id: st for st in stats}
+        else:
+            arena_stats_by_id = {}
+        pid_prof = self.db.active_profile_id
+        rc_key = f"quick_jump_recent_cmds_p{int(pid_prof)}" if pid_prof is not None else "quick_jump_recent_cmds"
+        raw_rc = self.db.get_setting(rc_key, "").strip()
+        recent_cmds = [x for x in raw_rc.split(",") if x.startswith("cmd:")][:5] if raw_rc else []
         dlg = QuickJumpDialog(
             all_perfumes,
             recent_perfume_ids=getattr(self, "_recent_perfume_ids", ()),
+            recent_cmd_keys=recent_cmds,
+            arena_stats_by_id=arena_stats_by_id,
             parent=self,  # type: ignore[arg-type]
         )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.selected_action is None:
             return
         kind, payload = dlg.selected_action
+        if kind == "dupe_finder" and isinstance(payload, Perfume) and payload.id is not None:
+            self._on_open_dupe_finder(initial_target_id=int(payload.id))
+            return
         if kind == "cmd":
+            cmd_str = str(payload)
+            updated_rc = [cmd_str, *(c for c in recent_cmds if c != cmd_str)][:5]
+            self.db.set_setting(rc_key, ",".join(updated_rc))
             if payload == "cmd:collection":
                 self._switch_page(0)
             elif payload == "cmd:wishlist":
@@ -323,6 +373,10 @@ class MainWindowFeaturesMixin:
                 self._toggle_theme()
         elif kind == "wear_today" and isinstance(payload, Perfume) and payload.id is not None:
             self._on_quick_log_application(payload)
+        elif kind == "send_arena" and isinstance(payload, Perfume) and payload.id is not None:
+            self._on_send_perfume_to_arena(payload)
+        elif kind == "add_cart" and isinstance(payload, Perfume) and payload.id is not None:
+            self._on_open_shopping_cart(initial_selected_ids={int(payload.id)})
         elif kind == "perfume" and isinstance(payload, Perfume) and payload.id is not None:
             self._jump_to_perfume_by_id(int(payload.id))
 
@@ -809,6 +863,8 @@ class MainWindowFeaturesMixin:
                         self.db.update_user_fields(pid, user_tags=tags)
                         need_owned_reload = True
                     self.show_toast(f"🏷️ Oznaczono „{fresh.display_title}” tagiem Do sprzedaży")
+            elif action == "decant":
+                self._on_open_decant_studio(initial_perfume_id=pid)
             elif action == "jump":
                 if need_owned_reload:
                     self._reload_list("owned")  # type: ignore[attr-defined]
@@ -907,7 +963,7 @@ class MainWindowFeaturesMixin:
                     recent.add(int(pid))
         return recent
 
-    def _on_open_ledger(self) -> None:
+    def _on_open_ledger(self, *, initial_perfume_id: int | None = None) -> None:
         from src.ui.ledger_dialog import LedgerDialog  # noqa: PLC0415
 
         dlg = LedgerDialog(
@@ -915,15 +971,27 @@ class MainWindowFeaturesMixin:
             self._owned_cache,
             shops=self.db.list_shops(),
             wishlist_perfumes=self._wishlist_cache,
+            initial_perfume_id=initial_perfume_id,
             on_jump_perfume=self._jump_to_perfume_by_id,
             palette=self._palette,
             parent=self,  # type: ignore[arg-type]
         )
         dlg.exec()
+        if getattr(dlg, "collection_changed", False):
+            self._reload_all()
 
     def _on_open_taste_map(self) -> None:
         from src.ranking_engine import compute_rankings  # noqa: PLC0415
         from src.ui.taste_map_dialog import TasteMapDialog  # noqa: PLC0415
+
+        def _add_to_wl(p: Perfume) -> None:
+            if p.list_type == "wishlist":
+                self.show_toast(f"„{p.display_title}” już jest na Liście Życzeń")
+                return
+            if p.id is not None:
+                self.db.copy_perfume_to_list(int(p.id), "wishlist")
+                self._reload_all()
+                self.show_toast(f"☆ Skopiowano „{p.display_title}” na Listę Życzeń")
 
         sessions = self.db.list_ranking_sessions(status="completed")
         stats, _ = compute_rankings(self._owned_cache, sessions, compute_last_delta=False)
@@ -935,6 +1003,9 @@ class MainWindowFeaturesMixin:
             shop_perfumes=self._shop_cache,
             arena_stats_by_id={st.perfume_id: st for st in stats},
             on_jump_perfume=self._jump_to_perfume_by_id,
+            on_add_wishlist=_add_to_wl,
+            on_send_to_cart=lambda ids: self._on_open_shopping_cart(initial_selected_ids=ids),
+            on_compare_pair=self._on_compare_pair_requested,
             get_setting_cb=self.db.get_setting,
             set_setting_cb=self.db.set_setting,
             settings_key=tm_key,
@@ -943,14 +1014,30 @@ class MainWindowFeaturesMixin:
         )
         dlg.exec()
 
-    def _on_open_deals_center(self) -> None:
+    def _current_active_perfume_id(self) -> int | None:
+        fn_lt = getattr(self, "_active_visible_list_type", None)
+        fn_lw = getattr(self, "_list_widget_for", None)
+        if not callable(fn_lt) or not callable(fn_lw):
+            return None
+        lt = fn_lt()
+        if not lt:
+            return None
+        cur = fn_lw(lt).current_perfume()
+        return int(cur.id) if (cur is not None and cur.id is not None) else None
+
+    def _on_open_deals_center(self, *, initial_perfume_id: int | None = None) -> None:
         from src.ui.deals_center_dialog import DealsCenterDialog  # noqa: PLC0415
 
         watched = [*self._wishlist_cache, *self._owned_cache]
+        watched_ids = {int(p.id) for p in watched if p.id is not None}
+        init_pid = initial_perfume_id if initial_perfume_id is not None else self._current_active_perfume_id()
+        if init_pid is not None and int(init_pid) not in watched_ids:
+            init_pid = None
         dlg = DealsCenterDialog(
             self.db,
             watched,
             shop_perfumes=self._shop_cache,
+            initial_perfume_id=init_pid,
             on_scan_requested=lambda items: self._start_enrich(items, perfumehub_only=True),  # type: ignore[attr-defined]
             on_jump_perfume=self._jump_to_perfume_by_id,
             on_send_to_cart=lambda ids: self._on_open_shopping_cart(initial_selected_ids=ids),
@@ -979,7 +1066,7 @@ class MainWindowFeaturesMixin:
         )
         dlg.exec()
 
-    def _on_open_decant_studio(self) -> None:
+    def _on_open_decant_studio(self, *, initial_perfume_id: int | None = None) -> None:
         from src.ui.decant_studio_dialog import DecantStudioDialog  # noqa: PLC0415
 
         def _update_remaining(pid: int, new_pct: int) -> None:
@@ -989,9 +1076,14 @@ class MainWindowFeaturesMixin:
                 self.db.update_perfume(p)
                 self._reload_all()
 
+        owned_ids = {int(p.id) for p in self._owned_cache if p.id is not None}
+        init_pid = initial_perfume_id if initial_perfume_id is not None else self._current_active_perfume_id()
+        if init_pid is not None and int(init_pid) not in owned_ids:
+            init_pid = None
         dlg = DecantStudioDialog(
             self.db,
             self._owned_cache,
+            initial_perfume_id=init_pid,
             on_perfume_remaining_changed=_update_remaining,
             on_open_labels=self._on_open_decant_labels,
             palette=self._palette,
@@ -1016,6 +1108,8 @@ class MainWindowFeaturesMixin:
             parent=self,  # type: ignore[arg-type]
         )
         dlg.exec()
+        if getattr(dlg, "notes_changed", False):
+            self._on_arena_notes_changed()  # type: ignore[attr-defined]
 
     def _on_open_pocket_companion(self) -> None:
         from src.ui.pocket_companion_dialog import PocketCompanionDialog  # noqa: PLC0415
@@ -1084,7 +1178,7 @@ class MainWindowFeaturesMixin:
                 on_action=self._on_open_deals_center,
             )
 
-    def _on_open_dupe_finder(self) -> None:
+    def _on_open_dupe_finder(self, *, initial_target_id: int | None = None) -> None:
         from src.ui.dupe_finder_dialog import DupeFinderDialog  # noqa: PLC0415
 
         all_items = [*self._owned_cache, *self._wishlist_cache, *self._shop_cache]
@@ -1101,9 +1195,10 @@ class MainWindowFeaturesMixin:
                 self.show_toast(f"☆ Skopiowano „{p.display_title}” na Listę Życzeń")
 
         cur = self._collection_list.current_perfume()
+        target_id = initial_target_id if initial_target_id is not None else (cur.id if cur is not None else None)
         dlg = DupeFinderDialog(
             all_items,
-            initial_target_id=cur.id if cur is not None else None,
+            initial_target_id=target_id,
             on_compare_pair=self._on_compare_pair_requested,
             on_jump_perfume=self._jump_to_perfume_by_id,
             on_add_wishlist=_add_to_wl,
@@ -1112,13 +1207,21 @@ class MainWindowFeaturesMixin:
         dlg.exec()
 
     def _on_open_shelf_gallery(self) -> None:
+        from src.ranking_engine import compute_rankings  # noqa: PLC0415
         from src.ui.shelf_gallery_dialog import ShelfGalleryDialog  # noqa: PLC0415
 
         if not self._owned_cache:
             self.show_toast("Kolekcja jest pusta — nie ma jeszcze czego ustawić na półce")
             return
+        sessions = self.db.list_ranking_sessions(status="completed")
+        if sessions:
+            stats, _ = compute_rankings(self._owned_cache, sessions, compute_last_delta=False)
+            arena_stats_by_id = {st.perfume_id: st for st in stats}
+        else:
+            arena_stats_by_id = {}
         dlg = ShelfGalleryDialog(
             self._owned_cache,
+            arena_stats_by_id=arena_stats_by_id,
             on_jump_perfume=self._jump_to_perfume_by_id,
             palette=self._palette,
             parent=self,  # type: ignore[arg-type]
@@ -1152,6 +1255,12 @@ class MainWindowFeaturesMixin:
             all_items,
             arena_stats_by_id={st.perfume_id: st for st in stats},
             on_jump_perfume=self._jump_to_perfume_by_id,
+            on_filter_collection=lambda term: (
+                self._switch_page(0),
+                self._collection_tab.clear_all_filters(emit_if_same_id=False),
+                self._collection_tab.search_edit.setText(term),
+                self._collection_tab.apply_filter(emit_if_same_id=False),
+            ),
             palette=self._palette,
             parent=self,  # type: ignore[arg-type]
         )
@@ -1192,15 +1301,20 @@ class MainWindowFeaturesMixin:
         )
         dlg.exec()
 
-    def _on_open_batch_tracker(self) -> None:
+    def _on_open_batch_tracker(self, *, initial_perfume_id: int | None = None) -> None:
         from src.ui.batch_tracker_dialog import BatchTrackerDialog  # noqa: PLC0415
 
         if not self._owned_cache:
             self.show_toast("Dodaj najpierw perfumy do Kolekcji, aby śledzić partie i macerację")
             return
+        owned_ids = {int(p.id) for p in self._owned_cache if p.id is not None}
+        init_pid = initial_perfume_id if initial_perfume_id is not None else self._current_active_perfume_id()
+        if init_pid is not None and int(init_pid) not in owned_ids:
+            init_pid = None
         dlg = BatchTrackerDialog(
             self.db,
             self._owned_cache,
+            initial_perfume_id=init_pid,
             on_jump_perfume=self._jump_to_perfume_by_id,
             on_open_labels=self._on_open_decant_labels,
             parent=self,  # type: ignore[arg-type]
@@ -1253,13 +1367,23 @@ class MainWindowFeaturesMixin:
 
         dlg = TabularImportDialog(self.db, parent=self)  # type: ignore[arg-type]
         if dlg.exec() and dlg.imported_count > 0:
+            new_items = [p for p in getattr(dlg, "imported_perfumes", []) if getattr(p, "id", None) is not None]
+            if new_items:
+                self._push_undo({"kind": "bulk_add", "ids": [int(p.id) for p in new_items]})  # type: ignore[attr-defined]
             self._reload_all()
             self.show_toast(f"✓ Zaimportowano {dlg.imported_count} pozycji z arkusza")
+            if getattr(dlg, "should_auto_enrich", False) and new_items:
+                self._start_enrich(new_items)  # type: ignore[attr-defined]
 
     def _on_open_health_auditor(self) -> None:
         from src.ui.health_auditor_dialog import HealthAuditorDialog  # noqa: PLC0415
 
-        dlg = HealthAuditorDialog(self.db, on_jump_perfume=self._jump_to_perfume_by_id, parent=self)  # type: ignore[arg-type]
+        dlg = HealthAuditorDialog(
+            self.db,
+            on_jump_perfume=self._jump_to_perfume_by_id,
+            on_enrich_perfumes=lambda items: self._start_enrich(items),  # type: ignore[attr-defined]
+            parent=self,  # type: ignore[arg-type]
+        )
         dlg.exec()
         if dlg.fixed_any:
             self._reload_all()

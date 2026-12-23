@@ -297,6 +297,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             haystack_cache=self._haystack_cache,
         )
         self._wishlist_tab.addEntriesToWishlist.connect(self._on_add_entries_to_wishlist)
+        self._wishlist_tab.addEntriesToOwned.connect(self._on_add_entries_to_owned)
         self._wishlist_tab.saveEntriesToShop.connect(
             lambda entries, replace, enrich, sid, name: self._on_shop_paste_offer(
                 entries, replace, enrich, sid, name, clear_dedupe_on_success=True
@@ -462,6 +463,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             get_setting_cb=self.db.get_setting,
             set_setting_cb=self.db.set_setting,
             get_profile_id_cb=lambda: self._current_profile.id,
+            get_owned_cb=lambda: self._owned_cache,
             palette=self._palette,
         )
         self._discovery_tab.addResultsRequested.connect(self._on_add_discovery_results)
@@ -480,6 +482,21 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             panel.shopOfferClicked.connect(self._jump_to_perfume_by_id)
             panel.quickWearRequested.connect(self._on_quick_log_application)
             panel.sendToArenaRequested.connect(self._on_send_perfume_to_arena)
+            panel.addToCartRequested.connect(
+                lambda p: self._on_open_shopping_cart(initial_selected_ids={int(p.id)}) if p.id is not None else None
+            )
+            panel.priceAlertRequested.connect(
+                lambda p: self._on_open_deals_center(initial_perfume_id=int(p.id)) if p.id is not None else None
+            )
+            panel.dupeFinderRequested.connect(
+                lambda p: self._on_open_dupe_finder(initial_target_id=int(p.id)) if p.id is not None else None
+            )
+            panel.decantStudioRequested.connect(
+                lambda p: self._on_open_decant_studio(initial_perfume_id=int(p.id)) if p.id is not None else None
+            )
+            panel.ledgerHistoryRequested.connect(
+                lambda p: self._on_open_ledger(initial_perfume_id=int(p.id)) if p.id is not None else None
+            )
             panel.customImageRequested.connect(self._on_custom_image_requested)
             panel.parfumoUndoSnapshot.connect(self._on_parfumo_undo_snapshot)
             panel.termFilterClicked.connect(self._on_detail_term_filter_clicked)
@@ -1396,6 +1413,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             if self._arena_stats_cache_key != ():
                 self._arena_stats_cache_key = ()
                 self._collection_tab.set_arena_stats({})
+                self._wishlist_tab.set_arena_stats({})
+                self._shop_tab.set_arena_stats({})
             return
         completed_sig = tuple(
             (s.id, s.completed_at, tuple((it.perfume_id, it.rank_place) for it in s.items))
@@ -1418,6 +1437,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         stats_map = {st.perfume_id: st for st in stats if st.sessions_count > 0}
         self._arena_stats_cache_key = cache_key
         self._collection_tab.set_arena_stats(stats_map)
+        self._wishlist_tab.set_arena_stats(stats_map)
+        self._shop_tab.set_arena_stats(stats_map)
 
     def _replace_in_cache(self, perfume: Perfume, *, invalidate_match_index: bool = True) -> None:
         target = (
@@ -1628,9 +1649,13 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         bar.setTierRequested.connect(lambda tier: self._on_batch_update(list_type, tier=tier))
         bar.setKindRequested.connect(lambda kind: self._on_batch_update(list_type, item_kind=kind))
         bar.setVolumeRequested.connect(lambda vol: self._on_batch_update(list_type, volume=vol))
+        bar.setPriceRequested.connect(lambda price: self._on_batch_update(list_type, price=price))
         bar.setRemainingPctRequested.connect(lambda pct: self._on_batch_set_remaining_pct(list_type, pct))
         bar.addTagRequested.connect(lambda tag: self._on_batch_update(list_type, add_tag=tag))
         bar.removeTagRequested.connect(lambda tag: self._on_batch_update(list_type, remove_tag=tag))
+        bar.copyNamesRequested.connect(lambda mode: self._on_batch_copy_names(list_type, mode=mode))
+        bar.addToCapsuleRequested.connect(lambda: self._on_batch_add_to_capsule(list_type))
+        bar.createPriceAlertsRequested.connect(lambda: self._on_batch_create_price_alerts(list_type))
         bar.refreshRequested.connect(lambda: self._on_batch_refresh(list_type))
         bar.compareRequested.connect(lambda: self._on_batch_compare(list_type))
         bar.sendToArenaRequested.connect(lambda: self._on_batch_send_to_arena(list_type))
@@ -1746,24 +1771,53 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             on_open_notes_timeline=self._on_open_perfume_notes_dialog,
             on_send_to_arena=self._on_send_perfume_to_arena,
             on_open_layering=self._on_open_layering if list_type == "owned" else None,
+            on_open_price_alert=(
+                (lambda p: self._on_open_deals_center(initial_perfume_id=int(p.id)) if p.id is not None else None)
+                if list_type in ("owned", "wishlist")
+                else None
+            ),
+            on_open_batch_tracker=(
+                (lambda p: self._on_open_batch_tracker(initial_perfume_id=int(p.id)) if p.id is not None else None)
+                if list_type == "owned"
+                else None
+            ),
             on_add_to_cart=(
                 (lambda p: self._on_open_shopping_cart(initial_selected_ids={int(p.id)}) if p.id is not None else None)
                 if list_type in ("wishlist", "shop")
                 else None
             ),
             on_set_remaining_pct=self._on_set_single_remaining_pct if list_type == "owned" else None,
+            on_filter_brand=lambda b: self._on_detail_term_filter_clicked(b),
+            on_open_dupe_finder=lambda p: self._on_open_dupe_finder(initial_target_id=int(p.id)) if p.id is not None else None,
+            on_open_decant_studio=(
+                (lambda p: self._on_open_decant_studio(initial_perfume_id=int(p.id)) if p.id is not None else None)
+                if list_type == "owned"
+                else None
+            ),
+            on_open_ledger_history=lambda p: self._on_open_ledger(initial_perfume_id=int(p.id)) if p.id is not None else None,
             other_profiles=self._other_profiles_cache,
         )
 
-    def _on_batch_copy_names(self, list_type: str) -> None:
+    def _on_batch_copy_names(self, list_type: str, *, mode: str = "plain") -> None:
         selected = self._selected_perfumes_for(list_type)
         if not selected:
             return
-        txt = "\n".join(p.display_title for p in selected)
+        lines: list[str] = []
+        for p in selected:
+            if mode == "details":
+                extras = " · ".join(x for x in (p.item_kind, p.volume, p.price) if x)
+                lines.append(f"{p.display_title} ({extras})" if extras else p.display_title)
+            elif mode == "links":
+                url = p.fragrantica_url or p.fragrantica_en_url or p.parfumo_url or ""
+                lines.append(f"{p.display_title} — {url}" if url else p.display_title)
+            else:
+                lines.append(p.display_title)
+        txt = "\n".join(lines)
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(txt)
-        self.show_toast(f"📋 Skopiowano {len(selected)} nazw do schowka")
+        lbl = {"details": "nazw z poj./ceną", "links": "pozycji z linkami"}.get(mode, "nazw")
+        self.show_toast(f"📋 Skopiowano {len(selected)} {lbl} do schowka")
 
     def _on_parfumo_undo_snapshot(self, perfume: Perfume, prev_state: dict[str, object], label: str) -> None:
         if perfume is None or perfume.id is None:
@@ -1883,6 +1937,18 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             self._on_shop_paste_offer(entries, False, auto_enrich)
             return
         models = [self._build_perfume_from_cleaned(entry, target_list) for entry in entries]
+        batch_tags = self._bulk_tab.default_batch_tags() if hasattr(self._bulk_tab, "default_batch_tags") else []
+        batch_tier = self._bulk_tab.default_batch_tier() if hasattr(self._bulk_tab, "default_batch_tier") else ""
+        if batch_tags or batch_tier:
+            for m in models:
+                if batch_tags:
+                    existing_cf = {t.casefold() for t in m.user_tags}
+                    for bt in batch_tags:
+                        if bt.casefold() not in existing_cf:
+                            m.user_tags.append(bt)
+                            existing_cf.add(bt.casefold())
+                if batch_tier and not m.tier:
+                    m.tier = batch_tier
         created = self.db.add_perfumes_bulk(models)
         if target_list == "owned":
             self._clear_undo_sort_state("owned")
@@ -2205,6 +2271,14 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         created = self.db.add_perfumes_bulk(models)
         self._reload_list("wishlist", keep_selected_id=created[0].id if created else None)
         self.show_toast(f"✓ Dodano {len(created)} pozycji do Listy Życzeń")
+        if auto_enrich and created:
+            self._start_enrich(created)
+
+    def _on_add_entries_to_owned(self, entries: list[CleanedPerfumeEntry], auto_enrich: bool) -> None:
+        models = [self._build_perfume_from_cleaned(entry, "owned") for entry in entries]
+        created = self.db.add_perfumes_bulk(models)
+        self._reload_list("owned", keep_selected_id=created[0].id if created else None)
+        self.show_toast(f"✓ Dodano {len(created)} pozycji do Mojej Kolekcji")
         if auto_enrich and created:
             self._start_enrich(created)
 

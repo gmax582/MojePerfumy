@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import QComboBox
 
 from src.collection_filter import normalize_search_text
 from src.models import VALID_TIERS, Perfume, effective_offer_price_per_100ml
+
+if TYPE_CHECKING:
+    from src.ranking_engine import PerfumeRatingStats
 
 _TIER_ORDER: dict[str, int] = {t: idx for idx, t in enumerate(VALID_TIERS)}
 
@@ -93,8 +97,28 @@ def sync_dynamic_combo_items(
     return was_reset
 
 
-def sort_perfumes_by_key(items: Sequence[Perfume], key: str) -> list[Perfume]:
+def sort_perfumes_by_key(
+    items: Sequence[Perfume],
+    key: str,
+    *,
+    arena_stats_by_id: Mapping[int, PerfumeRatingStats] | None = None,
+) -> list[Perfume]:
     """Wspólne sortowanie listy perfum (używane przez auto-sort oraz tymczasowe sortowanie widoku)."""
+    if key == "arena":
+        stats_map = arena_stats_by_id or {}
+
+        def _arena_key(p: Perfume) -> tuple[bool, int, float, int]:
+            st = stats_map.get(int(p.id)) if p.id is not None else None
+            if st is not None and st.sessions_count > 0:
+                return (
+                    False,
+                    st.rank_index if st.rank_index > 0 else 10**9,
+                    -st.conservative_rating,
+                    p.rank_position,
+                )
+            return (True, 10**9, 0.0, p.rank_position)
+
+        return sorted(items, key=_arena_key)
     if key == "smart":
         return sorted(
             items,

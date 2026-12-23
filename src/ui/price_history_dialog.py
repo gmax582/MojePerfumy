@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -25,8 +25,82 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.pricing import detect_price_history_outliers
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import set_plain_text_format, show_plain_message
+
+
+class _PriceSparklineWidget(QWidget):
+    """Lekki mini-wykres trendu cenowego (zł/100ml) z linią mediany, ATL i znacznikami anomalii."""
+
+    def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._palette = palette
+        self._points: list[tuple[float, bool, bool]] = []  # (per_100ml, is_atl, is_outlier)
+        self._median: float | None = None
+        self.setFixedHeight(78)
+        self.setMinimumWidth(240)
+
+    def set_series(self, points: Sequence[tuple[float, bool, bool]], median: float | None) -> None:
+        self._points = list(points)
+        self._median = median
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        painter.setBrush(QColor(self._palette.surface_alt))
+        painter.setPen(QPen(QColor(self._palette.border), 1))
+        painter.drawRoundedRect(rect, 8, 8)
+
+        if not self._points:
+            painter.setPen(QColor(self._palette.text_muted))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Brak punktów do wykresu")
+            return
+
+        vals = [v for v, _atl, _out in self._points]
+        vmin = min(vals)
+        vmax = max(vals)
+        if self._median is not None:
+            vmin = min(vmin, self._median)
+            vmax = max(vmax, self._median)
+        span = max(1e-6, vmax - vmin)
+        pad_x, pad_y = 14.0, 12.0
+        w = max(10.0, rect.width() - 2 * pad_x)
+        h = max(10.0, rect.height() - 2 * pad_y)
+
+        def _xy(idx: int, val: float) -> QPointF:
+            x = rect.left() + pad_x + (w * idx / max(1, len(self._points) - 1) if len(self._points) > 1 else w / 2.0)
+            y = rect.top() + pad_y + h * (1.0 - (val - vmin) / span) if vmax > vmin else rect.top() + pad_y + h / 2.0
+            return QPointF(x, y)
+
+        if self._median is not None:
+            my = _xy(0, self._median).y()
+            dash_pen = QPen(QColor(self._palette.text_muted), 1, Qt.PenStyle.DashLine)
+            painter.setPen(dash_pen)
+            painter.drawLine(QPointF(rect.left() + pad_x, my), QPointF(rect.right() - pad_x, my))
+
+        coords = [_xy(i, v) for i, (v, _a, _o) in enumerate(self._points)]
+        if len(coords) >= 2:
+            line_pen = QPen(QColor(self._palette.accent), 2)
+            painter.setPen(line_pen)
+            for i in range(len(coords) - 1):
+                painter.drawLine(coords[i], coords[i + 1])
+
+        for pt, (_val, is_atl, is_out) in zip(coords, self._points, strict=True):
+            if is_out:
+                painter.setBrush(QColor(self._palette.warning))
+                painter.setPen(QPen(QColor("#11151F"), 1))
+                painter.drawEllipse(pt, 4.5, 4.5)
+            elif is_atl:
+                painter.setBrush(QColor(self._palette.success))
+                painter.setPen(QPen(QColor("#11151F"), 1))
+                painter.drawEllipse(pt, 4.0, 4.0)
+            else:
+                painter.setBrush(QColor(self._palette.accent))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(pt, 2.5, 2.5)
 
 
 class _SortValueItem(QTableWidgetItem):
@@ -83,6 +157,8 @@ class PriceHistoryDialog(QDialog):
             key=lambda r: str(r.get("recorded_at") or ""),
         )
         self._visible_rows: list[dict[str, Any]] = list(self._chronological)
+        self._outlier_keys: set[int] = set()
+        self._outliers_use_ids: bool = False
         self._palette = palette
         self._copy_reset_timer = QTimer(self)
         self._copy_reset_timer.setSingleShot(True)
@@ -90,7 +166,7 @@ class PriceHistoryDialog(QDialog):
         self._copy_reset_timer.timeout.connect(lambda: self._btn_copy.setText("📋 Kopiuj tabelę"))
 
         self.setWindowTitle(f"📈 Historia cen PerfumeHub — {title}")
-        self.resize(700, 460)
+        self.resize(740, 540)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -120,6 +196,10 @@ class PriceHistoryDialog(QDialog):
         flt_row.addWidget(self._chk_pl_csv)
         root.addLayout(flt_row)
 
+        self._sparkline = _PriceSparklineWidget(palette=self._palette)
+        self._sparkline.setToolTip("Krzywa ceny/100ml · linia przerywana = mediana · zielony = ATL · pomarańczowy = anomalia")
+        root.addWidget(self._sparkline)
+
         self._table = QTableWidget(0, 5)
         self._table.setHorizontalHeaderLabels(["Data odczytu", "Najniższa cena", "Pojemność", "Cena / 100 ml", "Zmiana"])
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -139,8 +219,14 @@ class PriceHistoryDialog(QDialog):
         self._btn_csv = QPushButton("💾 Eksport CSV")
         self._btn_csv.setAutoDefault(False)
         self._btn_csv.clicked.connect(self._on_export_csv)
+        self._btn_select_outliers = QPushButton("⚠ Zaznacz anomalie (0)")
+        self._btn_select_outliers.setAutoDefault(False)
+        self._btn_select_outliers.setToolTip("Zaznacza wiersze wykryte jako anomalie statystyczne (IQR/MAD), aby łatwo je sprawdzić lub usunąć")
+        self._btn_select_outliers.clicked.connect(self._on_select_outliers)
+        self._btn_select_outliers.hide()
         btns.addWidget(self._btn_copy)
         btns.addWidget(self._btn_csv)
+        btns.addWidget(self._btn_select_outliers)
         if self._on_delete_entry is not None:
             self._btn_del = QPushButton("🗑 Usuń zaznaczone")
             self._btn_del.setProperty("variant", "danger")
@@ -188,10 +274,36 @@ class PriceHistoryDialog(QDialog):
                 summary_parts.append(f"Od początku: {sign}{diff:.2f} zł ({sign}{pct:.1f}%)")
         self._summary_lbl.setText(" · ".join(summary_parts))
 
-        rows_with_delta: list[tuple[dict[str, Any], float | None, float | None, bool]] = []
+        outliers = detect_price_history_outliers(filtered)
+        use_ids = bool(filtered) and all(isinstance(r.get("id"), int) for r in filtered)
+        self._outliers_use_ids = use_ids
+        self._outlier_keys = set(outliers.keys())
+        min_p100 = min(per100_vals) if per100_vals else None
+        if per100_vals:
+            import statistics  # noqa: PLC0415
+
+            med_val: float | None = float(statistics.median(per100_vals))
+        else:
+            med_val = None
+        spark_pts: list[tuple[float, bool, bool]] = []
+        for idx_f, r in enumerate(filtered):
+            v = float(r.get("per_100ml") or 0.0)
+            if v <= 0:
+                continue
+            okey = int(r["id"]) if use_ids else idx_f
+            spark_pts.append((v, min_p100 is not None and abs(v - min_p100) <= 0.01, okey in outliers))
+        self._sparkline.set_series(spark_pts, med_val)
+
+        if outliers:
+            self._btn_select_outliers.setText(f"⚠ Zaznacz anomalie ({len(outliers)})")
+            self._btn_select_outliers.show()
+        else:
+            self._btn_select_outliers.hide()
+
+        rows_with_delta: list[tuple[dict[str, Any], float | None, float | None, bool, str]] = []
         prev_per100: float | None = None
         prev_vol: float | None = None
-        for r in filtered:
+        for idx_f, r in enumerate(filtered):
             cur_p100 = float(r.get("per_100ml") or 0.0)
             cur_vol = float(r.get("volume_ml") or 0.0)
             vol_changed = prev_vol is not None and cur_vol > 0 and prev_vol > 0 and abs(cur_vol - prev_vol) > 0.5
@@ -201,7 +313,8 @@ class PriceHistoryDialog(QDialog):
             else:
                 delta_pln = None
                 delta_pct = None
-            rows_with_delta.append((r, delta_pln, delta_pct, vol_changed))
+            okey = int(r["id"]) if use_ids else idx_f
+            rows_with_delta.append((r, delta_pln, delta_pct, vol_changed, outliers.get(okey, "")))
             if cur_p100 > 0:
                 prev_per100 = cur_p100
             if cur_vol > 0:
@@ -209,16 +322,18 @@ class PriceHistoryDialog(QDialog):
 
         self._table.setSortingEnabled(False)
         self._table.setRowCount(len(rows_with_delta))
-        for row_idx, (r, d_pln, d_pct, vol_changed) in enumerate(reversed(rows_with_delta)):
+        for row_idx, (r, d_pln, d_pct, vol_changed, outlier_reason) in enumerate(reversed(rows_with_delta)):
             iso_dt = str(r.get("recorded_at") or "")
             date_txt = _format_recorded_at(iso_dt)
             price_pln = float(r.get("price_pln") or 0.0)
             vol_ml = float(r.get("volume_ml") or 0.0)
             per100 = float(r.get("per_100ml") or 0.0)
+            orig_idx = len(rows_with_delta) - 1 - row_idx
 
             it_dt = _SortValueItem(date_txt, iso_dt)
             if r.get("id") is not None:
                 it_dt.setData(Qt.ItemDataRole.UserRole, int(r["id"]))
+            it_dt.setData(Qt.ItemDataRole.UserRole + 1, int(r["id"]) if use_ids else orig_idx)
             self._table.setItem(row_idx, 0, it_dt)
             it_price = _SortValueItem(f"{price_pln:.2f} zł" if price_pln > 0 else "—", price_pln if price_pln > 0 else None)
             it_price.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -230,9 +345,16 @@ class PriceHistoryDialog(QDialog):
 
             it_p100 = _SortValueItem(f"{per100:.2f} zł" if per100 > 0 else "—", per100 if per100 > 0 else None)
             it_p100.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if outlier_reason:
+                it_p100.setForeground(QColor(self._palette.warning))
+                it_p100.setToolTip(outlier_reason)
             self._table.setItem(row_idx, 3, it_p100)
 
-            if vol_changed:
+            if outlier_reason:
+                it_delta = _SortValueItem("⚠ anomalia", d_pln)
+                it_delta.setForeground(QColor(self._palette.warning))
+                it_delta.setToolTip(outlier_reason)
+            elif vol_changed:
                 it_delta = _SortValueItem("inna poj.", None)
                 it_delta.setForeground(QColor(self._palette.warning))
                 it_delta.setToolTip("Zmieniła się pojemność najtańszego wariantu — pominięto porównanie procentowe")
@@ -256,6 +378,29 @@ class PriceHistoryDialog(QDialog):
         self._btn_csv.setEnabled(has_any)
         if hasattr(self, "_btn_del"):
             self._btn_del.setEnabled(has_any)
+
+    def _on_select_outliers(self) -> None:
+        if not self._outlier_keys:
+            return
+        self._table.clearSelection()
+        sm = self._table.selectionModel()
+        if sm is None:
+            return
+        from PySide6.QtCore import QItemSelectionModel  # noqa: PLC0415
+
+        selected = 0
+        for row_idx in range(self._table.rowCount()):
+            it = self._table.item(row_idx, 0)
+            if it is None:
+                continue
+            okey = it.data(Qt.ItemDataRole.UserRole + 1)
+            if isinstance(okey, int) and okey in self._outlier_keys:
+                sm.select(
+                    self._table.model().index(row_idx, 0),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                )
+                selected += 1
+        self._status_lbl.setText(f"⚠ Zaznaczono {selected} anomalii — sprawdź i ewentualnie kliknij „Usuń zaznaczone”.")
 
     def _on_delete_selected(self, *, confirm: bool = False) -> None:
         if self._on_delete_entry is None:

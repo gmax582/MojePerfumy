@@ -77,6 +77,7 @@ class SotdDialog(QDialog):
         self._palette = palette
         self._wear_summary = db.get_wear_analytics()
         self.selected_worn_id: int | None = None
+        self.selected_reminder_minutes: int = 0
         self.jump_to_perfume_id: int | None = None
         self.layering_perfume: Perfume | None = None
         self._dismissed_ids: set[int] = self._load_today_dismissed_ids()
@@ -93,6 +94,8 @@ class SotdDialog(QDialog):
 
         self._build_ui()
         self._refresh_recommendations()
+        if self._chk_auto_weather.isChecked() and self._weather_city_edit.text().strip():
+            QTimer.singleShot(0, self._on_fetch_weather_async)
 
     def done(self, result: int) -> None:
         self._tag_debounce.stop()
@@ -111,6 +114,54 @@ class SotdDialog(QDialog):
     def _dismissed_setting_key(self) -> str:
         pid = self._db.active_profile_id
         return f"sotd_dismissed_p{int(pid)}" if pid is not None else "sotd_dismissed"
+
+    def _auto_weather_setting_key(self) -> str:
+        pid = self._db.active_profile_id
+        return f"sotd_auto_weather_p{int(pid)}" if pid is not None else "sotd_auto_weather"
+
+    def _top_k_setting_key(self) -> str:
+        pid = self._db.active_profile_id
+        return f"sotd_top_k_p{int(pid)}" if pid is not None else "sotd_top_k"
+
+    def _capsule_setting_key(self) -> str:
+        pid = self._db.active_profile_id
+        return f"sotd_capsule_p{int(pid)}" if pid is not None else "sotd_capsule"
+
+    def _auto_deduct_setting_key(self) -> str:
+        pid = self._db.active_profile_id
+        return f"auto_deduct_sprays_p{int(pid)}" if pid is not None else "auto_deduct_sprays"
+
+    def _sprays_per_wear_default(self) -> int:
+        pid = self._db.active_profile_id
+        raw = self._db.get_setting(
+            f"ledger_sprays_per_wear_p{int(pid)}" if pid is not None else "ledger_sprays_per_wear", ""
+        ).strip()
+        if not raw:
+            raw = self._db.get_setting("ledger_sprays_per_wear", "4").strip()
+        try:
+            return max(1, min(30, round(float(raw.replace(",", ".")))))
+        except ValueError:
+            return 4
+
+    def _on_auto_weather_toggled(self, checked: bool) -> None:
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._auto_weather_setting_key(), "1" if checked else "0")
+
+    def _on_top_k_changed(self) -> None:
+        val = int(self._top_k_combo.currentData() or 3)
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._top_k_setting_key(), str(val))
+        self._refresh_recommendations()
+
+    def _on_capsule_pool_changed(self) -> None:
+        cid = self._capsule_combo.currentData()
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._capsule_setting_key(), str(cid) if isinstance(cid, int) else "")
+        self._refresh_recommendations()
+
+    def _on_auto_deduct_toggled(self, checked: bool) -> None:
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._auto_deduct_setting_key(), "1" if checked else "0")
 
     def _load_today_dismissed_ids(self) -> set[int]:
         import json  # noqa: PLC0415
@@ -221,13 +272,32 @@ class SotdDialog(QDialog):
         self._top_k_combo = QComboBox()
         for k in (3, 5, 10):
             self._top_k_combo.addItem(f"Top {k}", k)
-        self._top_k_combo.currentIndexChanged.connect(self._refresh_recommendations)
+        saved_k = self._db.get_setting(self._top_k_setting_key(), "3").strip()
+        if saved_k.isascii() and saved_k.isdigit():
+            k_idx = self._top_k_combo.findData(int(saved_k))
+            if k_idx >= 0:
+                self._top_k_combo.setCurrentIndex(k_idx)
+        self._top_k_combo.currentIndexChanged.connect(self._on_top_k_changed)
+
+        self._capsule_combo = QComboBox()
+        self._capsule_combo.setToolTip("Ogranicz propozycje dnia do zapisanej Kapsuły / Tacy Miesiąca lub wyjazdu")
+        self._capsule_combo.addItem("Pula: cała kolekcja", None)
+        for cap in self._db.list_capsules():
+            if cap.id is not None:
+                self._capsule_combo.addItem(f"🧳 {cap.name} ({len(cap.items)})", int(cap.id))
+        saved_cap = self._db.get_setting(self._capsule_setting_key(), "").strip()
+        if saved_cap.isascii() and saved_cap.isdigit():
+            cap_idx = self._capsule_combo.findData(int(saved_cap))
+            if cap_idx >= 0:
+                self._capsule_combo.setCurrentIndex(cap_idx)
+        self._capsule_combo.currentIndexChanged.connect(self._on_capsule_pool_changed)
 
         btn_reroll = QPushButton("🎲 Losuj")
         btn_reroll.clicked.connect(self._on_reroll_clicked)
 
         fl.addWidget(self._season_combo)
         fl.addWidget(self._time_combo)
+        fl.addWidget(self._capsule_combo)
         fl.addWidget(self._tag_edit, 1)
         fl.addWidget(self._chk_full_bottles)
         fl.addWidget(self._top_k_combo)
@@ -249,18 +319,47 @@ class SotdDialog(QDialog):
         self._btn_weather = QPushButton("🌦 Pobierz pogodę")
         self._btn_weather.setToolTip("Opcjonalnie pobiera bieżącą pogodę z Open-Meteo w tle i dostosowuje porę roku")
         self._btn_weather.clicked.connect(self._on_fetch_weather_async)
+        self._chk_auto_weather = QCheckBox("Auto")
+        self._chk_auto_weather.setToolTip("Automatycznie pobiera pogodę z Open-Meteo przy otwarciu okna SOTD (wymaga wpisanego miasta)")
+        self._chk_auto_weather.setChecked(self._db.get_setting(self._auto_weather_setting_key(), "0").strip() == "1")
+        self._chk_auto_weather.toggled.connect(self._on_auto_weather_toggled)
         self._weather_lbl = set_plain_text_format(QLabel(""))
         self._weather_lbl.setWordWrap(True)
         self._weather_lbl.setProperty("muted", True)
         w_row.addWidget(self._weather_city_edit)
         w_row.addWidget(self._btn_weather)
+        w_row.addWidget(self._chk_auto_weather)
         w_row.addWidget(self._weather_lbl, 1)
         root.addLayout(w_row)
 
+        wear_row = QHBoxLayout()
+        wear_row.setSpacing(8)
         self._wear_note_edit = QLineEdit()
         self._wear_note_edit.setClearButtonEnabled(True)
         self._wear_note_edit.setPlaceholderText("Opcjonalna notatka przy „Zakładam dziś!” (np. 3 psiknięcia, biuro)...")
-        root.addWidget(self._wear_note_edit)
+        self._sprays_spin = QSpinBox()
+        self._sprays_spin.setRange(1, 30)
+        self._sprays_spin.setValue(self._sprays_per_wear_default())
+        self._sprays_spin.setSuffix(" psik.")
+        self._sprays_spin.setToolTip("Liczba psików przy aplikacji (używana do opcjonalnego odliczania % flakonu; 10 psik. = 1 ml)")
+        self._chk_auto_deduct = QCheckBox("💧 Odejmuj z %")
+        self._chk_auto_deduct.setToolTip(
+            "Opcjonalnie: po kliknięciu „Zakładam dziś!” zmniejsza poziom flakonu (%) proporcjonalnie do wpisanych psików (tylko gdy znana jest pojemność ml)."
+        )
+        self._chk_auto_deduct.setChecked(self._db.get_setting(self._auto_deduct_setting_key(), "0").strip() == "1")
+        self._chk_auto_deduct.toggled.connect(self._on_auto_deduct_toggled)
+        self._remind_combo = QComboBox()
+        self._remind_combo.setToolTip("Opcjonalny timer kontroli projekcji / drydownu uruchamiany po kliknięciu „Zakładam dziś!”")
+        self._remind_combo.addItem("⏰ Przypomnienie: brak", 0)
+        self._remind_combo.addItem("⏰ za 30 min", 30)
+        self._remind_combo.addItem("⏰ za 1h", 60)
+        self._remind_combo.addItem("⏰ za 2h", 120)
+        self._remind_combo.addItem("⏰ za 4h", 240)
+        wear_row.addWidget(self._wear_note_edit, 1)
+        wear_row.addWidget(self._sprays_spin)
+        wear_row.addWidget(self._chk_auto_deduct)
+        wear_row.addWidget(self._remind_combo)
+        root.addLayout(wear_row)
 
         # Klikalne chipy najpopularniejszych tagów z kolekcji użytkownika
         tag_counts: Counter[str] = Counter()
@@ -330,6 +429,13 @@ class SotdDialog(QDialog):
         if hasattr(self, "_pool_status_lbl"):
             self._pool_status_lbl.setText("")
         pool = self._perfumes
+        if hasattr(self, "_capsule_combo"):
+            cap_id = self._capsule_combo.currentData()
+            if isinstance(cap_id, int):
+                cap = self._db.get_capsule(cap_id)
+                if cap is not None:
+                    allowed = {int(it.perfume_id) for it in cap.items}
+                    pool = [p for p in pool if p.id is not None and int(p.id) in allowed]
         if hasattr(self, "_chk_full_bottles") and self._chk_full_bottles.isChecked():
             pool = [p for p in pool if is_full_bottle_candidate(p)]
         excluded = set(self._dismissed_ids) | set(self._reroll_avoid_ids)
@@ -387,6 +493,7 @@ class SotdDialog(QDialog):
 
         medals = ("🥇", "🥈", "🥉")
         for idx, rec in enumerate(recs):
+            rank_badge = medals[idx] if idx < len(medals) else f"#{idx + 1}"
             p = rec.perfume
             card = QFrame()
             card.setProperty("card", "true")
@@ -409,12 +516,12 @@ class SotdDialog(QDialog):
                     f"border: 1px solid {self._palette.border_strong}; "
                     f"color: {self._palette.accent}; font-size: 18px; font-weight: 700;"
                 )
-                thumb.setText(medals[idx])
+                thumb.setText(rank_badge)
             cl.addWidget(thumb)
 
             info = QVBoxLayout()
             info.setSpacing(3)
-            title = set_plain_text_format(QLabel(f"{medals[idx]} {p.display_title}"))
+            title = set_plain_text_format(QLabel(f"{rank_badge} {p.display_title}"))
             title.setWordWrap(True)
             title.setStyleSheet("font-size: 14px; font-weight: 700; background: transparent;")
             reasons_txt = " · ".join(rec.reasons) if rec.reasons else "Dobre dopasowanie do kolekcji"
@@ -584,6 +691,25 @@ class SotdDialog(QDialog):
             show_plain_message(self, "Błąd zapisu", f"Nie udało się zapisać wpisu aplikacji:\n{exc}")
             return
         self.selected_worn_id = perfume_id
+        self.selected_reminder_minutes = int(self._remind_combo.currentData() or 0) if hasattr(self, "_remind_combo") else 0
+        self.deducted_ml_info: str = ""
+        if hasattr(self, "_chk_auto_deduct") and self._chk_auto_deduct.isChecked():
+            from src.models import parse_volume_ml  # noqa: PLC0415
+
+            p_cur = self._db.get_perfume(perfume_id)
+            if p_cur is not None:
+                vol_ml = parse_volume_ml(p_cur.volume)
+                if vol_ml and vol_ml > 0:
+                    sprays = int(self._sprays_spin.value()) if hasattr(self, "_sprays_spin") else self._sprays_per_wear_default()
+                    used_ml = sprays / 10.0
+                    cur_pct = 100.0 if p_cur.remaining_pct is None else float(p_cur.remaining_pct)
+                    cur_ml = (cur_pct / 100.0) * float(vol_ml)
+                    new_ml = max(0.0, cur_ml - used_ml)
+                    new_pct = max(0, min(100, round((new_ml / float(vol_ml)) * 100.0)))
+                    p_cur.remaining_pct = new_pct
+                    with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+                        self._db.update_perfume(p_cur)
+                        self.deducted_ml_info = f"−{used_ml:.1f} ml → {new_pct}%"
         self.accept()
 
     def _on_jump_to(self, perfume_id: int) -> None:

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.batch_tracker import evaluate_batch_health
+from src.batch_tracker import decode_batch_code_hint, evaluate_batch_health
 from src.collection_filter import normalize_search_text, parse_search_query
 from src.database import PerfumeDatabase
 from src.db_batches_mixin import BatchRecord, MacerationLog
@@ -66,6 +66,7 @@ class BatchTrackerDialog(QDialog):
         *,
         on_jump_perfume: Callable[[int], None] | None = None,
         on_open_labels: Callable[[], None] | None = None,
+        initial_perfume_id: int | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -76,6 +77,7 @@ class BatchTrackerDialog(QDialog):
         self._by_id = {int(p.id): p for p in self._owned if p.id is not None}
         self._on_jump_perfume = on_jump_perfume
         self._on_open_labels = on_open_labels
+        self._initial_perfume_id = int(initial_perfume_id) if initial_perfume_id is not None else None
         self._editing_batch_id: int | None = None
         self._editing_log_id: int | None = None
         self._undo_stack: list[tuple[str, object]] = []
@@ -83,6 +85,17 @@ class BatchTrackerDialog(QDialog):
         self._last_shown: list[tuple[BatchRecord, str, object]] = []
         self._build_ui()
         self._refresh()
+        if self._initial_perfume_id is not None:
+            idx_p = self._perf_combo.findData(self._initial_perfume_id)
+            if idx_p >= 0:
+                self._perf_combo.setCurrentIndex(idx_p)
+            for row_idx in range(self._table.rowCount()):
+                it = self._table.item(row_idx, 0)
+                bid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+                b = self._batches_by_id.get(int(bid)) if isinstance(bid, int) else None
+                if b is not None and b.perfume_id == self._initial_perfume_id:
+                    self._table.selectRow(row_idx)
+                    break
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -103,6 +116,11 @@ class BatchTrackerDialog(QDialog):
         self._populate_perf_combo()
         self._code_edit = QLineEdit()
         self._code_edit.setPlaceholderText("Batch (np. 3A01)")
+        self._btn_decode_batch = QPushButton("🔎 Rozszyfruj datę")
+        self._btn_decode_batch.setToolTip(
+            "Offline'owy pomocnik dla kodów partii L'Oréal, LVMH, Puig/Coty, Estée Lauder oraz jawnych dat ISO"
+        )
+        self._btn_decode_batch.clicked.connect(self._on_decode_batch_clicked)
         self._status_combo = QComboBox()
         for k, lbl in _STATUS_LABELS.items():
             self._status_combo.addItem(lbl, k)
@@ -115,6 +133,7 @@ class BatchTrackerDialog(QDialog):
         add_row.addWidget(self._perf_search)
         add_row.addWidget(self._perf_combo, 1)
         add_row.addWidget(self._code_edit)
+        add_row.addWidget(self._btn_decode_batch)
         add_row.addWidget(self._status_combo)
         add_row.addWidget(self._btn_cancel_edit)
         add_row.addWidget(self._btn_save_batch)
@@ -385,6 +404,27 @@ class BatchTrackerDialog(QDialog):
     def _on_add_batch(self) -> None:
         self._editing_batch_id = None
         self._on_submit_batch()
+
+    def _on_decode_batch_clicked(self) -> None:
+        code = self._code_edit.text().strip()
+        if not code:
+            self._status_lbl.setText("Wpisz najpierw kod partii (np. 3A01, 22X301, A43, 2024-05).")
+            return
+        pid = self._perf_combo.currentData()
+        p = self._by_id.get(int(pid)) if isinstance(pid, int) else None
+        brand = p.brand if p is not None else ""
+        rel_year = p.release_year if p is not None else ""
+        hint = decode_batch_code_hint(code, brand, release_year=rel_year)
+        if hint is None:
+            self._status_lbl.setText(f"Nie rozpoznano formatu kodu „{code}” — ustaw datę produkcji ręcznie.")
+            return
+        qd = QDate(hint.produced_date.year, hint.produced_date.month, hint.produced_date.day)
+        self._chk_prod.setChecked(True)
+        self._prod_date.setDate(qd)
+        note_sfx = f" · {hint.note}" if hint.note else ""
+        self._status_lbl.setText(
+            f"🔎 {hint.manufacturer} ({hint.confidence}): {hint.produced_date.isoformat()} [{hint.pattern_label}]{note_sfx}"
+        )
 
     def _selected_batch_id(self) -> int | None:
         row = self._table.currentRow()

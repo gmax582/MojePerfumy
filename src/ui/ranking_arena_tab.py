@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -40,7 +42,7 @@ from src.ranking_engine import (
 from src.ui.arena_dialogs import _PickPerfumeDialog, _SessionPlanDialog
 from src.ui.arena_slot_card import SLOT_CODES as _SLOT_CODES
 from src.ui.arena_slot_card import ArenaSlotCard as _ArenaSlotCard
-from src.ui.filter_options import SEASON_FILTER_OPTIONS, populate_combo_options
+from src.ui.filter_options import SEASON_FILTER_OPTIONS, populate_combo_options, sync_dynamic_combo_items
 from src.ui.ranking_arena_views_mixin import RankingArenaViewsMixin
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import (
@@ -235,6 +237,23 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                 self._kind_combo.addItem(k, k)
         self._kind_combo.currentIndexChanged.connect(self._on_pool_filter_changed)
 
+        self._tag_combo = QComboBox()
+        self._tag_combo.addItem("Tag: wszystkie", "")
+        self._tag_combo.currentIndexChanged.connect(self._on_pool_filter_changed)
+
+        self._tier_combo = QComboBox()
+        self._tier_combo.addItem("Tier: wszystkie", "")
+        for t_code in ("S", "A", "B", "C", "D"):
+            self._tier_combo.addItem(f"Tier {t_code}", t_code)
+        self._tier_combo.addItem("Bez Tieru", "__none__")
+        self._tier_combo.currentIndexChanged.connect(self._on_pool_filter_changed)
+
+        self._pool_search_edit = QLineEdit()
+        self._pool_search_edit.setClearButtonEnabled(True)
+        self._pool_search_edit.setPlaceholderText("🔎 Pula: marka / nuta (-wyklucz)")
+        self._pool_search_edit.setMaximumWidth(210)
+        self._pool_search_edit.textChanged.connect(self._on_pool_filter_changed)
+
         self._cooldown_combo = QComboBox()
         self._cooldown_combo.setToolTip(
             "Minimalna liczba innych sesji odpoczynku zanim ten sam zapach wróci do testu (chroni przed powtórkami pod rząd)"
@@ -253,9 +272,15 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             self._pool_combo,
             self._season_combo,
             self._kind_combo,
+            self._tag_combo,
             self._cooldown_combo,
         ):
             install_no_wheel_without_focus(combo)
+
+        self._chk_skip_empty = QCheckBox("Pomiń puste (0%)")
+        self._chk_skip_empty.setChecked(True)
+        self._chk_skip_empty.setToolTip("Pomija w puli posiadane flakony i odlewki z poziomem pozostałego płynu 0%")
+        self._chk_skip_empty.toggled.connect(self._on_pool_filter_changed)
 
         self._chk_match_vibe = QCheckBox("Zbliżony klimat (akordy)")
         self._chk_match_vibe.setToolTip("Preferuje dobieranie zapachów o podobnych akordach w ramach jednej czwórki")
@@ -266,9 +291,13 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._chk_blind.toggled.connect(self._on_blind_toggled)
 
         row2.addWidget(self._pool_combo)
+        row2.addWidget(self._tier_combo)
         row2.addWidget(self._season_combo)
         row2.addWidget(self._kind_combo)
+        row2.addWidget(self._tag_combo)
+        row2.addWidget(self._pool_search_edit)
         row2.addWidget(self._cooldown_combo)
+        row2.addWidget(self._chk_skip_empty)
         row2.addWidget(self._chk_match_vibe)
         row2.addWidget(self._chk_blind)
         row2.addStretch()
@@ -400,7 +429,15 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
 
         self._btn_submit = QPushButton("✅ Zatwierdź wynik i przelicz ranking")
         self._btn_submit.setProperty("variant", "primary")
+        self._btn_submit.setToolTip("Zatwierdza bieżącą rundę i przelicza ranking Bradley-Terry [Ctrl+Enter]")
         self._btn_submit.clicked.connect(self._submit_completed_session)
+
+        self._submit_shortcut = QShortcut(QKeySequence("Ctrl+Return"), page)
+        self._submit_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._submit_shortcut.activated.connect(self._submit_completed_session)
+        self._submit_shortcut_enter = QShortcut(QKeySequence("Ctrl+Enter"), page)
+        self._submit_shortcut_enter.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._submit_shortcut_enter.activated.connect(self._submit_completed_session)
 
         note_row.addWidget(self._session_note_edit, 1)
         note_row.addWidget(self._btn_save_active)
@@ -495,6 +532,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                     if idx >= 0:
                         combo.setCurrentIndex(idx)
             for chk, key in (
+                (self._chk_skip_empty, "skip_empty"),
                 (self._chk_match_vibe, "match_vibe"),
                 (self._chk_log_start, "log_start"),
                 (self._chk_sync_card_notes, "sync_card_notes"),
@@ -502,6 +540,12 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             ):
                 if isinstance(data.get(key), bool):
                     chk.setChecked(data[key])
+            self._pending_tag_pref = str(data.get("tag") or "")
+            if self._pending_tag_pref:
+                idx_t = self._tag_combo.findData(self._pending_tag_pref)
+                if idx_t >= 0:
+                    self._tag_combo.setCurrentIndex(idx_t)
+                    self._pending_tag_pref = ""
         except (ValueError, TypeError):
             pass
         finally:
@@ -520,6 +564,8 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             "cooldown": self._cooldown_combo.currentData(),
             "season": self._season_combo.currentData(),
             "kind": self._kind_combo.currentData(),
+            "tag": self._tag_combo.currentData() if hasattr(self, "_tag_combo") else "",
+            "skip_empty": self._chk_skip_empty.isChecked() if hasattr(self, "_chk_skip_empty") else True,
             "match_vibe": self._chk_match_vibe.isChecked(),
             "log_start": self._chk_log_start.isChecked(),
             "sync_card_notes": self._chk_sync_card_notes.isChecked(),
@@ -583,8 +629,20 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
 
         season_f = str(self._season_combo.currentData() or "")
         kind_f = str(self._kind_combo.currentData() or "")
-        if season_f or kind_f:
-            return filter_perfumes(base, season_f=season_f, kind_f=kind_f)
+        tag_f = str(self._tag_combo.currentData() or "") if hasattr(self, "_tag_combo") else ""
+        tier_f = str(self._tier_combo.currentData() or "") if hasattr(self, "_tier_combo") else ""
+        query_f = self._pool_search_edit.text().strip() if hasattr(self, "_pool_search_edit") else ""
+        if season_f or kind_f or tag_f or tier_f or query_f:
+            base = filter_perfumes(
+                base,
+                query=query_f,
+                tier_f=tier_f,
+                season_f=season_f,
+                kind_f=kind_f,
+                tag_f=tag_f,
+            )
+        if hasattr(self, "_chk_skip_empty") and self._chk_skip_empty.isChecked():
+            base = [p for p in base if not (p.list_type == "owned" and p.remaining_pct == 0)]
         return base
 
     def _all_perfumes_map(self) -> dict[int, Perfume]:
@@ -596,6 +654,10 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             parts.append(self._season_combo.currentText())
         if self._kind_combo.currentData():
             parts.append(self._kind_combo.currentText())
+        if hasattr(self, "_tag_combo") and self._tag_combo.currentData():
+            parts.append(self._tag_combo.currentText())
+        if hasattr(self, "_chk_skip_empty") and self._chk_skip_empty.isChecked():
+            parts.append("bez 0%")
         return " · ".join(parts)
 
     def refresh(self) -> None:
@@ -606,6 +668,17 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._excluded_ids = self._db.get_ranking_excluded_ids()
 
         all_perfumes = self._get_perfumes(None)
+        if hasattr(self, "_tag_combo"):
+            all_tags = [t for p in all_perfumes for t in (p.user_tags or [])]
+            sync_dynamic_combo_items(self._tag_combo, all_tags, all_label="Tag: wszystkie", item_prefix="🏷 ")
+            pending_tag = getattr(self, "_pending_tag_pref", "")
+            if pending_tag:
+                idx_pt = self._tag_combo.findData(pending_tag)
+                if idx_pt >= 0:
+                    self._tag_combo.blockSignals(True)
+                    self._tag_combo.setCurrentIndex(idx_pt)
+                    self._tag_combo.blockSignals(False)
+                self._pending_tag_pref = ""
         by_id = {int(p.id): p for p in all_perfumes if p.id is not None}
         pool = self._pool_perfumes()
         # Ranking liczymy dla całej aktywnej puli (uwzględniając też perfumy z historii, jeśli były testowane)

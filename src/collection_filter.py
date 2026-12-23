@@ -204,6 +204,8 @@ def filter_perfumes(
     for p in perfumes:
         if status_f == "not_in_arena" and arena_tested_ids is not None and p.id is not None and int(p.id) in arena_tested_ids:
             continue
+        if status_f == "in_arena" and arena_tested_ids is not None and (p.id is None or int(p.id) not in arena_tested_ids):
+            continue
         if status_f == "unworn_30d" and recent_worn_ids is not None and p.id is not None and int(p.id) in recent_worn_ids:
             continue
         # Najpierw tanie filtry metadanych, aby nie budować haystacka dla odrzuconych rekordów

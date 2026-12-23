@@ -52,6 +52,8 @@ class TabularImportDialog(QDialog):
         self._combos: list[QComboBox] = []
         self.imported_count = 0
         self.updated_count = 0
+        self.imported_perfumes: list[object] = []
+        self.should_auto_enrich = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -125,11 +127,14 @@ class TabularImportDialog(QDialog):
         root.addWidget(self._status_lbl)
 
         btns = QHBoxLayout()
+        self._chk_auto_enrich = QCheckBox("🌐 Pobierz automatycznie dane z sieci dla nowych pozycji")
+        self._chk_auto_enrich.setChecked(False)
         self._btn_import = QPushButton("✓ Importuj pozycje")
         self._btn_import.setProperty("variant", "primary")
         self._btn_import.setEnabled(False)
         self._btn_import.clicked.connect(lambda: self._on_import(show_summary=True))
         btns.addWidget(self._btn_import)
+        btns.addWidget(self._chk_auto_enrich)
         btns.addStretch()
         btn_close = QPushButton("Zamknij")
         btn_close.clicked.connect(self.reject)
@@ -312,6 +317,7 @@ class TabularImportDialog(QDialog):
                 skipped += 1
                 continue
             created = self._db.add_perfume(p)
+            self.imported_perfumes.append(created)
             if created.id is not None:
                 by_id[int(created.id)] = created
                 idx.add(created.display_title, [created.display_title, created.official_name], perfume_id=int(created.id))
@@ -322,6 +328,7 @@ class TabularImportDialog(QDialog):
 
         self.imported_count = added + updated
         self.updated_count = updated
+        self.should_auto_enrich = bool(self._chk_auto_enrich.isChecked()) if hasattr(self, "_chk_auto_enrich") else False
         empty_note = f" · Pominięto bez nazwy: {skipped_empty}" if skipped_empty else ""
         msg = f"✓ Dodano: {added} · Uzupełniono: {updated} · Pominięto duplikatów: {skipped}{empty_note}"
         self._status_lbl.setText(msg)

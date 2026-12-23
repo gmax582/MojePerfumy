@@ -719,11 +719,12 @@ Obsługuje podgląd przed naprawą, **`🔧 Napraw zaznaczone`**, **`Napraw wszy
 | **`F5`** | Zaznaczony perfum | Odśwież dane z sieci |
 | **`Ctrl+Shift+P`** | Cała aplikacja | Otwórz menedżer profili domowników |
 | **`Ctrl+Shift+V`** | Cała aplikacja | Wklej dane Parfumo ze schowka |
-| **`Ctrl+Enter`** | Notatki w panelu | Zapisz wpis do Dziennika |
+| **`Ctrl+Enter`** | Notatki w panelu / Arena Testów | Zapisz wpis do Dziennika / zatwierdź rundę Areny |
 | **`F2` / `Ctrl+E`** | Dziennik noszenia | Edytuj zaznaczony wpis |
 | **`1–4` / `Spacja` / `Enter`** | Trener Nosa | Odpowiedź w quizie / następna podpowiedź / odsłoń lub dalej |
 | **`Shift+Enter`** | Wynik w `Ctrl+K` | Natychmiast zaloguj dzisiejsze noszenie (dla Kolekcji) |
-| **`Alt+M`** | Przeglądarka (Parfumo) | Wyślij otwartą stronę Parfumo do MojePerfumy |
+| **`Alt+Enter`** | Wynik w `Ctrl+K` | Przypnij w Arenie Testów (Kolekcja / Życzenia) lub dodaj do Koszyka (Sklep) |
+| **`Alt+M`** | Przeglądarka (Parfumo / Fragrantica) | Wyślij otwartą stronę zapachu do MojePerfumy |
 
 ### Składnia wyszukiwania (`Ctrl+F` i `Ctrl+K`)
 
@@ -796,10 +797,9 @@ Obsługuje podgląd przed naprawą, **`🔧 Napraw zaznaczone`**, **`Napraw wszy
 
 **Uczciwa lista obecnych ograniczeń:**
 - **PIN nie szyfruje** pliku `.db` na dysku (chroni wyłącznie UI).
-- **Dziennik noszenia** eksportuje `.md` i `.csv` (bez `.json`).
-- **Batch Tracker** nie zawiera automatycznego dekodera kodów partii marek — datę produkcji/otwarcia wpisujesz ręcznie.
-- **Historia cen** nie wykrywa outlierów automatycznie statystycznie — błędne odczyty usuwasz ręcznie (`🗑 Usuń zaznaczone` + `↩ Cofnij`).
-- **`moje_perfumy_fragrantica.user.js`** nie definiuje skrótu klawiszowego (skrót `Alt+M` ma skrypt Parfumo).
+- **Dekoder kodów partii (Batch Tracker)** działa w 100% offline na popularnych schematach (L'Oréal, LVMH, Puig/Coty/Interparfums, Estée Lauder oraz jawne daty ISO/ROK) — przy rzadkich niszowych markach lub cyklach 10-letnich warto ręcznie potwierdzić dekadę.
+- **Detektor anomalii w Historii Cen** wymaga co najmniej `4` odczytów w spójnej grupie pojemności i jedynie zaznacza outliery (IQR/MAD + odchylenie `≥ 35%` od mediany) do świadomego usunięcia (`🗑 Usuń zaznaczone` + `↩ Cofnij`).
+- **Auto-pogoda w SOTD** jest domyślnie wyłączona (zasada *offline-first*); po zaznaczeniu `Auto` i wpisaniu miasta pobiera Open-Meteo w tle przy otwarciu okna.
 
 ---
 
@@ -811,7 +811,7 @@ Obsługuje podgląd przed naprawą, **`🔧 Napraw zaznaczone`**, **`Napraw wszy
 - W trybie ręcznym upewnij się, że nie trwa jednocześnie sesja wsadowa Auto-Sync (wówczas ręczny zapis zwraca `HTTP 403`).
 
 **Fragrantica lub Parfumo zwracają `403`, `429` lub stronę CAPTCHA.**
-- Uruchom **Auto-Sync w przeglądarce** (skrypt Tampermonkey czyta stronę już po jej wyrenderowaniu w normalnej karcie) albo na Parfumo użyj `Alt+M` / `Ctrl+Shift+V`.
+- Uruchom **Auto-Sync w przeglądarce** (skrypt Tampermonkey czyta stronę już po jej wyrenderowaniu w normalnej karcie) albo na Parfumo i Fragrantica użyj `Alt+M` (lub `Ctrl+Shift+V` dla Parfumo).
 - Jeśli po zmianie sieci/VPN nadal widać przerwę cooldownu, otwórz **`Logi i diagnostyka → 🔓 Resetuj blokady sieci`**.
 
 **Gdzie są moje dane i jak przenieść aplikację na drugi komputer?**
@@ -835,7 +835,7 @@ MojePerfumy/
 ├── pyproject.toml               # Metadane, konfiguracja ruff i pytest
 ├── scripts/
 │   ├── moje_perfumy_parfumo.user.js      # Userscript Parfumo (v2.2.0, Alt+M)
-│   ├── moje_perfumy_fragrantica.user.js  # Userscript Fragrantica (v1.0.1)
+│   ├── moje_perfumy_fragrantica.user.js  # Userscript Fragrantica (v1.0.1, Alt+M)
 │   ├── shared/bridge_common.js           # Wspólny blok JS synchronizowany do obu skryptów
 │   └── sync_userscripts.py               # Synchronizacja i kontrola (--check)
 ├── src/
@@ -884,3 +884,20 @@ python scripts/sync_userscripts.py --check
 - **Bezpieczne eksporty i importy:** CSV/XLSX chronią przed **Formula Injection** (prefiksowanie apostrofem w CSV oraz `data_type="s"` + `quotePrefix=True` w XLSX, plus sanitacja znaków XML i limit `32 767` zn.); import JSON ma limit `25 MB` / `25 000` rekordów; eksport HTML ucieka osadzony JSON bez zewnętrznych CDN.
 - **Integralność bazy:** atomowy zapis plików (`tmp + os.replace`), dzienne kopie SQLite (`7` ostatnich), rygorystyczna walidacja przed przywracaniem (`mode=ro`, blokada triggerów/widoków/virtual tables, `PRAGMA quick_check`, staging `:memory:`, `foreign_key_check`, `9` reguł międzyprofilowych) oraz kopie `.pre_restore_*.bak` (`5` ostatnich) z rollbackiem przy błędzie.
 - **PIN:** `PBKDF2-HMAC-SHA256` (`200 000` iteracji, 16-bajtowa sól, wykładniczy backoff do `30 s`). PIN zabezpiecza UI, ale **nie szyfruje** pliku `.db`.
+
+---
+
+## 14. Pakiet ulepszeń Quality of Life (v21)
+
+- **Doradca Dnia (`SOTD`)**: naprawione wyświetlanie `Top 5` / `Top 10`, pamięć wyboru `Top K`, wybór puli z zapisanej **Kapsuły / Tacy Miesiąca**, przypomnienie `⏰ za 30 min`.
+- **Opcjonalne odliczanie zużycia płynu (`psiki → %`)**: domyślnie wyłączone (`OFF`), dostępne w `SOTD`, `Dzienniku noszenia` i szybkim logowaniu (przelicznik `10 psik. = 1 ml`).
+- **Symetria zakładek Listy Życzeń i Sklepów**: odznaki oraz filtrowanie/sortowanie po **Arenie Testów** na Liście Życzeń; filtr `Tier S–D`, sortowanie po Tierze/Mojej ocenie/Arenie oraz limit **`≤ Cena całkowita (zł)`** w Sklepach.
+- **Inspektor i menu PPM**: klikalna **Marka** i **Perfumiarz (Nos)** filtrujące listę (`Shift+klik` wyklucza) + 1-klikowe przejścia do **Zamienników DNA**, **Straganu** i **Księgi Transakcji**.
+- **Pasek akcji zbiorczych (`BatchActionBar`)**: hurtowa edycja **Ceny (`zł`)** z `Ctrl+Z`, przycisk **`📋 Kopiuj ▾`** (*Czyste nazwy / Poj.+cena / Linki*), zbiorcze dodawanie do **Kapsuły** i **Alertów cenowych**.
+- **Arena Testów i Odkrywca**: filtr tekstowy/marki (`-wyklucz`) i Tieru dla puli pojedynków + różnica **`Δ vs Kolekcja #`** w rankingu; w Odkrywcy kolumna offline **`DNA %`**, status **`[Sklep]`** oraz *Porównaj z najbliższym w Kolekcji*.
+- **Filtr sklepowy, Koszyk i Optymalizator**: kolumna **`zł/100ml`** i przycisk *Dodaj do Kolekcji* w Filtrze sklepowym; menu PPM w Koszyku (*Podmień na tańszą ofertę*, *Porównaj z podobnym w Kolekcji*) i dwukierunkowy mostek z Optymalizatorem Multi-Shop.
+- **Księga Transakcji**: przycisk **`📬 Odbierz paczkę`** (status `completed`, przeniesienie z Listy Życzeń do Kolekcji `100%` z ceną/pojemnością i rejestracja kodu `batch`) oraz filtrowanie `initial_perfume_id`.
+- **Stragan i Importy**: wielokrotne zaznaczanie rezerwacji, generator **`🧾 Podsumowania PM`** z pamięcią kosztu wysyłki; domyślne **Tagi i Tier** dla partii w *Wklej i Dodaj* oraz `Ctrl+Z` + auto-wzbogacanie online w imporcie CSV/TSV/XLSX.
+- **Garderoba Kapsułowa i `.ics`**: zmiana kolejności rotacji (`↑` / `↓`), *Porównaj (2–4)* i bezpośredni eksport kapsuły do `.ics`.
+- **Katalog HTML, LAN Companion, `Ctrl+K` i Analityka**: wyszukiwanie wielowyrazowe z `-wyklucz` (bez diakrytyków) i sortowanie na telefonie; ostatnio używane komendy, `Ctrl+C`, `Ctrl+D` i dynamiczne podpowiedzi w `Ctrl+K`; *Filtruj Kolekcję* / *Kopiuj dossier (MD)* w Atlasie Nut oraz **`🧪 Stragan`** na kartach Declutter.
+

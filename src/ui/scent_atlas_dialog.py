@@ -132,6 +132,7 @@ class ScentAtlasDialog(QDialog):
         *,
         arena_stats_by_id: dict[int, PerfumeRatingStats] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
+        on_filter_collection: Callable[[str], None] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -140,6 +141,8 @@ class ScentAtlasDialog(QDialog):
         self.resize(860, 580)
         self._index = ScentAtlasIndex(perfumes, arena_stats_by_id=arena_stats_by_id)
         self._on_jump = on_jump_perfume
+        self._on_filter_collection = on_filter_collection
+        self._current_dossier: object | None = None
         self._palette = palette
         self._term_limit: int | None = 80
         self._build_ui()
@@ -203,7 +206,16 @@ class ScentAtlasDialog(QDialog):
         self._btn_jump = QPushButton("👁 Pokaż zapach")
         self._btn_jump.setEnabled(False)
         self._btn_jump.clicked.connect(self._on_jump_selected)
+        self._btn_filter_coll = QPushButton("🔎 Filtruj Kolekcję")
+        self._btn_filter_coll.setEnabled(False)
+        self._btn_filter_coll.setToolTip("Przechodzi do Mojej Kolekcji i filtruje listę po wybranym pojęciu")
+        self._btn_filter_coll.clicked.connect(self._on_filter_collection_clicked)
+        self._btn_copy_md = QPushButton("📋 Kopiuj dossier (MD)")
+        self._btn_copy_md.setEnabled(False)
+        self._btn_copy_md.clicked.connect(self._on_copy_dossier_md)
         btns.addWidget(self._btn_jump)
+        btns.addWidget(self._btn_filter_coll)
+        btns.addWidget(self._btn_copy_md)
         btns.addStretch()
         btn_close = QPushButton("Zamknij")
         btn_close.clicked.connect(self.accept)
@@ -264,8 +276,17 @@ class ScentAtlasDialog(QDialog):
         if not isinstance(data, tuple):
             return
         dossier = self._index.get_dossier(data[0], data[1])
+        self._current_dossier = dossier
         if dossier is None:
+            if hasattr(self, "_btn_filter_coll"):
+                self._btn_filter_coll.setEnabled(False)
+            if hasattr(self, "_btn_copy_md"):
+                self._btn_copy_md.setEnabled(False)
             return
+        if hasattr(self, "_btn_filter_coll"):
+            self._btn_filter_coll.setEnabled(self._on_filter_collection is not None)
+        if hasattr(self, "_btn_copy_md"):
+            self._btn_copy_md.setEnabled(True)
         from src.text_utils import pl_plural  # noqa: PLC0415
 
         sc_txt = f" · śr. ocena: {dossier.avg_score:.2f}/10" if dossier.avg_score is not None else ""
@@ -284,6 +305,37 @@ class ScentAtlasDialog(QDialog):
         it = self._perfumes_list.currentItem()
         pid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
         self._btn_jump.setEnabled(self._on_jump is not None and isinstance(pid, int))
+
+    def _on_filter_collection_clicked(self) -> None:
+        if self._current_dossier is None or self._on_filter_collection is None:
+            return
+        lbl = str(getattr(self._current_dossier, "label", "") or "").strip()
+        if lbl:
+            self._on_filter_collection(lbl)
+            self.accept()
+
+    def _on_copy_dossier_md(self) -> None:
+        from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
+
+        d = self._current_dossier
+        if d is None:
+            return
+        lbl = getattr(d, "label", "")
+        perfs = getattr(d, "perfumes", [])
+        comps = getattr(d, "companions", [])[:8]
+        lines = [f"## {lbl} ({len(perfs)} zapachów)"]
+        if getattr(d, "avg_score", None) is not None:
+            lines.append(f"Średnia ocena: {d.avg_score:.2f}/10")
+        if comps:
+            lines.append("Najczęściej współwystępuje z: " + ", ".join(f"{c[0]} ({c[1]})" for c in comps))
+        lines.append("")
+        lines.extend(f"- {p.display_title}" + (f" (Tier {p.tier})" if p.tier else "") for p in perfs)
+        copy_text_with_button_feedback(
+            self._btn_copy_md,
+            "\n".join(lines),
+            feedback_text="✓ Skopiowano!",
+            reset_text="📋 Kopiuj dossier (MD)",
+        )
 
     def _on_jump_selected(self) -> None:
         it = self._perfumes_list.currentItem()

@@ -35,7 +35,7 @@ from src.db_transactions_mixin import LedgerTransaction
 from src.ledger_analytics import DEFAULT_SPRAYS_PER_WEAR, compute_ledger_summary
 from src.models import Perfume, Shop, parse_price_pln, parse_volume_ml
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import set_plain_text_format, show_plain_message
+from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format, show_plain_message
 
 _TX_TYPE_LABELS = {
     "buy": "🛒 Zakup",
@@ -82,6 +82,7 @@ class LedgerDialog(QDialog):
         shops: Sequence[Shop] = (),
         *,
         wishlist_perfumes: Sequence[Perfume] = (),
+        initial_perfume_id: int | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
@@ -95,6 +96,7 @@ class LedgerDialog(QDialog):
         self._shops = list(shops)
         self._on_jump_perfume = on_jump_perfume
         self._palette = palette
+        self.collection_changed: bool = False
         self._editing_tx_id: int | None = None
         self._editing_tx_orig: LedgerTransaction | None = None
         self._temp_perf_idx: int | None = None
@@ -107,6 +109,9 @@ class LedgerDialog(QDialog):
         self._visible_txs: list[LedgerTransaction] = []
         self._visible_cpw_rows: list[object] = []
         self._build_ui()
+        if initial_perfume_id is not None and int(initial_perfume_id) in self._perfumes_by_id:
+            target_p = self._perfumes_by_id[int(initial_perfume_id)]
+            self._flt_search.setText(target_p.display_title)
         self._refresh()
 
     def _build_ui(self) -> None:
@@ -260,6 +265,7 @@ class LedgerDialog(QDialog):
         self._tx_table.setSortingEnabled(True)
         self._tx_table.verticalHeader().setVisible(False)
         self._tx_table.itemDoubleClicked.connect(lambda _it: self._on_edit_selected())
+        self._tx_table.itemSelectionChanged.connect(self._update_tx_batch_button)
         hh = self._tx_table.horizontalHeader()
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
@@ -276,6 +282,19 @@ class LedgerDialog(QDialog):
         btn_set_status.clicked.connect(self._on_apply_status)
         btn_mark_done = QPushButton("✓ Zakończona")
         btn_mark_done.clicked.connect(self._on_mark_completed)
+        btn_receive = QPushButton("📬 Odbierz paczkę")
+        btn_receive.setProperty("variant", "primary")
+        btn_receive.setToolTip(
+            "Oznacza zaznaczone transakcje „W drodze” jako Zakończone, przenosi powiązane zapachy z Życzeń do Kolekcji (100%, cena/pojemność) "
+            "i opcjonalnie rejestruje kod partii (batch) w Maceracji."
+        )
+        btn_receive.clicked.connect(self._on_receive_package)
+        self._btn_add_batch_from_tx = QPushButton("🧴 Dodaj batch do Maceracji")
+        self._btn_add_batch_from_tx.setToolTip(
+            "Zakłada kartę partii w Dzienniku Maceracji z kodu partii i daty zaznaczonej transakcji"
+        )
+        self._btn_add_batch_from_tx.setEnabled(False)
+        self._btn_add_batch_from_tx.clicked.connect(self._on_add_batch_from_tx)
         btn_jump_tx = QPushButton("👁 Pokaż zapach")
         btn_jump_tx.setEnabled(self._on_jump_perfume is not None)
         btn_jump_tx.clicked.connect(self._on_jump_from_tx)
@@ -289,6 +308,8 @@ class LedgerDialog(QDialog):
         act_row.addWidget(self._status_apply_combo)
         act_row.addWidget(btn_set_status)
         act_row.addWidget(btn_mark_done)
+        act_row.addWidget(btn_receive)
+        act_row.addWidget(self._btn_add_batch_from_tx)
         act_row.addWidget(btn_jump_tx)
         act_row.addWidget(btn_del)
         act_row.addWidget(self._btn_undo_del)
@@ -343,6 +364,10 @@ class LedgerDialog(QDialog):
         btns = QHBoxLayout()
         self._status_lbl = set_plain_text_format(QLabel(""))
         self._status_lbl.setProperty("muted", True)
+        self._btn_copy_md = QPushButton("📋 Kopiuj raport (MD)")
+        self._btn_copy_md.setToolTip("Kopiuje podsumowanie KPI i aktualnie otwartą tabelę jako Markdown")
+        self._btn_copy_md.clicked.connect(self._on_copy_markdown_report)
+        btns.addWidget(self._btn_copy_md)
         btns.addWidget(self._status_lbl, 1)
         btn_close = QPushButton("Zamknij")
         btn_close.clicked.connect(self.accept)
@@ -577,6 +602,80 @@ class LedgerDialog(QDialog):
         self._status_lbl.setText(f"↩ Przywrócono {len(batch)} wpis(ów)")
         self._refresh()
 
+    def _update_tx_batch_button(self) -> None:
+        if not hasattr(self, "_btn_add_batch_from_tx"):
+            return
+        tx = self._selected_tx()
+        owned_ids = {int(p.id) for p in self._owned if p.id is not None}
+        enabled = (
+            tx is not None
+            and tx.perfume_id is not None
+            and int(tx.perfume_id) in owned_ids
+            and bool((tx.batch_code or "").strip())
+        )
+        self._btn_add_batch_from_tx.setEnabled(enabled)
+
+    def _on_add_batch_from_tx(self) -> None:
+        from src.db_batches_mixin import BatchRecord  # noqa: PLC0415
+
+        tx = self._selected_tx()
+        if tx is None or tx.perfume_id is None:
+            return
+        code = (tx.batch_code or "").strip()
+        if not code:
+            self._status_lbl.setText("⚠ Zaznaczona transakcja nie zawiera kodu partii.")
+            return
+        pid = int(tx.perfume_id)
+        owned_ids = {int(p.id) for p in self._owned if p.id is not None}
+        if pid not in owned_ids:
+            self._status_lbl.setText("⚠ Przenieś najpierw ten zapach do Kolekcji, aby śledzić partię.")
+            return
+        existing = self._db.list_batch_records(perfume_id=pid)
+        if any(b.batch_code.strip().casefold() == code.casefold() for b in existing):
+            self._status_lbl.setText(f"ℹ Partia „{code}” istnieje już w Dzienniku Maceracji dla tego zapachu.")
+            return
+        note = tx.tracking_note.strip() or f"Dodano z Księgi ({tx.tx_date})"
+        self._db.add_batch_record(
+            BatchRecord(
+                perfume_id=pid,
+                batch_code=code,
+                opened_date=tx.tx_date or "",
+                status="resting",
+                notes=note,
+            )
+        )
+        self._status_lbl.setText(f"✓ Dodano batch „{code}” do Dziennika Maceracji ({tx.perfume_name_snapshot}).")
+
+    def _build_markdown_report(self) -> str:
+        def _md(txt: str) -> str:
+            return txt.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+
+        lines = ["# Księga Transakcji — Raport", "", f"**KPI:** {self._kpi_lbl.text()}"]
+        if hasattr(self, "_kpi_filtered_lbl") and self._kpi_filtered_lbl.isVisible() and self._kpi_filtered_lbl.text().strip():
+            lines.append(f"**Filtr:** {self._kpi_filtered_lbl.text()}")
+        lines.append("")
+        tbl = self._tx_table if self._tabs.currentIndex() == 0 else self._cpw_table
+        sec_title = "Transakcje i paczki" if self._tabs.currentIndex() == 0 else "Cost-Per-Wear i zużycie"
+        lines.append(f"## {sec_title}")
+        cols = tbl.columnCount()
+        hdrs = [_md(tbl.horizontalHeaderItem(c).text() if tbl.horizontalHeaderItem(c) is not None else "") for c in range(cols)]
+        lines.append("| " + " | ".join(hdrs) + " |")
+        lines.append("| " + " | ".join("---" for _ in range(cols)) + " |")
+        for r in range(tbl.rowCount()):
+            vals = [_md(tbl.item(r, c).text() if tbl.item(r, c) is not None else "") for c in range(cols)]
+            lines.append("| " + " | ".join(vals) + " |")
+        return "\n".join(lines)
+
+    def _on_copy_markdown_report(self) -> None:
+        txt = self._build_markdown_report()
+        copy_text_with_button_feedback(
+            self._btn_copy_md,
+            txt,
+            feedback_text="✓ Skopiowano MD",
+            reset_text="📋 Kopiuj raport (MD)",
+        )
+        self._status_lbl.setText("📋 Skopiowano raport Markdown z Księgi Transakcji.")
+
     def _on_jump_from_tx(self) -> None:
         tx = self._selected_tx()
         if tx is not None and tx.perfume_id is not None and self._on_jump_perfume is not None:
@@ -592,6 +691,80 @@ class LedgerDialog(QDialog):
         if isinstance(pid, int):
             self._on_jump_perfume(pid)
             self.accept()
+
+    def _on_receive_package(self) -> None:
+        from datetime import UTC, datetime  # noqa: PLC0415
+
+        from PySide6.QtWidgets import QInputDialog  # noqa: PLC0415
+
+        from src.db_batches_mixin import BatchRecord  # noqa: PLC0415
+
+        sel = self._selected_txs()
+        if not sel:
+            self._status_lbl.setText("Zaznacz najpierw transakcję w statusie „W drodze”.")
+            return
+        received = 0
+        moved_wl = 0
+        batches_added = 0
+        today_iso = datetime.now(tz=UTC).astimezone().date().isoformat()
+        for tx in sel:
+            if tx.id is None:
+                continue
+            tx.status = "completed"
+            note = (tx.tracking_note or "").strip()
+            if f"Odebrano {today_iso}" not in note:
+                tx.tracking_note = f"{note} · Odebrano {today_iso}".strip(" ·")
+            self._db.update_transaction(int(tx.id), tx)
+            received += 1
+            if tx.perfume_id is not None:
+                perf = self._db.get_perfume(int(tx.perfume_id))
+                if perf is not None:
+                    changed_p = False
+                    if perf.list_type == "wishlist":
+                        self._db.move_to_list(int(perf.id), "owned")  # type: ignore[arg-type]
+                        perf.list_type = "owned"
+                        moved_wl += 1
+                        self.collection_changed = True
+                        if perf.remaining_pct is None:
+                            perf.remaining_pct = 100
+                            changed_p = True
+                    if not perf.price and tx.amount_pln > 0:
+                        perf.price = f"{tx.amount_pln:.2f} zł"
+                        changed_p = True
+                    if not perf.volume and tx.volume_ml and tx.volume_ml > 0:
+                        perf.volume = f"{tx.volume_ml:g}ml"
+                        changed_p = True
+                    if changed_p:
+                        self._db.update_perfume(perf)
+                        self.collection_changed = True
+                    if tx.tx_type == "buy" and not tx.batch_code and len(sel) == 1:
+                        bc, ok = QInputDialog.getText(
+                            self,
+                            "Kod partii (opcjonalnie)",
+                            f"Wpisz kod batch z pudełka dla „{perf.display_title}” (lub zostaw puste):",
+                        )
+                        if ok and bc.strip():
+                            tx.batch_code = bc.strip()
+                            self._db.update_transaction(int(tx.id), tx)
+                    if tx.batch_code and perf.id is not None:
+                        existing = self._db.list_batch_records(perfume_id=int(perf.id))
+                        if not any(b.batch_code.casefold() == tx.batch_code.casefold() for b in existing):
+                            self._db.add_batch_record(
+                                BatchRecord(
+                                    perfume_id=int(perf.id),
+                                    batch_code=tx.batch_code,
+                                    opened_date=today_iso,
+                                    notes=f"Odebrano z Księgi ({tx.tx_date})",
+                                )
+                            )
+                            batches_added += 1
+        self._refresh()
+        parts = [f"📬 Odebrano {received} poz."]
+        if moved_wl:
+            parts.append(f"przeniesiono {moved_wl} do Kolekcji")
+        if batches_added:
+            parts.append(f"dodano {batches_added} batch")
+        self._status_lbl.setText(" · ".join(parts))
 
     @staticmethod
     def _plain_label(label: str) -> str:

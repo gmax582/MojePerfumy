@@ -277,6 +277,7 @@ class CollectionTab(QWidget):
         self.status_filter.addItem("🏷 Bez ceny", "no_price")
         self.status_filter.addItem("🖼 Brak zdjęcia", "no_image")
         self.status_filter.addItem("🧪 Tylko odlewki i próbki", "samples_decants")
+        self.status_filter.addItem("⚔️ Przetestowane w Arenie", "in_arena")
         self.status_filter.addItem("⚔️ Nieprzetestowane w Arenie", "not_in_arena")
         self.status_filter.addItem("🕰️ Nienoszone > 30 dni", "unworn_30d")
         self.status_filter.setMinimumWidth(170)
@@ -559,7 +560,7 @@ class CollectionTab(QWidget):
             self._set_combo_by_data(combo, val)
             combo.blockSignals(False)
 
-        clean_sort = sort_key if (sort_key and sort_key != "arena") else ""
+        clean_sort = sort_key or ""
         self._view_sort_key = clean_sort
         self._sort_combo.blockSignals(True)
         self._set_combo_by_data(self._sort_combo, clean_sort)
@@ -634,7 +635,7 @@ class CollectionTab(QWidget):
 
         arena_ids = (
             self._arena_tested_ids_provider()
-            if status_f == "not_in_arena" and callable(self._arena_tested_ids_provider)
+            if status_f in ("not_in_arena", "in_arena") and callable(self._arena_tested_ids_provider)
             else None
         )
         worn_ids = (
@@ -660,8 +661,12 @@ class CollectionTab(QWidget):
             if is_filtered
             else list(self._all_owned)
         )
-        if is_filtered and self._view_sort_key and self._view_sort_key != "arena":
-            filtered = sort_perfumes_by_key(filtered, self._view_sort_key)
+        if is_filtered and self._view_sort_key:
+            filtered = sort_perfumes_by_key(
+                filtered,
+                self._view_sort_key,
+                arena_stats_by_id=getattr(self.collection_list, "_arena_stats_by_id", None),
+            )
 
         if is_filtered:
             self.collection_list.set_empty_state(
@@ -681,7 +686,7 @@ class CollectionTab(QWidget):
         self._sort_combo.setEnabled(True)
         arena_idx = self._sort_combo.findData("arena")
         if arena_idx >= 0 and (m := self._sort_combo.model()) is not None and (it := m.item(arena_idx)) is not None:
-            it.setEnabled(not is_filtered)
+            it.setEnabled(True)
         self._sort_combo.setToolTip(
             "Tymczasowo sortuje przefiltrowany widok bez zmiany zapisanego rankingu"
             if is_filtered
@@ -722,7 +727,7 @@ class CollectionTab(QWidget):
             "kind": str(self.kind_filter.currentData() or ""),
             "status": str(self.status_filter.currentData() or ""),
             "tag": str(self.tag_filter.currentData() or ""),
-            "sort_key": self._view_sort_key if self._view_sort_key != "arena" else "",
+            "sort_key": self._view_sort_key,
         }
 
     def _is_preset_active(self, cfg: dict[str, str]) -> bool:

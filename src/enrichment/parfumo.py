@@ -283,9 +283,15 @@ _FEM_LABELS_RX = r"Feminine|Feminin|Damskie|Damski|Kobiety"
 _MOD_LABELS_RX = r"Modern|Nowoczesne|Nowoczesny|Współczesne|Współczesny"
 _CLASSIC_LABELS_RX = r"Classic|Klassisch|Klasyczne|Klasyczny"
 _ALL_STYLE_LABELS = f"(?:{_MASC_LABELS_RX}|{_FEM_LABELS_RX}|{_MOD_LABELS_RX}|{_CLASSIC_LABELS_RX})"
-_NEXT_STYLE_LABEL_RE = re.compile(rf"(?i)^[\s|•·,;/–—-]+{_ALL_STYLE_LABELS}(?!\s*:?\s*\d{{1,3}}\s*%)")
+_NEXT_STYLE_LABEL_RE = re.compile(
+    rf"(?i)^[\s|•·,;/–—-]+{_ALL_STYLE_LABELS}(?![A-Za-zÀ-ž])(?!\s*:?\s*\d{{1,3}}\s*%)"
+)
 _PREV_STYLE_LABEL_RE = re.compile(rf"(?i)(?:^|[\s|•·,;(])(?:{_ALL_STYLE_LABELS})(?:[ \t]*:[ \t]*|\s+)$")
+# Dowolne słowo tuż przed procentem - nieużywane; zamiast tego sprawdzamy parę "etykieta procent" w tej samej linii tuż za wartością
+_AFTER_LABEL_PAIR_RE = re.compile(rf"(?i)^[ \t|]+(?:{_ALL_STYLE_LABELS})[ \t:]+\d{{1,3}}\s*%")
 _STYLE_PAT_CACHE: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {}
+# Procent po innej etykiecie (np. "Fall 38% 38%" - wykres Parfumo dubluje wartosci w SVG) nalezy do tamtej etykiety
+_PREV_STYLE_VALUE_RE = re.compile(r"(?i)[^\W\d_]{2,}[ \t:]*\d{1,3}\s*%[\s|]*$")
 
 
 def _get_style_patterns(labels_regex: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
@@ -309,6 +315,7 @@ def _extract_pct_for_labels(text: str, labels_regex: str) -> float | None:
     m_after = None
     after_val: float | None = None
     after_has_colon = False
+    after_pair = False
     for cand in re_after.finditer(text):
         tail = text[cand.end() : cand.end() + 48]
         if _NEXT_STYLE_LABEL_RE.match(tail):
@@ -318,6 +325,7 @@ def _extract_pct_for_labels(text: str, labels_regex: str) -> float | None:
             m_after = cand
             after_val = v
             after_has_colon = ":" in cand.group(0)
+            after_pair = bool(_AFTER_LABEL_PAIR_RE.match(tail))
             break
 
     m_before = None
@@ -329,7 +337,7 @@ def _extract_pct_for_labels(text: str, labels_regex: str) -> float | None:
         if 0.0 <= v <= 100.0:
             head_start = max(0, cand.start() - 32)
             head = text[head_start : cand.start() + (1 if cand.group(0)[:1].isspace() else 0)]
-            belongs_prev = bool(_PREV_STYLE_LABEL_RE.search(head))
+            belongs_prev = bool(_PREV_STYLE_LABEL_RE.search(head)) or bool(_PREV_STYLE_VALUE_RE.search(head))
             if belongs_prev:
                 if fallback_before is None:
                     fallback_before = (cand, v, True)
@@ -345,7 +353,7 @@ def _extract_pct_for_labels(text: str, labels_regex: str) -> float | None:
         # Gdy obie formy nakładają się na tę samą etykietę (np. „85% Maskulin 15% ...” lub „Classic 20% Modern 80%”),
         # rozstrzygnij wg dwukropka oraz tego, czy procent przed etykietą należał już do poprzedniej etykiety.
         if m_before.end() >= m_after.start():
-            if after_has_colon or before_belongs_to_prev:
+            if after_has_colon or before_belongs_to_prev or after_pair:
                 return after_val
             return before_val
         return before_val if m_before.start() < m_after.start() and not before_belongs_to_prev else after_val

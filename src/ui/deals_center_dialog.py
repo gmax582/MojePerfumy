@@ -70,6 +70,7 @@ class DealsCenterDialog(QDialog):
         on_scan_requested: Callable[[list[Perfume]], None] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
         on_send_to_cart: Callable[[set[int]], None] | None = None,
+        initial_perfume_id: int | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -79,6 +80,7 @@ class DealsCenterDialog(QDialog):
         self._watched = list(watched_perfumes)
         self._watched_by_id = {int(p.id): p for p in self._watched if p.id is not None}
         self._shop_perfumes = list(shop_perfumes)
+        self._initial_perfume_id = int(initial_perfume_id) if initial_perfume_id is not None else None
         self._on_scan = on_scan_requested
         self._on_jump = on_jump_perfume
         self._on_send_to_cart = on_send_to_cart
@@ -89,6 +91,42 @@ class DealsCenterDialog(QDialog):
         self._temp_alert_idx: int | None = None
         self._build_ui()
         self._refresh(mark_triggered=True)
+        if self._initial_perfume_id is not None:
+            self._apply_initial_perfume(self._initial_perfume_id)
+
+    def _apply_initial_perfume(self, pid: int) -> None:
+        existing = next((a for a in self._all_alerts if int(a.perfume_id) == pid), None)
+        if existing is not None:
+            self._clear_temp_alert_combo_item()
+            if self._perf_combo.findData(pid) < 0 and self._perf_search.text():
+                self._perf_search.clear()
+            idx = self._perf_combo.findData(pid)
+            if idx < 0:
+                self._temp_alert_idx = self._perf_combo.count()
+                p = self._watched_by_id.get(pid)
+                lbl = p.display_title if p is not None else f"[archiwum] ID {pid}"
+                self._perf_combo.addItem(lbl, pid)
+                idx = self._temp_alert_idx
+            self._perf_combo.setCurrentIndex(idx)
+            self._perf_combo.setEnabled(False)
+            self._perf_search.setEnabled(False)
+            self._editing_alert_pid = pid
+            self._btn_save_alert.setText("💾 Aktualizuj alert")
+            self._btn_cancel_alert_edit.show()
+            self._target_spin.setValue(float(existing.target_per_100ml or 0.0))
+            self._drop_spin.setValue(max(1.0, float(existing.min_drop_pct)))
+            return
+        idx = self._perf_combo.findData(pid)
+        if idx >= 0:
+            self._perf_combo.setCurrentIndex(idx)
+            p = self._watched_by_id.get(pid)
+            if p is not None:
+                ph_rate = p.metrics.perfumehub_per_100ml
+                if ph_rate is not None and ph_rate > 0:
+                    tip = f"Wybrano: {p.display_title} · aktualna cena PerfumeHub: {ph_rate:.2f} zł/100ml"
+                    self._perf_combo.setToolTip(tip)
+                    if hasattr(self, "_summary_lbl"):
+                        self._summary_lbl.setText(f"{self._summary_lbl.text()}  |  {tip}")
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)

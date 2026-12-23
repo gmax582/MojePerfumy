@@ -43,6 +43,7 @@ class CalendarExportDialog(QDialog):
         capsules: Sequence[FragranceCapsule] = (),
         notes: Sequence[PerfumeNoteEntry] = (),
         weather_map: Mapping[int, object] | None = None,
+        initial_capsule_id: int | None = None,
         get_setting_cb: Callable[[str, str], str] | None = None,
         set_setting_cb: Callable[[str, str], None] | None = None,
         settings_key: str = "calendar_export_prefs",
@@ -65,6 +66,10 @@ class CalendarExportDialog(QDialog):
         self._last_saved_path: Path | None = None
         self._build_ui()
         self._load_prefs()
+        if initial_capsule_id is not None:
+            idx_c = self._src_combo.findData(("capsule", int(initial_capsule_id)))
+            if idx_c >= 0:
+                self._src_combo.setCurrentIndex(idx_c)
         self._sync_mode_controls()
         self._refresh_preview()
 

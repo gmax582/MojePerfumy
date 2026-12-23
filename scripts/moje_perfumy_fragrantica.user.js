@@ -601,6 +601,7 @@
         btn.id = "mp-fragrantica-manual-btn";
         btn.type = "button";
         btn.textContent = "🌸 Wyślij do MojePerfumy";
+        btn.title = "Wyślij kartę zapachu do MojePerfumy (Alt+M)";
         Object.assign(btn.style, {
             position: "fixed",
             bottom: "18px",
@@ -617,14 +618,15 @@
             cursor: "pointer",
             boxShadow: "0 8px 22px rgba(0,0,0,0.35)",
         });
-        btn.addEventListener("click", async () => {
+        async function triggerManualSend() {
+            if (btn.disabled) return;
             if (!looksLikeValidFragranticaPerfumePage()) {
                 btn.textContent = "⚠ Brak danych zapachu";
                 btn.title = "Strona nie wygląda na kompletną kartę zapachu Fragrantica.";
                 btn.style.background = "#F87171";
                 setTimeout(() => {
                     btn.textContent = "🌸 Wyślij do MojePerfumy";
-                    btn.title = "";
+                    btn.title = "Wyślij kartę zapachu do MojePerfumy (Alt+M)";
                     btn.style.background = "#C89D54";
                 }, 3200);
                 return;
@@ -641,7 +643,7 @@
                     mp_token: "",
                 });
                 btn.textContent = "✓ Wysłano do MojePerfumy";
-                btn.title = "";
+                btn.title = "Wyślij kartę zapachu do MojePerfumy (Alt+M)";
                 btn.style.background = "#4ADE80";
             } catch (err) {
                 const msg = String((err && err.message) || "Błąd połączenia");
@@ -656,6 +658,20 @@
                     btn.style.background = "#C89D54";
                 }, resetMs);
             }
+        }
+        btn.addEventListener("click", triggerManualSend);
+        document.addEventListener("keydown", (ev) => {
+            if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+            if (String(ev.key || "").toLowerCase() !== "m") return;
+            const target = ev.target;
+            if (
+                target &&
+                (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+            ) {
+                return;
+            }
+            ev.preventDefault();
+            triggerManualSend();
         });
         document.body.appendChild(btn);
     }

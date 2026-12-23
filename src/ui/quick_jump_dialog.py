@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QKeyEvent
@@ -19,9 +20,12 @@ from PySide6.QtWidgets import (
 from src.collection_filter import _compile_exclude_patterns, normalize_search_text
 from src.models import LIST_TYPE_LABELS, Perfume
 
+if TYPE_CHECKING:
+    from src.ranking_engine import PerfumeRatingStats
+
 _MAX_PERFUME_RESULTS = 100
 _DEFAULT_HINT = (
-    "↑↓ Nawigacja · Enter = Otwórz · Shift+Enter = 🧴 Noszenie · > = komendy · @mam / @wl / @sklep"
+    "↑↓ Nawigacja · Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔ Arena / 🛒 Koszyk · > = komendy · @mam / @wl / @sklep"
 )
 _FEATURED_CMD_KEYS = frozenset(
     {
@@ -85,6 +89,8 @@ class QuickJumpDialog(QDialog):
         perfumes: Sequence[Perfume],
         *,
         recent_perfume_ids: Sequence[int] = (),
+        recent_cmd_keys: Sequence[str] = (),
+        arena_stats_by_id: Mapping[int, PerfumeRatingStats] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -92,7 +98,9 @@ class QuickJumpDialog(QDialog):
         self.resize(620, 480)
         self._perfumes = list(perfumes)
         self._recent_rank = {int(pid): idx for idx, pid in enumerate(recent_perfume_ids)}
-        self.selected_action: tuple[str, object] | None = None  # ("perfume", Perfume) | ("cmd", str)
+        self._recent_cmd_keys = [str(k) for k in recent_cmd_keys if k]
+        self._arena_stats = arena_stats_by_id or {}
+        self.selected_action: tuple[str, object] | None = None  # ("perfume", Perfume) | ("cmd", str) | ("wear_today"|"send_arena"|"add_cart", Perfume)
 
         self._cmd_entries: list[tuple[str, str, str]] = [
             (cmd_key, label, normalize_search_text(f"{label} {keywords}"))
@@ -109,6 +117,12 @@ class QuickJumpDialog(QDialog):
             meta_bits = [b for b in (p.volume, p.item_kind) if b]
             if p.user_rating > 0:
                 meta_bits.append(f"★{p.user_rating:.1f}")
+            st = self._arena_stats.get(int(p.id)) if p.id is not None else None
+            if st is not None and st.sessions_count > 0:
+                meta_bits.append(f"⚔{st.display_score}")
+            if p.list_type == "owned" and p.remaining_pct is not None:
+                pct = int(p.remaining_pct)
+                meta_bits.append("🫙0%" if pct == 0 else f"💧{pct}%")
             meta_txt = f" ({' · '.join(meta_bits)})" if meta_bits else ""
             label = f"🧴 {p.display_title}{tier_txt}{meta_txt}  —  {scope}"
             title_norm = normalize_search_text(p.display_title)
@@ -165,6 +179,29 @@ class QuickJumpDialog(QDialog):
         self.search_edit.setFocus()
 
     def _restore_hint(self) -> None:
+        cur = self.list_widget.currentItem() if hasattr(self, "list_widget") else None
+        data = cur.data(Qt.ItemDataRole.UserRole) if cur is not None else None
+        if isinstance(data, tuple) and len(data) == 2:
+            if data[0] == "cmd":
+                self._hint_lbl.setText("↑↓ Nawigacja · Enter = Uruchom polecenie · > = tylko komendy · @mam / @wl / @sklep")
+                return
+            if data[0] == "perfume":
+                lt = getattr(data[1], "list_type", "owned")
+                if lt == "owned":
+                    self._hint_lbl.setText(
+                        "Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔ Arena · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj nazwę"
+                    )
+                    return
+                if lt == "wishlist":
+                    self._hint_lbl.setText(
+                        "Enter = Otwórz · Alt+Enter = ⚔ Arena · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj nazwę"
+                    )
+                    return
+                if lt == "shop":
+                    self._hint_lbl.setText(
+                        "Enter = Otwórz · Alt+Enter = 🛒 Koszyk · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj nazwę"
+                    )
+                    return
         self._hint_lbl.setText(_DEFAULT_HINT)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
@@ -190,6 +227,54 @@ class QuickJumpDialog(QDialog):
                         return True
                     self._hint_lbl.setText("ℹ Wybierz perfum z Mojej Kolekcji, aby zalogować noszenie.")
                     return True
+            if (
+                event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            ):
+                cur = self.list_widget.currentItem()
+                if cur is not None:
+                    data = cur.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(data, tuple) and len(data) == 2 and data[0] == "perfume":
+                        target_p = data[1]
+                        lt = getattr(target_p, "list_type", "owned")
+                        if lt in ("owned", "wishlist"):
+                            self.selected_action = ("send_arena", target_p)
+                            self.accept()
+                            return True
+                        if lt == "shop":
+                            self.selected_action = ("add_cart", target_p)
+                            self.accept()
+                            return True
+                    self._hint_lbl.setText("ℹ Wybierz perfum, aby wysłać go do Areny lub Koszyka.")
+                    return True
+            if (
+                event.key() == Qt.Key.Key_C
+                and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                and not (obj is self.search_edit and self.search_edit.hasSelectedText())
+            ):
+                cur = self.list_widget.currentItem()
+                if cur is not None:
+                    data = cur.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(data, tuple) and len(data) == 2 and data[0] == "perfume":
+                        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+                        target_p = data[1]
+                        cb = QApplication.clipboard()
+                        if cb is not None:
+                            cb.setText(target_p.display_title)
+                        self._hint_lbl.setText(f"📋 Skopiowano do schowka: {target_p.display_title}")
+                        return True
+            if (
+                event.key() == Qt.Key.Key_D
+                and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            ):
+                cur = self.list_widget.currentItem()
+                if cur is not None:
+                    data = cur.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(data, tuple) and len(data) == 2 and data[0] == "perfume":
+                        self.selected_action = ("dupe_finder", data[1])
+                        self.accept()
+                        return True
             if obj is self.search_edit and event.key() in (
                 Qt.Key.Key_Up,
                 Qt.Key.Key_Down,
@@ -276,6 +361,13 @@ class QuickJumpDialog(QDialog):
         elif scope_filter:
             overflow = _add_perfumes()
         elif not inc_tokens and not exc_tokens:
+            if self._recent_cmd_keys:
+                cmd_map = dict(matched_cmds)
+                for rck in self._recent_cmd_keys[:5]:
+                    if rck in cmd_map:
+                        it = QListWidgetItem(f"⏱ {cmd_map[rck]}")
+                        it.setData(Qt.ItemDataRole.UserRole, ("cmd", rck))
+                        self.list_widget.addItem(it)
             recent_only = [t for t in ranked_perfumes if t[0] == 0]
             shown_recent = recent_only[:8]
             shown_recent_ids = {t[3].id for t in shown_recent if t[3].id is not None}
