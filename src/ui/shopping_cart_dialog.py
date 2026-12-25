@@ -23,11 +23,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.collection_filter import normalize_search_text, parse_search_query
 from src.models import Perfume, Shop
 from src.order_optimizer import _shipping_for
 from src.shopping_cart import CartLine, CartSummary, auto_fill_cart_for_budget, build_cart_summary, format_order_text
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format, show_plain_message
+from src.ui.widgets import copy_text_with_button_feedback, escape_qt_mnemonic, set_plain_text_format, show_plain_message
 
 
 class ShoppingCartDialog(QDialog):
@@ -43,6 +44,10 @@ class ShoppingCartDialog(QDialog):
         initial_extra_cost_pln: float = 0.0,
         initial_book_ledger: bool = False,
         initial_ledger_status: str = "completed",
+        initial_allow_ph_fallback: bool = True,
+        initial_qty_map: dict[int, int] | None = None,
+        initial_price_overrides: dict[int, float] | None = None,
+        avg_longevity_hours: dict[int, float] | None = None,
         owned_perfumes: Sequence[Perfume] = (),
         all_shop_perfumes: Sequence[Perfume] = (),
         shops: Sequence[Shop] = (),
@@ -51,13 +56,26 @@ class ShoppingCartDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("🛒 Planer zakupów i koszyk budżetowy")
-        self.resize(880, 620)
+        self.resize(920, 640)
         self._candidates = list(candidates)
         self._owned = list(owned_perfumes)
         self._all_shop = list(all_shop_perfumes)
+        self._avg_longevity_hours = dict(avg_longevity_hours or {})
         self._shops_by_id = {int(s.id): s for s in shops if s.id is not None}
         self._palette = palette
         self._selected_ids: set[int] = set(initial_selected_ids or ())
+        self._qty_map: dict[int, int] = {
+            int(k): max(1, min(20, int(v)))
+            for k, v in (initial_qty_map or {}).items()
+            if isinstance(k, (int, str)) and str(k).lstrip("-").isdigit()
+        }
+        self._price_overrides: dict[int, float] = {
+            int(k): round(float(v), 2)
+            for k, v in (initial_price_overrides or {}).items()
+            if isinstance(k, (int, str)) and str(k).lstrip("-").isdigit() and float(v) > 0
+        }
+        self._prev_selection_snapshot: set[int] | None = None
+        self._initial_allow_ph_fallback = bool(initial_allow_ph_fallback)
         self._initial_budget = max(0.0, float(initial_budget_pln))
         self._initial_priority = initial_priority
         self._initial_extra_cost = max(0.0, float(initial_extra_cost_pln))
@@ -68,13 +86,8 @@ class ShoppingCartDialog(QDialog):
         self.purchased_perfumes: list[Perfume] = []
         self._updating_table = False
         self._visible_candidates: list[Perfume] = list(self._candidates)
-        # Prekomputuj CartLine (ceny + alerty podobieństwa i tańszego sklepu) raz przy otwarciu okna
-        pre_summary = build_cart_summary(
-            self._candidates,
-            owned_perfumes=self._owned,
-            all_shop_perfumes=self._all_shop,
-        )
-        self._line_by_obj: dict[int, CartLine] = {id(ln.perfume): ln for ln in pre_summary.lines}
+        self._line_by_obj: dict[int, CartLine] = {}
+        self._rebuild_cart_lines(allow_ph_fallback=self._initial_allow_ph_fallback)
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(120)
@@ -129,14 +142,15 @@ class ShoppingCartDialog(QDialog):
         cl.addWidget(self._extra_cost_spin)
 
         if self._shops_by_id:
-            btn_calc_ship = QPushButton("🚚 Wylicz wysyłkę")
-            btn_calc_ship.setToolTip("Wylicza łączny koszt wysyłki ze sklepów dla zaznaczonych pozycji (z progami darmowej dostawy)")
-            btn_calc_ship.clicked.connect(self._on_auto_calc_shipping)
-            cl.addWidget(btn_calc_ship)
+            self._btn_calc_ship = QPushButton("🚚 Wylicz wysyłkę")
+            self._btn_calc_ship.setToolTip("Wylicza łączny koszt wysyłki ze sklepów dla zaznaczonych pozycji (z progami darmowej dostawy)")
+            self._btn_calc_ship.clicked.connect(self._on_auto_calc_shipping)
+            cl.addWidget(self._btn_calc_ship)
 
         btn_auto = QPushButton("✨ Dobierz pod budżet")
         btn_auto.setProperty("variant", "primary")
         btn_auto.clicked.connect(self._on_auto_fill)
+        self._btn_auto_fill = btn_auto
         cl.addWidget(btn_auto)
 
         btn_clear = QPushButton("Wyczyść zaznaczenie")
@@ -148,6 +162,11 @@ class ShoppingCartDialog(QDialog):
         self._btn_clear_visible.clicked.connect(self._on_clear_visible_selection)
         self._btn_clear_visible.hide()
         cl.addWidget(self._btn_clear_visible)
+        self._btn_undo_sel = QPushButton("↩ Cofnij")
+        self._btn_undo_sel.setToolTip("Cofa ostatni auto-dobór lub wyczyszczenie zaznaczenia (Ctrl+Z)")
+        self._btn_undo_sel.clicked.connect(self._on_undo_selection)
+        self._btn_undo_sel.hide()
+        cl.addWidget(self._btn_undo_sel)
         cl.addStretch()
         root.addWidget(ctrl_card)
 
@@ -168,10 +187,15 @@ class ShoppingCartDialog(QDialog):
         self._search_edit.textChanged.connect(lambda _t: self._search_timer.start())
         flt_row.addWidget(self._source_combo)
         flt_row.addWidget(self._search_edit, 1)
+        self._chk_ph_fallback = QCheckBox("Uwzględnij szac. ceny PH")
+        self._chk_ph_fallback.setChecked(self._initial_allow_ph_fallback)
+        self._chk_ph_fallback.setToolTip("Gdy oferta nie ma własnej ceny, używa szacunkowej ceny z PerfumeHub.pl")
+        self._chk_ph_fallback.toggled.connect(self._on_ph_fallback_toggled)
+        flt_row.addWidget(self._chk_ph_fallback)
         root.addLayout(flt_row)
 
-        self._table = QTableWidget(0, 9)
-        self._table.setHorizontalHeaderLabels(["✓", "Perfum", "Sklep / Lista", "Forma", "Pojemność", "Cena", "zł/100ml", "Tier / Ocena", "Alerty"])
+        self._table = QTableWidget(0, 10)
+        self._table.setHorizontalHeaderLabels(["✓", "Perfum", "Sklep / Lista", "Forma", "Pojemność", "Cena", "zł/100ml", "Tier / Ocena", "Alerty", "Szt."])
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -182,6 +206,7 @@ class ShoppingCartDialog(QDialog):
         hh.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(9, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionsClickable(True)
         hh.sectionClicked.connect(self._on_header_clicked)
         self._table.verticalHeader().setVisible(False)
@@ -189,6 +214,26 @@ class ShoppingCartDialog(QDialog):
         self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._table.customContextMenuRequested.connect(self._show_row_context_menu)
         root.addWidget(self._table, 1)
+        self._empty_lbl = set_plain_text_format(QLabel(""))
+        self._empty_lbl.setProperty("muted", True)
+        self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_lbl.hide()
+        root.addWidget(self._empty_lbl)
+        from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
+
+        QShortcut(
+            QKeySequence("Ctrl+Z"),
+            self,
+            activated=self._on_undo_selection_shortcut,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
+        )
+
+        self._ship_breakdown_lbl = set_plain_text_format(QLabel(""))
+        self._ship_breakdown_lbl.setProperty("muted", True)
+        self._ship_breakdown_lbl.setWordWrap(True)
+        self._ship_breakdown_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        self._ship_breakdown_lbl.hide()
+        root.addWidget(self._ship_breakdown_lbl)
 
         self._summary_lbl = set_plain_text_format(QLabel(""))
         self._summary_lbl.setWordWrap(True)
@@ -240,15 +285,18 @@ class ShoppingCartDialog(QDialog):
 
     def _filtered_candidates(self) -> list[Perfume]:
         src = str(self._source_combo.currentData() or "") if hasattr(self, "_source_combo") else ""
-        q = self._search_edit.text().strip().casefold() if hasattr(self, "_search_edit") else ""
+        raw_q = self._search_edit.text().strip() if hasattr(self, "_search_edit") else ""
+        inc_t, exc_t = parse_search_query(raw_q) if raw_q else ([], [])
         out: list[Perfume] = []
         for p in self._candidates:
             if src == "__wishlist__" and p.list_type != "wishlist":
                 continue
             if src.startswith("shop:") and (p.list_type != "shop" or p.shop_name != src[5:]):
                 continue
-            if q and q not in p.display_title.casefold() and q not in (p.shop_name or "").casefold():
-                continue
+            if inc_t or exc_t:
+                hay = normalize_search_text(f"{p.display_title} {p.shop_name or ''} {p.item_kind or ''}")
+                if any(t not in hay for t in inc_t) or any(t in hay for t in exc_t):
+                    continue
             out.append(p)
         return out
 
@@ -280,7 +328,8 @@ class ShoppingCartDialog(QDialog):
             return items
 
         def sort_value(p: Perfume):
-            ln = self._line_by_obj.get(id(p))
+            pid = self._key_for(p, 0)
+            ln = self._effective_line(p, pid)
             if col == 1:
                 return p.display_title.casefold()
             if col == 2:
@@ -288,17 +337,19 @@ class ShoppingCartDialog(QDialog):
             if col == 3:
                 return (p.item_kind or "").casefold() or None
             if col == 4:
-                return ln.volume_ml if ln else None
+                return ln.volume_ml
             if col == 5:
-                return ln.price_pln if ln else None
+                return ln.price_pln
             if col == 6:
-                return ln.per_100ml if ln else None
+                return ln.per_100ml
             if col == 7:
                 tier_ord = {"S": 5, "A": 4, "B": 3, "C": 2, "D": 1}.get((p.tier or "").upper(), 0)
                 if tier_ord or p.user_rating > 0:
                     return (tier_ord, float(p.user_rating or 0.0))
                 return None
-            alerts = [x for x in ((ln.cheaper_shop_hint if ln else ""), (ln.similar_owned_hint if ln else "")) if x]
+            if col == 9:
+                return self._qty_map.get(pid, 1)
+            alerts = [x for x in (ln.cheaper_shop_hint, ln.similar_owned_hint) if x]
             return " · ".join(alerts).casefold() if alerts else None
 
         non_empty = [p for p in items if sort_value(p) is not None]
@@ -313,10 +364,8 @@ class ShoppingCartDialog(QDialog):
             self._visible_candidates = self._sort_visible(self._filtered_candidates())
             self._table.setRowCount(len(self._visible_candidates))
             for row, p in enumerate(self._visible_candidates):
-                line = self._line_by_obj.get(id(p))
-                if line is None:
-                    line = CartLine(perfume=p, price_pln=None, volume_ml=None, per_100ml=None)
                 pid = self._key_for(p, row)
+                line = self._effective_line(p, pid)
                 chk = QTableWidgetItem("")
                 chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
                 chk.setCheckState(Qt.CheckState.Checked if pid in self._selected_ids else Qt.CheckState.Unchecked)
@@ -335,15 +384,15 @@ class ShoppingCartDialog(QDialog):
                     vol_txt = p.volume or "—"
                 vol_it = QTableWidgetItem(vol_txt)
                 vol_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                if line.price_pln is not None:
-                    suffix = " (PH)" if line.price_source == "perfumehub" else ""
-                    pr_txt = f"{line.price_pln:.2f} zł{suffix}"
-                else:
-                    pr_txt = p.price or "brak ceny"
+                pr_txt = self._format_price_cell(p, pid, line, self._price_overrides)
                 pr_it = QTableWidgetItem(pr_txt)
-                pr_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                if line.price_source == "perfumehub":
-                    pr_it.setToolTip("Cena szacowana na podstawie PerfumeHub.pl (brak własnej ceny oferty)")
+                pr_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable)
+                if pid in self._price_overrides:
+                    pr_it.setToolTip("Lokalna korekta ceny dla tego koszyka (wyczyść pole, aby przywrócić cenę bazową)")
+                elif line.price_source == "perfumehub":
+                    pr_it.setToolTip("Cena szacowana na podstawie PerfumeHub.pl — możesz wpisać lokalną korektę")
+                else:
+                    pr_it.setToolTip("Możesz wpisać lokalną cenę (zł) dla tego koszyka")
                 rate_txt = f"{line.per_100ml:.0f} zł" if line.per_100ml is not None else "—"
                 rate_it = QTableWidgetItem(rate_txt)
                 rate_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
@@ -353,14 +402,43 @@ class ShoppingCartDialog(QDialog):
                 alerts = [x for x in (line.cheaper_shop_hint, line.similar_owned_hint) if x]
                 al_it = QTableWidgetItem(" · ".join(alerts) if alerts else "—")
                 al_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                qty_val = self._qty_map.get(pid, 1)
+                qty_it = QTableWidgetItem(str(qty_val))
+                qty_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                qty_it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable)
+                qty_it.setToolTip("Ilość sztuk w koszyku (1–20)")
 
-                for col, it in enumerate((chk, title_it, src_it, kind_it, vol_it, pr_it, rate_it, tr_it, al_it)):
+                for col, it in enumerate((chk, title_it, src_it, kind_it, vol_it, pr_it, rate_it, tr_it, al_it, qty_it)):
                     self._table.setItem(row, col, it)
         finally:
             self._updating_table = False
             self._table.setUpdatesEnabled(True)
+        if hasattr(self, "_empty_lbl"):
+            if not self._visible_candidates:
+                msg = (
+                    "Brak pozycji na Liście Życzeń ani w Sklepach."
+                    if not self._candidates
+                    else "Brak ofert pasujących do bieżącego źródła lub wyszukiwania."
+                )
+                self._empty_lbl.setText(msg)
+                self._empty_lbl.show()
+            else:
+                self._empty_lbl.hide()
+        if hasattr(self, "_btn_auto_fill"):
+            self._btn_auto_fill.setEnabled(bool(self._visible_candidates))
+        if hasattr(self, "_btn_optimize_cart"):
+            self._btn_optimize_cart.setEnabled(bool(self._candidates))
         if hasattr(self, "_summary_lbl"):
             self._recompute_summary()
+
+    @staticmethod
+    def _format_price_cell(p: Perfume, pid: int, line: CartLine, overrides: dict[int, float] | None = None) -> str:
+        if line.price_pln is not None:
+            if overrides and pid in overrides:
+                return f"{line.price_pln:.2f} zł *"
+            suffix = " (PH)" if line.price_source == "perfumehub" else ""
+            return f"{line.price_pln:.2f} zł{suffix}"
+        return p.price or "brak ceny"
 
     def selected_ids(self) -> list[int]:
         return sorted(pid for pid in self._selected_ids if pid > 0)
@@ -381,17 +459,121 @@ class ShoppingCartDialog(QDialog):
         val = str(self._ledger_status_combo.currentData() or "completed")
         return val if val in ("completed", "ordered") else "completed"
 
+    def _rebuild_cart_lines(self, *, allow_ph_fallback: bool) -> None:
+        pre_summary = build_cart_summary(
+            self._candidates,
+            owned_perfumes=self._owned,
+            all_shop_perfumes=self._all_shop,
+            allow_ph_fallback=allow_ph_fallback,
+        )
+        self._line_by_obj = {id(ln.perfume): ln for ln in pre_summary.lines}
+        self._line_by_id = {int(ln.perfume.id): ln for ln in pre_summary.lines if ln.perfume.id is not None}
+
+    def _on_ph_fallback_toggled(self, checked: bool) -> None:
+        self._rebuild_cart_lines(allow_ph_fallback=checked)
+        self._populate_table()
+
+    def current_allow_ph_fallback(self) -> bool:
+        return bool(self._chk_ph_fallback.isChecked()) if hasattr(self, "_chk_ph_fallback") else self._initial_allow_ph_fallback
+
+    def current_qty_map(self) -> dict[str, int]:
+        return {str(k): int(v) for k, v in self._qty_map.items() if k > 0 and v != 1}
+
+    def qty_for(self, perfume_id: int) -> int:
+        return max(1, min(20, int(self._qty_map.get(int(perfume_id), 1))))
+
+    def current_price_overrides(self) -> dict[str, float]:
+        return {str(k): round(float(v), 2) for k, v in self._price_overrides.items() if k > 0 and v > 0}
+
+    def effective_pricing_for(self, p: Perfume) -> tuple[float | None, float | None, float | None]:
+        pid = int(p.id) if p.id is not None else -1
+        ln = self._effective_line(p, pid)
+        return ln.price_pln, ln.volume_ml, ln.per_100ml
+
+    def _effective_line(self, p: Perfume, pid: int) -> CartLine:
+        ln = (
+            self._line_by_obj.get(id(p))
+            or self._line_by_id.get(pid)
+            or CartLine(perfume=p, price_pln=None, volume_ml=None, per_100ml=None)
+        )
+        qty = self._qty_map.get(pid, 1)
+        if pid in self._price_overrides:
+            ovr = self._price_overrides[pid]
+            p100 = round((ovr / ln.volume_ml) * 100.0, 2) if (ln.volume_ml and ln.volume_ml > 0) else None
+            return CartLine(
+                perfume=ln.perfume,
+                price_pln=ovr,
+                volume_ml=ln.volume_ml,
+                per_100ml=p100,
+                cheaper_shop_hint=ln.cheaper_shop_hint,
+                similar_owned_hint=ln.similar_owned_hint,
+                price_source="override",
+                qty=qty,
+            )
+        return CartLine(
+            perfume=ln.perfume,
+            price_pln=ln.price_pln,
+            volume_ml=ln.volume_ml,
+            per_100ml=ln.per_100ml,
+            cheaper_shop_hint=ln.cheaper_shop_hint,
+            similar_owned_hint=ln.similar_owned_hint,
+            price_source=ln.price_source,
+            qty=qty,
+        )
+
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._updating_table or item.column() != 0:
+        if self._updating_table:
             return
-        pid = item.data(Qt.ItemDataRole.UserRole)
+        row = item.row()
+        chk = self._table.item(row, 0)
+        pid = chk.data(Qt.ItemDataRole.UserRole) if chk is not None else None
         if not isinstance(pid, int):
             return
-        if item.checkState() == Qt.CheckState.Checked:
-            self._selected_ids.add(pid)
-        else:
-            self._selected_ids.discard(pid)
-        self._recompute_summary()
+        if item.column() == 0:
+            if item.checkState() == Qt.CheckState.Checked:
+                self._selected_ids.add(pid)
+            else:
+                self._selected_ids.discard(pid)
+            self._recompute_summary()
+        elif item.column() == 9:
+            raw = item.text().strip()
+            try:
+                qty = max(1, min(20, int(raw)))
+            except ValueError:
+                qty = self._qty_map.get(pid, 1)
+            self._qty_map[pid] = qty
+            self._updating_table = True
+            try:
+                item.setText(str(qty))
+            finally:
+                self._updating_table = False
+            self._recompute_summary()
+        elif item.column() == 5:
+            from src.models import parse_price_pln  # noqa: PLC0415
+
+            perf = self._visible_candidates[row] if 0 <= row < len(self._visible_candidates) else None
+            raw_txt = item.text().strip()
+            if not raw_txt:
+                self._price_overrides.pop(pid, None)
+            else:
+                pr = parse_price_pln(raw_txt)
+                if pr is not None and pr > 0:
+                    self._price_overrides[pid] = round(float(pr), 2)
+            if perf is not None:
+                eff = self._effective_line(perf, pid)
+                self._updating_table = True
+                try:
+                    item.setText(self._format_price_cell(perf, pid, eff, self._price_overrides))
+                    rate_it = self._table.item(row, 6)
+                    if rate_it is not None:
+                        rate_it.setText(f"{eff.per_100ml:.0f} zł" if eff.per_100ml is not None else "—")
+                    al_it = self._table.item(row, 8)
+                    if al_it is not None:
+                        alerts = [x for x in (eff.cheaper_shop_hint, eff.similar_owned_hint) if x]
+                        al_it.setText(" · ".join(alerts) if alerts else "—")
+                finally:
+                    self._updating_table = False
+            self._recompute_summary()
 
     def _selected_perfumes(self) -> list[Perfume]:
         out: list[Perfume] = []
@@ -403,7 +585,6 @@ class ShoppingCartDialog(QDialog):
 
     def _recompute_summary(self) -> None:
         budget = float(self._budget_spin.value())
-        sel = self._selected_perfumes()
         sel_lines: list[CartLine] = []
         total_pln = 0.0
         total_ml = 0.0
@@ -411,19 +592,23 @@ class ShoppingCartDialog(QDialog):
         paired_ml = 0.0
         priced_count = 0
         unpriced_count = 0
-        for p in sel:
-            ln = self._line_by_obj.get(id(p)) or CartLine(perfume=p, price_pln=None, volume_ml=None, per_100ml=None)
+        for idx, p in enumerate(self._candidates):
+            pid = self._key_for(p, idx)
+            if pid not in self._selected_ids:
+                continue
+            qty = self._qty_map.get(pid, 1)
+            ln = self._effective_line(p, pid)
             sel_lines.append(ln)
             if ln.price_pln is not None:
-                total_pln += ln.price_pln
+                total_pln += ln.price_pln * qty
                 priced_count += 1
             else:
                 unpriced_count += 1
             if ln.volume_ml is not None and ln.volume_ml > 0:
-                total_ml += ln.volume_ml
+                total_ml += ln.volume_ml * qty
             if ln.price_pln is not None and ln.volume_ml is not None and ln.volume_ml > 0:
-                paired_pln += ln.price_pln
-                paired_ml += ln.volume_ml
+                paired_pln += ln.price_pln * qty
+                paired_ml += ln.volume_ml * qty
         extra_cost = round(float(self._extra_cost_spin.value()), 2) if hasattr(self, "_extra_cost_spin") else 0.0
         grand_total = round(total_pln + extra_cost, 2)
         avg_per_100 = round((paired_pln / paired_ml) * 100.0, 2) if (paired_pln > 0 and paired_ml > 0) else None
@@ -470,6 +655,8 @@ class ShoppingCartDialog(QDialog):
         self._summary_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {color}; background: transparent;")
         self._btn_copy.setEnabled(bool(summary.lines))
         self._btn_buy.setEnabled(bool(summary.lines))
+        if hasattr(self, "_btn_calc_ship"):
+            self._btn_calc_ship.setEnabled(bool(summary.lines))
 
     def done(self, result: int) -> None:
         if hasattr(self, "_search_timer"):
@@ -480,34 +667,97 @@ class ShoppingCartDialog(QDialog):
         if not self._shops_by_id:
             return
         sub_by_shop: dict[int, float] = {}
-        for p in self._selected_perfumes():
+        for idx, p in enumerate(self._candidates):
+            pid = self._key_for(p, idx)
+            if pid not in self._selected_ids:
+                continue
             if p.list_type != "shop" or p.shop_id is None or int(p.shop_id) not in self._shops_by_id:
                 continue
-            ln = self._line_by_obj.get(id(p))
-            if ln is not None and ln.price_pln is not None and ln.price_pln > 0:
+            ln = self._effective_line(p, pid)
+            if ln.price_pln is not None and ln.price_pln > 0:
                 sid = int(p.shop_id)
-                sub_by_shop[sid] = sub_by_shop.get(sid, 0.0) + float(ln.price_pln)
-        total_ship = round(sum(_shipping_for(self._shops_by_id[sid], sub) for sid, sub in sub_by_shop.items()), 2)
-        self._extra_cost_spin.setValue(total_ship)
+                sub_by_shop[sid] = sub_by_shop.get(sid, 0.0) + float(ln.price_pln) * self._qty_map.get(pid, 1)
+        parts: list[str] = []
+        total_ship = 0.0
+        for sid, sub in sorted(sub_by_shop.items(), key=lambda pair: self._shops_by_id[pair[0]].name.casefold()):
+            sh = self._shops_by_id[sid]
+            ship = _shipping_for(sh, sub)
+            total_ship += ship
+            thr = sh.free_shipping_threshold_pln
+            gap = f" (brakuje {thr - sub:.0f} zł do darmowej)" if (ship > 0 and thr and thr > 0 and sub < thr) else ""
+            parts.append(f"{sh.name}: {sub:.0f} zł + {ship:.2f} zł wysyłki{gap}")
+        self._extra_cost_spin.setValue(round(total_ship, 2))
+        if hasattr(self, "_ship_breakdown_lbl"):
+            if parts:
+                txt = " · ".join(parts)
+                self._ship_breakdown_lbl.setText(txt)
+                self._ship_breakdown_lbl.show()
+                if hasattr(self, "_btn_calc_ship"):
+                    self._btn_calc_ship.setToolTip(txt)
+            elif total_ship == 0.0:
+                self._ship_breakdown_lbl.setText("ℹ Ustawiono 0,00 zł — wybrane pozycje pochodzą wyłącznie z Listy Życzeń lub nie mają przypisanego sklepu z kosztem wysyłki.")
+                self._ship_breakdown_lbl.show()
+            else:
+                self._ship_breakdown_lbl.hide()
+
+    def _capture_selection_snapshot(self) -> None:
+        self._prev_selection_snapshot = set(self._selected_ids)
+        if hasattr(self, "_btn_undo_sel"):
+            self._btn_undo_sel.show()
+
+    def _on_undo_selection_shortcut(self) -> None:
+        if isinstance(self.focusWidget(), (QLineEdit, QDoubleSpinBox)):
+            return
+        self._on_undo_selection()
+
+    def _on_undo_selection(self) -> None:
+        if self._prev_selection_snapshot is None:
+            return
+        self._selected_ids = set(self._prev_selection_snapshot)
+        self._prev_selection_snapshot = None
+        if hasattr(self, "_btn_undo_sel"):
+            self._btn_undo_sel.hide()
+        self._updating_table = True
+        self._table.setUpdatesEnabled(False)
+        try:
+            for row, p in enumerate(self._visible_candidates):
+                pid = self._key_for(p, row)
+                if cell := self._table.item(row, 0):
+                    cell.setCheckState(Qt.CheckState.Checked if pid in self._selected_ids else Qt.CheckState.Unchecked)
+        finally:
+            self._updating_table = False
+            self._table.setUpdatesEnabled(True)
+        self._recompute_summary()
 
     def _on_auto_fill(self) -> None:
+        from src.shopping_cart import _is_decant_item  # noqa: PLC0415
+
         budget = float(self._budget_spin.value())
         prio = str(self._prio_combo.currentData() or "value")
+        allow_ph = self.current_allow_ph_fallback()
         visible_keys = {self._key_for(p, row) for row, p in enumerate(self._visible_candidates)}
-        # Odejmij koszt zaznaczonych pozycji spoza bieżącego filtra, żeby auto-dobór nie przekroczył budżetu
         hidden_spent = 0.0
+        hidden_identities: set[tuple[str, bool]] = set()
         if self._selected_ids - visible_keys:
-            from src.shopping_cart import _resolve_offer_pricing  # noqa: PLC0415
-
             for row, p in enumerate(self._candidates):
                 key = self._key_for(p, row)
                 if key in self._selected_ids and key not in visible_keys:
-                    pr, _v, _p100 = _resolve_offer_pricing(p)
-                    if pr is not None:
-                        hidden_spent += pr
+                    ln = self._effective_line(p, key)
+                    if ln.price_pln is not None:
+                        hidden_spent += ln.price_pln * self._qty_map.get(key, 1)
+                    ident_name = normalize_search_text(p.display_title)
+                    if ident_name:
+                        hidden_identities.add((ident_name, _is_decant_item(p)))
         extra_cost = round(float(self._extra_cost_spin.value()), 2) if hasattr(self, "_extra_cost_spin") else 0.0
         remaining_budget = max(0.0, budget - hidden_spent - extra_cost)
-        chosen = auto_fill_cart_for_budget(self._visible_candidates, remaining_budget, priority=prio)
+        self._capture_selection_snapshot()
+        chosen = auto_fill_cart_for_budget(
+            self._visible_candidates,
+            remaining_budget,
+            priority=prio,
+            allow_ph_fallback=allow_ph,
+            exclude_identities=hidden_identities or None,
+        )
         chosen_set = {id(p) for p in chosen}
         self._selected_ids.difference_update(visible_keys)
         self._updating_table = True
@@ -526,6 +776,9 @@ class ShoppingCartDialog(QDialog):
         self._recompute_summary()
 
     def _on_clear_selection(self) -> None:
+        if not self._selected_ids:
+            return
+        self._capture_selection_snapshot()
         self._selected_ids.clear()
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
@@ -540,6 +793,9 @@ class ShoppingCartDialog(QDialog):
 
     def _on_clear_visible_selection(self) -> None:
         visible_keys = {self._key_for(p, row) for row, p in enumerate(self._visible_candidates)}
+        if not (self._selected_ids & visible_keys):
+            return
+        self._capture_selection_snapshot()
         self._selected_ids.difference_update(visible_keys)
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
@@ -584,12 +840,28 @@ class ShoppingCartDialog(QDialog):
     ) -> None:
         if not ids:
             return
+        existing_ids = {int(c.id) for c in self._candidates if c.id is not None}
+        missing_offers = [p for p in self._all_shop if p.id is not None and int(p.id) in ids and int(p.id) not in existing_ids]
+        if missing_offers:
+            self._candidates.extend(missing_offers)
+            self._rebuild_cart_lines(allow_ph_fallback=self.current_allow_ph_fallback())
         if replace:
             self._selected_ids = set(ids)
         else:
             self._selected_ids = set(self._selected_ids) | set(ids)
         if shipping_pln is not None and hasattr(self, "_extra_cost_spin"):
             self._extra_cost_spin.setValue(max(0.0, float(shipping_pln)))
+        if missing_offers:
+            if hasattr(self, "_search_edit"):
+                self._search_edit.blockSignals(True)
+                self._search_edit.clear()
+                self._search_edit.blockSignals(False)
+            if hasattr(self, "_source_combo"):
+                self._source_combo.blockSignals(True)
+                self._source_combo.setCurrentIndex(0)
+                self._source_combo.blockSignals(False)
+            self._populate_table()
+            return
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
         try:
@@ -603,21 +875,26 @@ class ShoppingCartDialog(QDialog):
         self._recompute_summary()
 
     def _find_cheaper_shop_offer(self, perfume: Perfume) -> Perfume | None:
-        from src.shopping_cart import _resolve_offer_pricing  # noqa: PLC0415
+        from src.shopping_cart import _is_decant_item, _resolve_offer_pricing_with_source  # noqa: PLC0415
         from src.text_utils import normalize_key  # noqa: PLC0415
 
-        _p, _v, cur_p100 = _resolve_offer_pricing(perfume)
+        allow_ph = self.current_allow_ph_fallback()
+        _p, _v, cur_p100, _src = _resolve_offer_pricing_with_source(perfume, allow_ph_fallback=allow_ph)
         target_key = normalize_key(perfume.display_title)
+        target_is_decant = _is_decant_item(perfume)
         if not target_key:
             return None
+        pool = list(self._all_shop) if getattr(self, "_all_shop", None) else [c for c in self._candidates if c.list_type == "shop"]
         best: tuple[float, Perfume] | None = None
-        for cand in self._candidates:
+        for cand in pool:
             if cand is perfume or cand.list_type != "shop":
                 continue
             if normalize_key(cand.display_title) != target_key:
                 continue
-            _cp, _cv, cp100 = _resolve_offer_pricing(cand)
-            if cp100 is None:
+            if _is_decant_item(cand) != target_is_decant:
+                continue
+            _cp, _cv, cp100, csrc = _resolve_offer_pricing_with_source(cand, allow_ph_fallback=False)
+            if cp100 is None or csrc != "own":
                 continue
             if (cur_p100 is None or cp100 < cur_p100 - 0.5) and (best is None or cp100 < best[0]):
                 best = (cp100, cand)
@@ -626,11 +903,10 @@ class ShoppingCartDialog(QDialog):
     def _find_similar_owned(self, perfume: Perfume) -> Perfume | None:
         if not self._owned:
             return None
-        from src.profile_compare import compute_pairwise_similarity  # noqa: PLC0415
+        from src.similarity_checker import CollectionSimilarityIndex  # noqa: PLC0415
 
-        best = max(self._owned, key=lambda op: compute_pairwise_similarity(perfume, op)[0])
-        score = compute_pairwise_similarity(perfume, best)[0]
-        return best if score >= 35.0 else None
+        hits = CollectionSimilarityIndex(self._owned).find_similar(perfume, min_score_pct=72, top_k=1)
+        return hits[0].owned_perfume if hits else None
 
     def _show_row_context_menu(self, pos) -> None:
         from PySide6.QtWidgets import QMenu  # noqa: PLC0415
@@ -644,22 +920,39 @@ class ShoppingCartDialog(QDialog):
         menu = QMenu(self._table)
         act_swap = None
         if cheaper is not None and cheaper.id is not None:
-            act_swap = menu.addAction(f"🔄 Podmień na tańszą ofertę ({cheaper.shop_name or 'Sklep'})")
+            act_swap = menu.addAction(f"🔄 Podmień na tańszą ofertę ({escape_qt_mnemonic(cheaper.shop_name or 'Sklep')})")
         act_cmp = None
         if sim_owned is not None:
-            act_cmp = menu.addAction(f"⚖️ Porównaj z podobnym w Kolekcji ({sim_owned.display_title})")
+            act_cmp = menu.addAction(f"⚖️ Porównaj z podobnym w Kolekcji ({escape_qt_mnemonic(sim_owned.display_title)})")
         if menu.isEmpty():
             return
         chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
         if chosen == act_swap and cheaper is not None and cheaper.id is not None:
             old_key = self._key_for(perf, row)
+            new_key = int(cheaper.id)
+            old_qty = self._qty_map.pop(old_key, 1)
             self._selected_ids.discard(old_key)
-            self._selected_ids.add(int(cheaper.id))
+            self._selected_ids.add(new_key)
+            if old_qty > 1:
+                self._qty_map[new_key] = old_qty
+            if all(c.id != cheaper.id for c in self._candidates):
+                self._candidates.append(cheaper)
+                self._rebuild_cart_lines(allow_ph_fallback=self.current_allow_ph_fallback())
             self._populate_table()
+            if all(c.id != cheaper.id for c in self._visible_candidates) and hasattr(self, "_ship_breakdown_lbl"):
+                self._ship_breakdown_lbl.setText(
+                    f"🔄 Podmieniono na ofertę „{cheaper.shop_name or 'Sklep'}” (ukryta przez aktywny filtr źródła/wyszukiwania)."
+                )
+                self._ship_breakdown_lbl.show()
         elif chosen == act_cmp and sim_owned is not None:
             from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
 
-            ComparePerfumesDialog([perf, sim_owned], palette=self._palette, parent=self).exec()
+            ComparePerfumesDialog(
+                [perf, sim_owned],
+                avg_longevity_hours=self._avg_longevity_hours or None,
+                palette=self._palette,
+                parent=self,
+            ).exec()
 
     def _on_copy_order(self) -> None:
         txt = format_order_text(self._last_summary)
@@ -675,17 +968,18 @@ class ShoppingCartDialog(QDialog):
         if not selected:
             return
         if confirm:
-            from_wl = sum(1 for p in selected if p.list_type == "wishlist")
-            from_shop = sum(1 for p in selected if p.list_type == "shop")
+            from_wl = sum(self.qty_for(int(p.id)) if p.id is not None else 1 for p in selected if p.list_type == "wishlist")
+            from_shop = sum(self.qty_for(int(p.id)) if p.id is not None else 1 for p in selected if p.list_type == "shop")
+            total_units = sum(self.qty_for(int(p.id)) if p.id is not None else 1 for p in selected)
             unpriced = sum(
                 1
-                for p in selected
-                if (ln := self._line_by_obj.get(id(p))) is None or ln.price_pln is None
+                for idx, p in enumerate(selected)
+                if self._effective_line(p, self._key_for(p, idx)).price_pln is None
             )
             details = [
-                f"Wybrano {len(selected)} pozycji na łączną kwotę {self._last_summary.total_pln:.2f} zł.",
-                f"• Z Listy Życzeń (przeniesienie): {from_wl}",
-                f"• Ze Sklepów (kopia do Kolekcji): {from_shop}",
+                f"Wybrano {len(selected)} poz. ({total_units} szt.) na łączną kwotę {self._last_summary.total_pln:.2f} zł.",
+                f"• Z Listy Życzeń (przeniesienie / kopie szt.): {from_wl} szt.",
+                f"• Ze Sklepów (kopia do Kolekcji): {from_shop} szt.",
             ]
             if self.should_book_ledger() and unpriced > 0:
                 details.append(f"• Uwaga: {unpriced} poz. bez ceny zostanie pominiętych w Księdze.")
@@ -695,7 +989,7 @@ class ShoppingCartDialog(QDialog):
                 "\n".join(details),
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                default_button=QMessageBox.StandardButton.Yes,
+                default_button=QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return

@@ -28,6 +28,10 @@ from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format
 
 _ALLOW_LAN_SETTING_KEY = "lan_companion_allow_lan"
 _EXPORT_SCOPE_SETTING_KEY = "pocket_html_scope"
+_INCLUDE_PRIVATE_SETTING_KEY = "pocket_include_private"
+_REMEMBER_LAN_SETTING_KEY = "lan_companion_remember_endpoint"
+_SAVED_PORT_SETTING_KEY = "lan_companion_saved_port"
+_SAVED_TOKEN_SETTING_KEY = "lan_companion_saved_token"
 
 
 class PocketCompanionDialog(QDialog):
@@ -102,8 +106,12 @@ class PocketCompanionDialog(QDialog):
         scope_row.addWidget(self._scope_count_lbl)
         l1.addLayout(scope_row)
 
-        self._chk_include_private = QCheckBox("Dołącz prywatne notatki, oceny i Tier (odznacz do udostępnienia)")
-        self._chk_include_private.setChecked(True)
+        self._chk_include_private = QCheckBox("Dołącz prywatne notatki, oceny, Tier, cenę i % płynu (odznacz do udostępnienia)")
+        saved_priv = True
+        if self._get_setting_cb is not None:
+            saved_priv = self._get_setting_cb(_INCLUDE_PRIVATE_SETTING_KEY, "1") != "0"
+        self._chk_include_private.setChecked(saved_priv)
+        self._chk_include_private.toggled.connect(self._on_include_private_toggled)
         l1.addWidget(self._chk_include_private)
 
         export_row = QHBoxLayout()
@@ -137,6 +145,14 @@ class PocketCompanionDialog(QDialog):
         self._chk_allow_lan.toggled.connect(self._on_allow_lan_toggled)
         l2.addWidget(self._chk_allow_lan)
 
+        self._chk_remember_endpoint = QCheckBox("Zapamiętaj port i token na tym komputerze (stała zakładka w telefonie)")
+        saved_rem = False
+        if self._get_setting_cb is not None:
+            saved_rem = self._get_setting_cb(_REMEMBER_LAN_SETTING_KEY, "0") == "1"
+        self._chk_remember_endpoint.setChecked(saved_rem)
+        self._chk_remember_endpoint.toggled.connect(self._on_remember_endpoint_toggled)
+        l2.addWidget(self._chk_remember_endpoint)
+
         url_row = QHBoxLayout()
         self._url_edit = QLineEdit()
         self._url_edit.setReadOnly(True)
@@ -167,6 +183,31 @@ class PocketCompanionDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         btns.addWidget(btn_close)
         root.addLayout(btns)
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(1500)
+        self._stats_timer.timeout.connect(self._sync_status)
+        if self._companion.is_running:
+            self._stats_timer.start()
+
+    def _on_include_private_toggled(self, checked: bool) -> None:
+        if self._set_setting_cb is not None:
+            self._set_setting_cb(_INCLUDE_PRIVATE_SETTING_KEY, "1" if checked else "0")
+        if self._companion.is_running:
+            if self._refresh_items_cb is not None:
+                self._perfumes = list(self._refresh_items_cb())
+            self._companion.set_items_snapshot(self._perfumes, include_private=checked)
+            self._sync_status()
+            self._status_lbl.setText(self._status_lbl.text() + " · zaktualizowano widoczność danych")
+
+    def _on_remember_endpoint_toggled(self, checked: bool) -> None:
+        if self._set_setting_cb is not None:
+            self._set_setting_cb(_REMEMBER_LAN_SETTING_KEY, "1" if checked else "0")
+            if checked and self._companion.is_running:
+                self._set_setting_cb(_SAVED_PORT_SETTING_KEY, str(self._companion.port))
+                self._set_setting_cb(_SAVED_TOKEN_SETTING_KEY, self._companion.token)
+            elif not checked:
+                self._set_setting_cb(_SAVED_PORT_SETTING_KEY, "")
+                self._set_setting_cb(_SAVED_TOKEN_SETTING_KEY, "")
 
     def _on_allow_lan_toggled(self, checked: bool) -> None:
         if self._set_setting_cb is not None:
@@ -230,26 +271,53 @@ class PocketCompanionDialog(QDialog):
     def done(self, result: int) -> None:
         if hasattr(self, "_export_reset_timer") and self._export_reset_timer.isActive():
             self._export_reset_timer.stop()
+        if hasattr(self, "_stats_timer") and self._stats_timer.isActive():
+            self._stats_timer.stop()
         super().done(result)
 
     def _on_refresh_snapshot(self) -> None:
         if self._refresh_items_cb is not None:
             self._perfumes = list(self._refresh_items_cb())
-        self._companion.set_items_snapshot(self._perfumes)
-        count = len(self._companion.snapshot_items())
-        self._status_lbl.setText(f"Status: aktywny · odświeżono dane ({count} pozycji)")
+        self._companion.set_items_snapshot(self._perfumes, include_private=self._chk_include_private.isChecked())
+        self._sync_status()
+        self._status_lbl.setText(self._status_lbl.text() + " · odświeżono dane")
 
     def _on_toggle_server(self) -> None:
         if self._companion.is_running:
             self._companion.stop()
+            if hasattr(self, "_stats_timer") and self._stats_timer.isActive():
+                self._stats_timer.stop()
             self._sync_status()
             return
         if self._refresh_items_cb is not None:
             self._perfumes = list(self._refresh_items_cb())
-        self._companion.set_items_snapshot(self._perfumes)
-        ok = self._companion.start(port=0, allow_lan=self._chk_allow_lan.isChecked())
+        self._companion.set_items_snapshot(self._perfumes, include_private=self._chk_include_private.isChecked())
+        remember = hasattr(self, "_chk_remember_endpoint") and self._chk_remember_endpoint.isChecked()
+        saved_port = 0
+        saved_token = ""
+        if remember and self._get_setting_cb is not None:
+            try:
+                raw_p = int(self._get_setting_cb(_SAVED_PORT_SETTING_KEY, "0") or "0")
+                saved_port = raw_p if 1024 <= raw_p <= 65535 else 0
+            except ValueError:
+                saved_port = 0
+            saved_token = str(self._get_setting_cb(_SAVED_TOKEN_SETTING_KEY, "") or "").strip()
+        fell_back = False
+        ok = self._companion.start(port=saved_port, allow_lan=self._chk_allow_lan.isChecked(), fixed_token=saved_token)
+        if not ok and saved_port > 0:
+            fell_back = True
+            ok = self._companion.start(port=0, allow_lan=self._chk_allow_lan.isChecked(), fixed_token=saved_token)
+        if ok and remember and self._set_setting_cb is not None:
+            self._set_setting_cb(_SAVED_PORT_SETTING_KEY, str(self._companion.port))
+            self._set_setting_cb(_SAVED_TOKEN_SETTING_KEY, self._companion.token)
+        if ok and hasattr(self, "_stats_timer"):
+            self._stats_timer.start()
         self._sync_status()
-        if not ok:
+        if ok and fell_back:
+            self._status_lbl.setText(
+                self._status_lbl.text() + f" · ⚠ port {saved_port} był zajęty (nowy: {self._companion.port}, zaktualizuj zakładkę)"
+            )
+        elif not ok:
             self._status_lbl.setText("Status: błąd uruchomienia serwera (port zajęty lub brak uprawnień sieciowych)")
 
     def _on_copy_url(self) -> None:
@@ -266,6 +334,11 @@ class PocketCompanionDialog(QDialog):
         self._btn_toggle_srv.setText("⏹ Zatrzymaj serwer" if running else "▶ Uruchom serwer")
         if running:
             count = len(self._companion.snapshot_items())
-            self._status_lbl.setText(f"Status: aktywny ({count} pozycji) — otwórz adres powyżej w przeglądarce")
+            req_cnt = int(getattr(self._companion, "request_count", 0) or 0)
+            last_ev = str(getattr(self._companion, "last_event_text", "") or "")
+            stats_part = f" · żądań: {req_cnt}" if req_cnt > 0 else ""
+            if last_ev:
+                stats_part += f" (ost.: {last_ev})"
+            self._status_lbl.setText(f"Status: aktywny ({count} pozycji{stats_part}) — otwórz adres powyżej w przeglądarce")
         else:
             self._status_lbl.setText("Status: wyłączony")

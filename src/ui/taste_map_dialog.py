@@ -32,7 +32,6 @@ from src.models import LIST_TYPE_LABELS, Perfume
 from src.ranking_engine import PerfumeRatingStats
 from src.scent_vectors import build_accord_vector, build_note_set, cosine_similarity, jaccard_similarity
 from src.taste_profile import (
-    FeatureAffinity,
     MapPoint2D,
     TastePrediction,
     analyze_taste_profile,
@@ -116,11 +115,22 @@ class _ScentMapCanvas(QWidget):
         return self._search_query in hay
 
     def _hit_test(self, pos: QPointF) -> MapPoint2D | None:
-        for pt in reversed(self._points):
-            sp = self._to_screen(pt)
-            if (sp.x() - pos.x()) ** 2 + (sp.y() - pos.y()) ** 2 <= 144.0:
-                return pt
-        return None
+        hits = [
+            pt
+            for pt in reversed(self._points)
+            if (self._to_screen(pt).x() - pos.x()) ** 2 + (self._to_screen(pt).y() - pos.y()) ** 2 <= 144.0
+        ]
+        if not hits:
+            return None
+        if self._selected_key is not None:
+            for pt in hits:
+                if self._selected_key == (pt.perfume.id, pt.perfume.display_title):
+                    return pt
+        if self._search_query:
+            for pt in hits:
+                if self._matches_query(pt):
+                    return pt
+        return hits[0]
 
     def paintEvent(self, _event) -> None:  # type: ignore[override]
         p = QPainter(self)
@@ -252,21 +262,66 @@ class TasteMapDialog(QDialog):
         self._palette = palette
         self._selected_point: MapPoint2D | None = None
         self._preds_shown: list[TastePrediction] = []
-        init_min_samples = self._load_min_samples()
+        self._loading_prefs = False
+        saved_prefs = self._load_prefs()
+        init_min_samples = max(1, min(10, int(saved_prefs.get("min_samples", 2) or 2)))
         self._report = analyze_taste_profile(self._owned, arena_stats_by_id=self._stats, min_samples=init_min_samples)
         self._build_ui(init_min_samples)
+        self._apply_prefs(saved_prefs)
         self._populate()
 
-    def _load_min_samples(self) -> int:
+    def _load_prefs(self) -> dict[str, object]:
         if self._get_setting_cb is None:
-            return 2
+            return {}
         raw = (self._get_setting_cb(self._settings_key, "") or "").strip()
+        if not raw and self._settings_key != "taste_map_prefs":
+            raw = (self._get_setting_cb("taste_map_prefs", "") or "").strip()
         try:
             data = json.loads(raw) if raw else {}
-            val = int(data.get("min_samples", 2))
-            return max(1, min(10, val))
+            return data if isinstance(data, dict) else {}
         except (ValueError, TypeError, AttributeError):
-            return 2
+            return {}
+
+    def _apply_prefs(self, data: dict[str, object]) -> None:
+        self._loading_prefs = True
+        try:
+            if isinstance(data.get("overlay_wl"), bool):
+                self._chk_overlay_wl.setChecked(data["overlay_wl"])
+            if isinstance(data.get("overlay_shop"), bool):
+                self._chk_overlay_shop.setChecked(data["overlay_shop"])
+            if isinstance(data.get("pred_shop"), bool) and self._chk_pred_shop.isEnabled():
+                self._chk_pred_shop.setChecked(data["pred_shop"])
+            if isinstance(data.get("dna_kind"), str):
+                idx = self._dna_kind_combo.findData(data["dna_kind"])
+                if idx >= 0:
+                    self._dna_kind_combo.setCurrentIndex(idx)
+            if isinstance(data.get("dna_sort"), str):
+                idx = self._dna_sort_combo.findData(data["dna_sort"])
+                if idx >= 0:
+                    self._dna_sort_combo.setCurrentIndex(idx)
+            if isinstance(data.get("pred_sort"), str):
+                idx = self._pred_sort_combo.findData(data["pred_sort"])
+                if idx >= 0:
+                    self._pred_sort_combo.setCurrentIndex(idx)
+            if isinstance(data.get("dna_all"), bool) and hasattr(self, "_chk_dna_all"):
+                self._chk_dna_all.setChecked(data["dna_all"])
+        finally:
+            self._loading_prefs = False
+
+    def _save_prefs(self) -> None:
+        if self._set_setting_cb is None or self._loading_prefs:
+            return
+        payload = {
+            "min_samples": int(self._min_samples_spin.value()),
+            "overlay_wl": self._chk_overlay_wl.isChecked(),
+            "overlay_shop": self._chk_overlay_shop.isChecked(),
+            "pred_shop": self._chk_pred_shop.isChecked(),
+            "dna_kind": str(self._dna_kind_combo.currentData() or "all"),
+            "dna_sort": str(self._dna_sort_combo.currentData() or "delta_desc"),
+            "pred_sort": str(self._pred_sort_combo.currentData() or "score_desc"),
+            "dna_all": self._chk_dna_all.isChecked() if hasattr(self, "_chk_dna_all") else False,
+        }
+        self._set_setting_cb(self._settings_key, json.dumps(payload))
 
     def _build_ui(self, init_min_samples: int = 2) -> None:
         root = QVBoxLayout(self)
@@ -310,7 +365,7 @@ class TasteMapDialog(QDialog):
         self._dna_kind_combo.addItem("Nuty", "note")
         self._dna_kind_combo.addItem("Perfumiarze", "perfumer")
         self._dna_kind_combo.addItem("Marki", "brand")
-        self._dna_kind_combo.currentIndexChanged.connect(self._refresh_dna_table)
+        self._dna_kind_combo.currentIndexChanged.connect(self._on_dna_pref_changed)
         dna_bar.addWidget(self._dna_kind_combo)
         dna_bar.addWidget(QLabel("Sortuj:"))
         self._dna_sort_combo = QComboBox()
@@ -318,8 +373,11 @@ class TasteMapDialog(QDialog):
         self._dna_sort_combo.addItem("Wpływ (najniższy → najwyższy)", "delta_asc")
         self._dna_sort_combo.addItem("Średnia ocena", "avg_desc")
         self._dna_sort_combo.addItem("Liczba próbek", "count_desc")
-        self._dna_sort_combo.currentIndexChanged.connect(self._refresh_dna_table)
+        self._dna_sort_combo.currentIndexChanged.connect(self._on_dna_pref_changed)
         dna_bar.addWidget(self._dna_sort_combo)
+        self._chk_dna_all = QCheckBox("Pokaż wszystkie cechy (>10)")
+        self._chk_dna_all.toggled.connect(self._on_dna_pref_changed)
+        dna_bar.addWidget(self._chk_dna_all)
         dna_bar.addStretch()
         dl.addLayout(dna_bar)
 
@@ -339,9 +397,9 @@ class TasteMapDialog(QDialog):
         opt_row = QHBoxLayout()
         self._chk_overlay_wl = QCheckBox("Pokaż Listę Życzeń (żółte okręgi)")
         self._chk_overlay_wl.setChecked(True)
-        self._chk_overlay_wl.toggled.connect(self._refresh_map)
+        self._chk_overlay_wl.toggled.connect(self._on_map_pref_changed)
         self._chk_overlay_shop = QCheckBox("Pokaż Sklepy (niebieskie okręgi)")
-        self._chk_overlay_shop.toggled.connect(self._refresh_map)
+        self._chk_overlay_shop.toggled.connect(self._on_map_pref_changed)
         self._btn_copy_png = QPushButton("📋 Kopiuj PNG")
         self._btn_copy_png.clicked.connect(self._on_copy_png)
         self._btn_export_png = QPushButton("📷 Eksportuj PNG...")
@@ -396,11 +454,11 @@ class TasteMapDialog(QDialog):
         self._pred_sort_combo.addItem("Prognoza malejąco", "score_desc")
         self._pred_sort_combo.addItem("Pokrycie cech malejąco", "cov_desc")
         self._pred_sort_combo.addItem("Nazwa A–Z", "name_asc")
-        self._pred_sort_combo.currentIndexChanged.connect(self._refresh_pred_table)
+        self._pred_sort_combo.currentIndexChanged.connect(self._on_pred_pref_changed)
         pred_bar.addWidget(self._pred_sort_combo)
         self._chk_pred_shop = QCheckBox("Uwzględnij też Sklepy")
         self._chk_pred_shop.setEnabled(bool(self._shop))
-        self._chk_pred_shop.toggled.connect(self._refresh_pred_table)
+        self._chk_pred_shop.toggled.connect(self._on_pred_pref_changed)
         pred_bar.addWidget(self._chk_pred_shop)
         pred_bar.addStretch()
         self._btn_pred_compare = QPushButton("⚖️ Porównaj z najbliższym")
@@ -424,15 +482,16 @@ class TasteMapDialog(QDialog):
         pred_bar.addWidget(self._btn_export_csv)
         pl.addLayout(pred_bar)
 
-        self._pred_table = QTableWidget(0, 4)
-        self._pred_table.setHorizontalHeaderLabels(["Kandydat (Lista Życzeń)", "Prognoza /10 (pokrycie)", "Z plusów", "Z minusów"])
+        self._pred_table = QTableWidget(0, 5)
+        self._pred_table.setHorizontalHeaderLabels(["Kandydat (Lista Życzeń)", "Źródło", "Prognoza /10 (pokrycie)", "Z plusów", "Z minusów"])
         self._pred_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._pred_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._pred_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._pred_table.setSortingEnabled(True)
         self._pred_table.verticalHeader().setVisible(False)
         self._pred_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self._pred_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self._pred_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self._pred_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self._pred_table.cellDoubleClicked.connect(self._on_pred_double_clicked)
         self._pred_table.itemSelectionChanged.connect(self._sync_pred_jump_button)
         pl.addWidget(self._pred_table, 1)
@@ -448,10 +507,21 @@ class TasteMapDialog(QDialog):
         btn_row.addWidget(btn_close)
         root.addLayout(btn_row)
 
+    def _on_dna_pref_changed(self) -> None:
+        self._save_prefs()
+        self._refresh_dna_table()
+
+    def _on_map_pref_changed(self) -> None:
+        self._save_prefs()
+        self._refresh_map()
+
+    def _on_pred_pref_changed(self) -> None:
+        self._save_prefs()
+        self._refresh_pred_table()
+
     def _reanalyze(self) -> None:
         ms = int(self._min_samples_spin.value())
-        if self._set_setting_cb is not None:
-            self._set_setting_cb(self._settings_key, json.dumps({"min_samples": ms}))
+        self._save_prefs()
         self._report = analyze_taste_profile(
             self._owned,
             arena_stats_by_id=self._stats,
@@ -488,22 +558,33 @@ class TasteMapDialog(QDialog):
 
     def _refresh_dna_table(self) -> None:
         rep = self._report
-        rows: list[FeatureAffinity] = [
-            *rep.loved_accords,
-            *rep.loved_notes,
-            *rep.loved_perfumers,
-            *rep.loved_brands,
-            *rep.disliked_accords,
-            *rep.disliked_notes,
-            *rep.disliked_perfumers,
-            *rep.disliked_brands,
-        ]
+        show_all = hasattr(self, "_chk_dna_all") and self._chk_dna_all.isChecked()
+        if show_all and rep.all_affinities:
+            rows = list(rep.all_affinities)
+        else:
+            rows = [
+                *rep.loved_accords,
+                *rep.loved_notes,
+                *rep.loved_perfumers,
+                *rep.loved_brands,
+                *rep.disliked_accords,
+                *rep.disliked_notes,
+                *rep.disliked_perfumers,
+                *rep.disliked_brands,
+            ]
+        kind_lbl = {"accord": "Akord", "note": "Nuta", "perfumer": "Perfumiarz", "brand": "Marka"}
         kind_filter = str(self._dna_kind_combo.currentData() or "all")
         if kind_filter != "all":
             rows = [aff for aff in rows if aff.kind == kind_filter]
         q = self._search_edit.text().strip().casefold()
         if q:
-            rows = [aff for aff in rows if q in aff.label.casefold() or q in aff.kind.casefold()]
+            rows = [
+                aff
+                for aff in rows
+                if q in aff.label.casefold()
+                or q in aff.kind.casefold()
+                or q in kind_lbl.get(aff.kind, "").casefold()
+            ]
 
         sort_mode = str(self._dna_sort_combo.currentData() or "delta_desc")
         if sort_mode == "delta_asc":
@@ -558,14 +639,23 @@ class TasteMapDialog(QDialog):
             preds.sort(key=lambda pr: (-pr.predicted_score_10, -pr.match_pct))
 
         self._preds_shown = preds
+        self._pred_table.setSortingEnabled(False)
         self._pred_table.setRowCount(len(preds))
         for r, pr in enumerate(preds):
             it_n = QTableWidgetItem(pr.perfume.display_title)
             it_n.setData(Qt.ItemDataRole.UserRole, pr.perfume.id)
+            it_n.setData(Qt.ItemDataRole.UserRole + 1, r)
             self._pred_table.setItem(r, 0, it_n)
-            self._pred_table.setItem(r, 1, QTableWidgetItem(f"{pr.predicted_score_10:.1f}/10 (pokr. {pr.match_pct}%)"))
-            self._pred_table.setItem(r, 2, QTableWidgetItem(", ".join(pr.positive_drivers) or "—"))
-            self._pred_table.setItem(r, 3, QTableWidgetItem(", ".join(pr.negative_drivers) or "—"))
+            src_txt = f"Sklep: {pr.perfume.shop_name}" if (pr.perfume.list_type == "shop" and pr.perfume.shop_name) else LIST_TYPE_LABELS.get(pr.perfume.list_type, pr.perfume.list_type)
+            self._pred_table.setItem(r, 1, QTableWidgetItem(src_txt))
+            self._pred_table.setItem(
+                r,
+                2,
+                _NumericSortItem(f"{pr.predicted_score_10:.1f}/10 (pokr. {pr.match_pct}%)", float(pr.predicted_score_10)),
+            )
+            self._pred_table.setItem(r, 3, QTableWidgetItem(", ".join(pr.positive_drivers) or "—"))
+            self._pred_table.setItem(r, 4, QTableWidgetItem(", ".join(pr.negative_drivers) or "—"))
+        self._pred_table.setSortingEnabled(True)
         self._sync_pred_jump_button()
 
     def _find_nearest_owned(self, candidate: Perfume) -> Perfume | None:
@@ -584,19 +674,35 @@ class TasteMapDialog(QDialog):
                 best_p = op
         return best_p
 
+    def _pred_for_table_row(self, row: int) -> TastePrediction | None:
+        if row < 0 or row >= self._pred_table.rowCount():
+            return None
+        it0 = self._pred_table.item(row, 0)
+        idx = it0.data(Qt.ItemDataRole.UserRole + 1) if it0 is not None else None
+        if isinstance(idx, int) and 0 <= idx < len(self._preds_shown):
+            return self._preds_shown[idx]
+        if 0 <= row < len(self._preds_shown):
+            return self._preds_shown[row]
+        return None
+
     def _selected_pred_perfumes(self) -> list[Perfume]:
         sm = self._pred_table.selectionModel()
         rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
         if not rows:
             cur = self._pred_table.currentRow()
-            if 0 <= cur < len(self._preds_shown):
+            if cur >= 0:
                 rows = [cur]
-        return [self._preds_shown[r].perfume for r in rows if 0 <= r < len(self._preds_shown)]
+        out: list[Perfume] = []
+        for r in rows:
+            pr = self._pred_for_table_row(r)
+            if pr is not None:
+                out.append(pr.perfume)
+        return out
 
     def _sync_pred_jump_button(self) -> None:
-        row = self._pred_table.currentRow()
+        cur_pr = self._pred_for_table_row(self._pred_table.currentRow())
         selected_ps = self._selected_pred_perfumes()
-        cur_p = self._preds_shown[row].perfume if 0 <= row < len(self._preds_shown) else (selected_ps[0] if selected_ps else None)
+        cur_p = cur_pr.perfume if cur_pr is not None else (selected_ps[0] if selected_ps else None)
         has_pid = cur_p is not None and cur_p.id is not None
         self._btn_pred_jump.setEnabled(self._on_jump is not None and has_pid)
         if hasattr(self, "_btn_pred_compare"):
@@ -624,11 +730,18 @@ class TasteMapDialog(QDialog):
         selected_ps = self._selected_pred_perfumes()
         if not selected_ps or self._on_add_wishlist is None:
             return
-        shop_items = [cand for cand in selected_ps if cand.list_type == "shop"]
+        added_ids: set[int] = getattr(self, "_added_wl_ids", set())
+        shop_items = [
+            cand for cand in selected_ps if cand.list_type == "shop" and (cand.id is None or int(cand.id) not in added_ids)
+        ]
         if not shop_items:
+            self._status_lbl.setText("ℹ Zaznaczone pozycje ze Sklepów zostały już dodane na Listę Życzeń.")
             return
         for cand in shop_items:
             self._on_add_wishlist(cand)
+            if cand.id is not None:
+                added_ids.add(int(cand.id))
+        self._added_wl_ids = added_ids
         if len(shop_items) == 1:
             self._status_lbl.setText(f"☆ Dodano „{shop_items[0].display_title}” na Listę Życzeń.")
         else:
@@ -721,9 +834,12 @@ class TasteMapDialog(QDialog):
         self._jump_pred_row(self._pred_table.currentRow())
 
     def _jump_pred_row(self, row: int) -> None:
-        if self._on_jump is None or row < 0 or row >= len(self._preds_shown):
+        if self._on_jump is None:
             return
-        pid = self._preds_shown[row].perfume.id
+        pr = self._pred_for_table_row(row)
+        if pr is None:
+            return
+        pid = pr.perfume.id
         if pid is not None:
             self._on_jump(int(pid))
             self.accept()
@@ -778,14 +894,27 @@ class TasteMapDialog(QDialog):
         if not path.lower().endswith(".csv"):
             path = f"{path}.csv"
         try:
+            ordered_preds = [
+                pr
+                for r in range(self._pred_table.rowCount())
+                if (pr := self._pred_for_table_row(r)) is not None
+            ]
+            if not ordered_preds:
+                ordered_preds = list(self._preds_shown)
             with Path(path).open("w", encoding="utf-8-sig", newline="") as fh:
                 w = csv.writer(fh, delimiter=";")
-                w.writerow(["Nazwa", "Marka", "Prognoza_10", "Pokrycie_pct", "Plusy", "Minusy"])
-                for pr in self._preds_shown:
+                w.writerow(["Nazwa", "Marka", "Zrodlo", "Prognoza_10", "Pokrycie_pct", "Plusy", "Minusy"])
+                for pr in ordered_preds:
+                    src_txt = (
+                        f"Sklep: {pr.perfume.shop_name}"
+                        if (pr.perfume.list_type == "shop" and pr.perfume.shop_name)
+                        else LIST_TYPE_LABELS.get(pr.perfume.list_type, pr.perfume.list_type)
+                    )
                     w.writerow(
                         [
                             pr.perfume.display_title,
                             pr.perfume.brand,
+                            src_txt,
                             f"{pr.predicted_score_10:.2f}",
                             str(pr.match_pct),
                             ", ".join(pr.positive_drivers),
@@ -795,4 +924,4 @@ class TasteMapDialog(QDialog):
         except OSError as exc:
             self._status_lbl.setText(f"⚠ Błąd zapisu CSV: {exc}")
             return
-        self._status_lbl.setText(f"✓ Zapisano {len(self._preds_shown)} wierszy CSV: {Path(path).name}")
+        self._status_lbl.setText(f"✓ Zapisano {len(ordered_preds)} wierszy CSV: {Path(path).name}")

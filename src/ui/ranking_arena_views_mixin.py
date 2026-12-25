@@ -167,11 +167,31 @@ class RankingArenaViewsMixin:
         for t in ("S", "A", "B", "C", "D"):
             self._ranking_tier_combo.addItem(f"Tier {t}", t)
         self._ranking_tier_combo.currentIndexChanged.connect(self._apply_ranking_filters)
+        self._ranking_season_combo = QComboBox()
+        self._ranking_season_combo.addItem("Sezon: wszystkie", "")
+        for lbl, val in (("Zima", "winter"), ("Wiosna", "spring"), ("Lato", "summer"), ("Jesień", "autumn")):
+            self._ranking_season_combo.addItem(lbl, val)
+        self._ranking_season_combo.currentIndexChanged.connect(self._apply_ranking_filters)
+        self._ranking_kind_combo = QComboBox()
+        self._ranking_kind_combo.addItem("Forma: wszystkie", "")
+        for k_lbl in ("Flakon", "Odlewka", "Próbka", "Miniatura"):
+            self._ranking_kind_combo.addItem(k_lbl, k_lbl)
+        self._ranking_kind_combo.currentIndexChanged.connect(self._apply_ranking_filters)
+        self._ranking_tag_edit = QLineEdit()
+        self._ranking_tag_edit.setClearButtonEnabled(True)
+        self._ranking_tag_edit.setMaximumWidth(140)
+        self._ranking_tag_edit.setPlaceholderText("Tag...")
+        self._ranking_tag_edit.textChanged.connect(self._apply_ranking_filters)
         install_no_wheel_without_focus(self._ranking_filter_combo)
         install_no_wheel_without_focus(self._ranking_tier_combo)
+        install_no_wheel_without_focus(self._ranking_season_combo)
+        install_no_wheel_without_focus(self._ranking_kind_combo)
         rank_flt.addWidget(self._ranking_search_edit, 1)
         rank_flt.addWidget(self._ranking_filter_combo)
         rank_flt.addWidget(self._ranking_tier_combo)
+        rank_flt.addWidget(self._ranking_season_combo)
+        rank_flt.addWidget(self._ranking_kind_combo)
+        rank_flt.addWidget(self._ranking_tag_edit)
         self._ranking_count_lbl = QLabel("")
         self._ranking_count_lbl.setProperty("muted", True)
         rank_flt.addWidget(self._ranking_count_lbl)
@@ -353,6 +373,12 @@ class RankingArenaViewsMixin:
 
         if by_id is None:
             by_id = self._all_perfumes_map()
+        if hasattr(self, "_ranking_kind_combo"):
+            from src.models import ITEM_KINDS  # noqa: PLC0415
+            from src.ui.filter_options import sync_dynamic_combo_items  # noqa: PLC0415
+
+            kinds_pool = [k for k in ITEM_KINDS if k] + [p.item_kind for p in by_id.values() if (p.item_kind or "").strip()]
+            sync_dynamic_combo_items(self._ranking_kind_combo, kinds_pool, all_label="Forma: wszystkie")
         has_tested = ov.tested_perfumes >= 2
         self._btn_apply_order.setEnabled(has_tested)
         self._btn_apply_tiers.setEnabled(has_tested)
@@ -555,9 +581,14 @@ class RankingArenaViewsMixin:
     def _apply_ranking_filters(self) -> None:
         if not hasattr(self, "_ranking_search_edit"):
             return
-        q = normalize_search_text(self._ranking_search_edit.text().strip())
+        from src.collection_filter import parse_search_query  # noqa: PLC0415
+
+        inc_t, exc_t = parse_search_query(self._ranking_search_edit.text().strip())
         mode_f = str(self._ranking_filter_combo.currentData() or "")
         tier_f = str(self._ranking_tier_combo.currentData() or "")
+        season_f = str(self._ranking_season_combo.currentData() or "") if hasattr(self, "_ranking_season_combo") else ""
+        kind_f = str(self._ranking_kind_combo.currentData() or "") if hasattr(self, "_ranking_kind_combo") else ""
+        tag_f = normalize_search_text(self._ranking_tag_edit.text().strip()) if hasattr(self, "_ranking_tag_edit") else ""
         by_id = self._all_perfumes_map()
         stats_by_id = {st.perfume_id: st for st in self._stats}
         shown_cnt = 0
@@ -569,16 +600,30 @@ class RankingArenaViewsMixin:
             p = by_id.get(pid) if isinstance(pid, int) else None
             hide = False
             if st is None or p is None:
-                hide = bool(q or mode_f or tier_f)
+                hide = bool(inc_t or exc_t or mode_f or tier_f or season_f or kind_f or tag_f)
             else:
-                hay = normalize_search_text(f"{p.display_title} {p.brand}")
+                hay_parts = [
+                    p.display_title,
+                    p.brand,
+                    *(a.name for a in p.accords),
+                    *p.notes.all_notes(),
+                    *(p.user_tags or ()),
+                ]
+                hay = normalize_search_text(" ".join(hay_parts))
+                q_ok = (not inc_t and not exc_t) or (all(t in hay for t in inc_t) and not any(t in hay for t in exc_t))
+                season_ok = (not season_f) or (float(p.metrics.seasons.get(season_f, 0.0) or 0.0) >= 60.0)
+                kind_ok = (not kind_f) or ((p.item_kind or "").strip().casefold() == kind_f.casefold())
+                tag_ok = (not tag_f) or any(tag_f in normalize_search_text(t) for t in (p.user_tags or []))
                 hide = (
-                    (bool(q) and q not in hay)
+                    (not q_ok)
                     or (mode_f == "tested" and st.sessions_count <= 0)
                     or (mode_f == "owned" and p.list_type != "owned")
                     or (mode_f == "inconsistent" and not st.inconsistency_flag)
                     or (mode_f == "excluded" and st.perfume_id not in self._excluded_ids)
                     or (bool(tier_f) and st.suggested_tier != tier_f)
+                    or (not season_ok)
+                    or (not kind_ok)
+                    or (not tag_ok)
                 )
             self.ranking_table.setRowHidden(row, hide)
             if not hide:
@@ -646,11 +691,21 @@ class RankingArenaViewsMixin:
             self.toastRequested.emit("Zaznacz zapach w tabeli rankingu, aby zobaczyć jego bilans H2H")
             return
         target_id = ids[0]
+        init_opp = ids[1] if len(ids) >= 2 else None
         by_id = self._all_perfumes_map()
         p = by_id.get(target_id)
         title = p.display_title if p else f"Perfum #{target_id}"
         recs = compute_head_to_head(target_id, self._sessions)
-        dlg = HeadToHeadDialog(title, recs, by_id, palette=self._palette, parent=self)
+        dlg = HeadToHeadDialog(
+            title,
+            recs,
+            by_id,
+            target_id=target_id,
+            initial_opponent_id=init_opp,
+            sessions=self._sessions,
+            palette=self._palette,
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.rematch_opponent_id is not None:
             self.load_custom_group([target_id, dlg.rematch_opponent_id])
 
@@ -688,34 +743,74 @@ class RankingArenaViewsMixin:
             self.applyRankingToCollectionRequested.emit(ordered_owned)
 
     def _on_apply_suggested_tiers(self) -> None:
+        from PySide6.QtWidgets import QDialogButtonBox, QListWidget, QListWidgetItem, QSpinBox  # noqa: PLC0415
+
         owned_map = {int(p.id): p for p in self._get_perfumes("owned") if p.id is not None}
-        tiers_map = {
-            st.perfume_id: st.suggested_tier
+        candidates = [
+            st
             for st in self._stats
-            if st.perfume_id in owned_map and st.suggested_tier
-        }
-        if not tiers_map:
-            return
-        changes = [
-            f"• {owned_map[pid].display_title}: {owned_map[pid].tier or '—'} → {new_tier}"
-            for pid, new_tier in tiers_map.items()
-            if owned_map[pid].tier != new_tier
+            if st.perfume_id in owned_map
+            and st.suggested_tier
+            and owned_map[st.perfume_id].tier != st.suggested_tier
         ]
-        if not changes:
+        if not candidates:
             self.toastRequested.emit("Wszystkie Tiery w Kolekcji są już zgodne z sugerowanymi")
             return
-        preview = "\n".join(changes[:12])
-        if len(changes) > 12:
-            preview += f"\n... oraz {len(changes) - 12} kolejnych."
-        reply = show_plain_message(
-            self,
-            "Zastosować sugerowane Tiery S–D?",
-            f"Zmienione zostaną Tiery dla {len(changes)} z {len(tiers_map)} przetestowanych perfum w Kolekcji:\n\n{preview}",
-            icon=QMessageBox.Icon.Question,
-            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.applySuggestedTiersRequested.emit(tiers_map)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Zastosować sugerowane Tiery S–D?")
+        dlg.resize(520, 420)
+        vl = QVBoxLayout(dlg)
+        top_r = QHBoxLayout()
+        top_r.addWidget(QLabel("Min. testów:"))
+        min_sp = QSpinBox()
+        min_sp.setRange(1, 50)
+        min_sp.setValue(2)
+        top_r.addWidget(min_sp)
+        top_r.addStretch()
+        vl.addLayout(top_r)
+        lw = QListWidget()
+        items_meta: list[tuple[QListWidgetItem, object]] = []
+        for st in candidates:
+            p = owned_map[st.perfume_id]
+            is_excl = st.perfume_id in self._excluded_ids
+            excl_lbl = " [wykluczony]" if is_excl else ""
+            it = QListWidgetItem(
+                f"{p.display_title}: {p.tier or '—'} → {st.suggested_tier} ({st.sessions_count} testów){excl_lbl}"
+            )
+            it.setData(Qt.ItemDataRole.UserRole, (st.perfume_id, st.suggested_tier))
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(
+                Qt.CheckState.Checked if (not is_excl and st.sessions_count >= 2) else Qt.CheckState.Unchecked
+            )
+            lw.addItem(it)
+            items_meta.append((it, st))
+
+        def _refilter_min() -> None:
+            thr = int(min_sp.value())
+            for it_x, st_x in items_meta:
+                ok = st_x.sessions_count >= thr  # type: ignore[attr-defined]
+                it_x.setHidden(not ok)
+                if not ok:
+                    it_x.setCheckState(Qt.CheckState.Unchecked)
+
+        min_sp.valueChanged.connect(_refilter_min)
+        _refilter_min()
+        vl.addWidget(lw, 1)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        vl.addWidget(btns)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected_map: dict[int, str] = {}
+        for i in range(lw.count()):
+            it_c = lw.item(i)
+            if it_c is not None and not it_c.isHidden() and it_c.checkState() == Qt.CheckState.Checked:
+                pair = it_c.data(Qt.ItemDataRole.UserRole)
+                if isinstance(pair, tuple) and len(pair) == 2:
+                    selected_map[int(pair[0])] = str(pair[1])
+        if selected_map:
+            self.applySuggestedTiersRequested.emit(selected_map)
 
     def _copy_ranking_report(self) -> None:
         report = format_ranking_report(
@@ -735,6 +830,12 @@ class RankingArenaViewsMixin:
     def _render_history_table(self, *, by_id: dict[int, Perfume] | None = None) -> None:
         if by_id is None:
             by_id = self._all_perfumes_map()
+        if hasattr(self, "_ranking_kind_combo"):
+            from src.models import ITEM_KINDS  # noqa: PLC0415
+            from src.ui.filter_options import sync_dynamic_combo_items  # noqa: PLC0415
+
+            kinds_pool = [k for k in ITEM_KINDS if k] + [p.item_kind for p in by_id.values() if (p.item_kind or "").strip()]
+            sync_dynamic_combo_items(self._ranking_kind_combo, kinds_pool, all_label="Forma: wszystkie")
         has_any = bool(self._sessions)
         self._btn_hist_resume.setEnabled(has_any)
         if hasattr(self, "_btn_hist_clone"):
@@ -831,16 +932,82 @@ class RankingArenaViewsMixin:
         menu = QMenu(self)
         act_res = menu.addAction("▶ Wznów / Popraw wynik")
         act_res.setEnabled(len(sids) == 1)
+        act_meta = menu.addAction("✎ Edytuj notatkę / datę...")
+        act_meta.setEnabled(len(sids) == 1)
         act_clone = menu.addAction("📋 Klonuj jako nowy test")
         act_clone.setEnabled(len(sids) == 1)
         act_del = menu.addAction(f"🗑 Usuń ({len(sids)}) [Delete]")
         chosen = menu.exec(self.history_table.viewport().mapToGlobal(pos))
         if chosen == act_res:
             self._edit_selected_history_session()
+        elif chosen == act_meta:
+            self._edit_history_session_meta(sids[0])
         elif chosen == act_clone:
             self._clone_selected_history_session()
         elif chosen == act_del:
             self._delete_selected_history_session()
+
+    def _edit_history_session_meta(self, session_id: int) -> None:
+        from PySide6.QtWidgets import QDialogButtonBox, QFormLayout  # noqa: PLC0415
+
+        sess = next((s for s in self._sessions if s.id == session_id), None)
+        if sess is None:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("✎ Edytuj notatkę / datę sesji")
+        dlg.setMinimumWidth(420)
+        fl = QFormLayout(dlg)
+        dt_ed = QLineEdit(str(sess.completed_at or sess.created_at or ""))
+        note_ed = QLineEdit(str(sess.notes or ""))
+        fl.addRow("Data (ISO):", dt_ed)
+        fl.addRow("Notatka:", note_ed)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        fl.addRow(btns)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new_dt = dt_ed.text().strip()
+        new_note = note_ed.text().strip()
+        if new_dt:
+            from datetime import datetime  # noqa: PLC0415
+
+            try:
+                datetime.fromisoformat(new_dt.replace("Z", "+00:00"))
+            except ValueError:
+                show_plain_message(
+                    self,
+                    "Nieprawidłowy format daty",
+                    "Wpisz poprawną datę w formacie ISO (np. 2026-12-25T14:30:00 lub 2026-12-25).",
+                    icon=QMessageBox.Icon.Warning,
+                )
+                return
+        prof_id = getattr(self._db, "active_profile_id", None)
+        with self._db._conn:
+            if sess.status == "completed":
+                if prof_id is not None:
+                    self._db._conn.execute(
+                        "UPDATE ranking_sessions SET notes = ?, completed_at = ? WHERE id = ? AND profile_id = ?",
+                        (new_note, new_dt or sess.completed_at, int(session_id), int(prof_id)),
+                    )
+                else:
+                    self._db._conn.execute(
+                        "UPDATE ranking_sessions SET notes = ?, completed_at = ? WHERE id = ?",
+                        (new_note, new_dt or sess.completed_at, int(session_id)),
+                    )
+            else:
+                if prof_id is not None:
+                    self._db._conn.execute(
+                        "UPDATE ranking_sessions SET notes = ?, created_at = ? WHERE id = ? AND profile_id = ?",
+                        (new_note, new_dt or sess.created_at, int(session_id), int(prof_id)),
+                    )
+                else:
+                    self._db._conn.execute(
+                        "UPDATE ranking_sessions SET notes = ?, created_at = ? WHERE id = ?",
+                        (new_note, new_dt or sess.created_at, int(session_id)),
+                    )
+        self.refresh()
+        self.toastRequested.emit("✓ Zaktualizowano notatkę i datę sesji")
 
     def _copy_history_markdown(self) -> None:
         lines = ["# Historia Testów Areny", "", "| Status | Data | Tryb | Skład i wynik | Notatka |", "|---|---|---|---|---|"]

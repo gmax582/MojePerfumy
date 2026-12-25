@@ -36,7 +36,9 @@ def _best_longevity_str(p: Perfume) -> str:
     if p.metrics.parfumo_longevity is not None:
         return f"{p.metrics.parfumo_longevity:.1f} / 10 (Parfumo)"
     if p.metrics.longevity_score_5 is not None and p.metrics.longevity_score_5 > 0:
-        return f"{p.metrics.longevity_score_5:.1f} / 5 (Fragr.)"
+        eq10 = p.metrics.effective_longevity_10()
+        eq_part = f" ≈{eq10:.1f}/10" if eq10 is not None else ""
+        return f"{p.metrics.longevity_score_5:.1f} / 5 (Fragr.{eq_part})"
     return "—"
 
 
@@ -44,7 +46,9 @@ def _best_sillage_str(p: Perfume) -> str:
     if p.metrics.parfumo_sillage is not None:
         return f"{p.metrics.parfumo_sillage:.1f} / 10 (Parfumo)"
     if p.metrics.sillage_score_5 is not None and p.metrics.sillage_score_5 > 0:
-        return f"{p.metrics.sillage_score_5:.1f} / 5 (Fragr.)"
+        eq10 = p.metrics.effective_sillage_10()
+        eq_part = f" ≈{eq10:.1f}/10" if eq10 is not None else ""
+        return f"{p.metrics.sillage_score_5:.1f} / 5 (Fragr.{eq_part})"
     return "—"
 
 
@@ -244,8 +248,9 @@ class ComparePerfumesDialog(QDialog):
 
         rows: list[tuple[str, list[str]]] = [
             ("⚔️ Arena Testów", [self._arena_cell(p) for p in self._perfumes]),
-            ("⭐ Oceny / Tier", [self._ratings_cell(p) for p in self._perfumes]),
-            ("💰 Cena", [_price_str(p) for p in self._perfumes]),
+            ("👤 Moja ocena / Tier", [self._user_rating_cell(p) for p in self._perfumes]),
+            ("🌐 Ocena społeczności", [self._community_rating_cell(p) for p in self._perfumes]),
+            ("💰 Cena", [self._price_cell(p) for p in self._perfumes]),
             ("⏱ Trwałość", [self._longevity_cell(p) for p in self._perfumes]),
             ("📡 Projekcja", [_best_sillage_str(p) for p in self._perfumes]),
             ("🌦 Pory roku", [_seasons_str(p) for p in self._perfumes]),
@@ -360,21 +365,26 @@ class ComparePerfumesDialog(QDialog):
             mx = max(v for v in arena_vals if v is not None)
             winners["⚔️ Arena Testów"] = {i + 1 for i, v in enumerate(arena_vals) if v == mx}
 
-        price_vals = [effective_offer_price_per_100ml(p) for p in self._perfumes]
-        if sum(1 for v in price_vals if v is not None) >= 2:
-            mn = min(v for v in price_vals if v is not None)
-            winners["💰 Cena"] = {i + 1 for i, v in enumerate(price_vals) if v == mn}
+        price_entries = [self._price_val_with_source(p) for p in self._perfumes]
+        valid_prices = [(v, src) for v, src in price_entries if v is not None]
+        if len(valid_prices) >= 2:
+            sources_present = {src for _v, src in valid_prices}
+            if len(sources_present) == 1:
+                mn = min(v for v, _s in valid_prices)
+                winners["💰 Cena"] = {i + 1 for i, (v, _s) in enumerate(price_entries) if v == mn}
 
-        # Trwałość: priorytet dla zmierzonych godzin z Dziennika (gdy >= 2 zapachy mają pomiary)
+        # Trwałość: użyj zmierzonych godzin gdy wszystkie mające dane mają pomiar; w przeciwnym razie nie wykluczaj Fragrantica/Parfumo
         meas_vals = [self._measured_longevity.get(int(p.id)) if p.id is not None else None for p in self._perfumes]
-        if sum(1 for v in meas_vals if v is not None) >= 2:
+        lon_vals = [p.metrics.effective_longevity_10() for p in self._perfumes]
+        has_any_lon = [m is not None or lon is not None for m, lon in zip(meas_vals, lon_vals, strict=False)]
+        if sum(1 for m in meas_vals if m is not None) >= 2 and all(
+            (m is not None) for m, any_l in zip(meas_vals, has_any_lon, strict=False) if any_l
+        ):
             mx_m = max(v for v in meas_vals if v is not None)
             winners["⏱ Trwałość"] = {i + 1 for i, v in enumerate(meas_vals) if v == mx_m}
-        else:
-            lon_vals = [p.metrics.effective_longevity_10() for p in self._perfumes]
-            if sum(1 for v in lon_vals if v is not None) >= 2:
-                mx_l = max(v for v in lon_vals if v is not None)
-                winners["⏱ Trwałość"] = {i + 1 for i, v in enumerate(lon_vals) if v == mx_l}
+        elif sum(1 for v in lon_vals if v is not None) >= 2:
+            mx_l = max(v for v in lon_vals if v is not None)
+            winners["⏱ Trwałość"] = {i + 1 for i, v in enumerate(lon_vals) if v == mx_l}
 
         sil_vals = [p.metrics.effective_sillage_10() for p in self._perfumes]
         if sum(1 for v in sil_vals if v is not None) >= 2:
@@ -384,19 +394,12 @@ class ComparePerfumesDialog(QDialog):
         user_vals = [p.user_rating if p.user_rating > 0 else None for p in self._perfumes]
         if sum(1 for v in user_vals if v is not None) >= 2:
             mx_u = max(v for v in user_vals if v is not None)
-            winners["⭐ Oceny / Tier"] = {i + 1 for i, v in enumerate(user_vals) if v == mx_u}
-        else:
-            comm_vals = [
-                (
-                    p.metrics.smart_community_score()
-                    if p.metrics.smart_community_score() is not None
-                    else None
-                )
-                for p in self._perfumes
-            ]
-            if sum(1 for v in comm_vals if v is not None) >= 2:
-                mx_c = max(v for v in comm_vals if v is not None)
-                winners["⭐ Oceny / Tier"] = {i + 1 for i, v in enumerate(comm_vals) if v == mx_c}
+            winners["👤 Moja ocena / Tier"] = {i + 1 for i, v in enumerate(user_vals) if v == mx_u}
+
+        comm_vals = [p.metrics.smart_community_score() for p in self._perfumes]
+        if sum(1 for v in comm_vals if v is not None) >= 2:
+            mx_c = max(v for v in comm_vals if v is not None)
+            winners["🌐 Ocena społeczności"] = {i + 1 for i, v in enumerate(comm_vals) if v == mx_c}
 
         return winners
 
@@ -479,16 +482,51 @@ class ComparePerfumesDialog(QDialog):
             return "Nietestowany w Arenie"
         return f"#{st.rank_index} · {st.display_score} pkt\nPewność {st.confidence_pct}% · Winrate {st.winrate_pct:.0f}% ({st.sessions_count} test.)"
 
-    def _ratings_cell(self, p: Perfume) -> str:
+    @staticmethod
+    def _price_val_with_source(p: Perfume) -> tuple[float | None, str]:
+        own_pr = parse_price_pln(p.price)
+        own_vol = parse_volume_ml(p.volume)
+        if own_pr is not None and own_pr > 0 and own_vol is not None and own_vol > 0:
+            return round((own_pr / own_vol) * 100.0, 2), "own"
+        ph_p100 = effective_perfumehub_price_per_100ml(p.metrics)
+        if ph_p100 is not None and ph_p100 > 0:
+            return round(float(ph_p100), 2), "ph"
+        eff = effective_offer_price_per_100ml(p)
+        return (round(float(eff), 2), "own") if eff is not None else (None, "")
+
+    @staticmethod
+    def _price_cell(p: Perfume) -> str:
+        base = _price_str(p)
+        if base == "—":
+            return base
+        own_pr = parse_price_pln(p.price)
+        ph_p100 = effective_perfumehub_price_per_100ml(p.metrics)
+        if own_pr is not None and own_pr > 0 and ph_p100 is None:
+            return f"{base}\n(źródło: własna)"
+        if (own_pr is None or own_pr <= 0) and ph_p100 is not None:
+            return f"{base}\n(źródło: szac. PH)"
+        return base
+
+    @staticmethod
+    def _user_rating_cell(p: Perfume) -> str:
         parts: list[str] = []
         if p.tier:
             parts.append(f"Tier {p.tier}")
         if p.user_rating > 0:
             parts.append(f"Moja: {p.user_rating:.1f}/10")
+        return "\n".join(parts) if parts else "—"
+
+    @staticmethod
+    def _community_rating_cell(p: Perfume) -> str:
+        parts: list[str] = []
         if p.metrics.fragrantica_rating is not None and p.metrics.fragrantica_rating > 0:
             parts.append(f"Fragr.: {p.metrics.fragrantica_rating:.2f}/5")
         if p.metrics.parfumo_scent is not None:
             parts.append(f"Parfumo: {p.metrics.parfumo_scent:.1f}/10")
+        return "\n".join(parts) if parts else "—"
+
+    def _ratings_cell(self, p: Perfume) -> str:
+        parts = [x for x in (self._user_rating_cell(p), self._community_rating_cell(p)) if x != "—"]
         return "\n".join(parts) if parts else "—"
 
     def _longevity_cell(self, p: Perfume) -> str:

@@ -39,6 +39,9 @@ def evaluate_batch_health(
     perfume: Perfume | None = None,
     *,
     today: date | None = None,
+    pao_fresh_months: int = 36,
+    pao_other_months: int = 60,
+    rest_months: int = 2,
 ) -> BatchHealthSummary:
     """Oblicza wiek partii, przyrost trwałości z maceracji i ostrzeżenie PAO."""
     ref = today or datetime.now(tz=UTC).astimezone().date()
@@ -51,16 +54,17 @@ def evaluate_batch_health(
     is_fresh = False
     if perfume is not None:
         is_fresh = any(a.name.strip().casefold() in _FRESH_ACCORDS for a in perfume.accords[:3])
-    pao_limit = 36 if is_fresh else 60
+    pao_limit = int(pao_fresh_months if is_fresh else pao_other_months)
+    rest_lim = int(rest_months)
     warning = ""
     if m_open is not None and m_open >= pao_limit:
         warning = f"Otwarty od {m_open} mies. (sugerowane PAO ~{pao_limit} mies.) — sprawdź nuty otwarcia"
-    elif batch.status == "resting" and m_open is not None and m_open >= 2:
+    elif batch.status == "resting" and m_open is not None and m_open >= rest_lim:
         warning = f"Odpoczywa już {m_open} mies. — gotowy do ponownego testu!"
     elif m_open is None and m_prod is not None:
-        if batch.status == "resting" and m_prod >= 2:
+        if batch.status == "resting" and m_prod >= rest_lim:
             warning = f"Nieotwarty · od produkcji {m_prod} mies. — rozważ test partii"
-        elif m_prod >= 60:
+        elif m_prod >= int(pao_other_months):
             warning = f"Partia archiwalna / vintage (od produkcji {m_prod} mies.)"
 
     return BatchHealthSummary(

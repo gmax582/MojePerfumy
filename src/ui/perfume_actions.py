@@ -40,12 +40,85 @@ def _populate_shop_submenu(
         act.triggered.connect(lambda _=False, t_sid=sid: on_select(t_sid))
 
 
-def confirm_delete_perfume(parent: QWidget, perfume: Perfume) -> bool:
-    """Wyświetla ujednolicone okno potwierdzenia usunięcia perfuma (z ochroną PlainText)."""
+def _validate_volume_input(parent: QWidget, raw: str) -> str | None:
+    """Waliduje tekst pojemności (dozwolone puste = wyczyszczenie lub wartość > 0 ml)."""
+    from src.models import parse_volume_ml  # noqa: PLC0415
+
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    if (ml := parse_volume_ml(clean)) is not None and ml > 0:
+        return clean
+    show_plain_message(
+        parent,
+        "Nieprawidłowa pojemność",
+        f"Nie rozpoznano dodatniej pojemności w „{clean}”. Wpisz np. „100ml” lub „5 ml” (puste pole czyści wartość).",
+        icon=QMessageBox.Icon.Warning,
+    )
+    return None
+
+
+def _validate_price_input(parent: QWidget, raw: str) -> str | None:
+    """Waliduje tekst ceny (dozwolone puste = wyczyszczenie lub kwota > 0)."""
+    from src.models import parse_price_pln  # noqa: PLC0415
+
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    if (val := parse_price_pln(clean)) is not None and val > 0:
+        return clean
+    show_plain_message(
+        parent,
+        "Nieprawidłowa cena",
+        f"Nie rozpoznano dodatniej kwoty w „{clean}”. Wpisz np. „299 zł” lub „49,90” (puste pole czyści wartość).",
+        icon=QMessageBox.Icon.Warning,
+    )
+    return None
+
+
+def _cascade_delete_summary(db: PerfumeDatabase | None, perfume_id: int | None) -> list[str]:
+    """Zwraca zwięzłą listę powiązanych rekordów, które zostaną usunięte kaskadowo razem z perfumem."""
+    if db is None or perfume_id is None:
+        return []
+    pid = int(perfume_id)
+    prof_id = getattr(db, "active_profile_id", None)
+    conn = getattr(db, "_conn", None)
+    if conn is None:
+        return []
+    parts: list[str] = []
+    checks = (
+        ("SELECT COUNT(*) FROM perfume_notes WHERE perfume_id = ? AND profile_id = ?", "wpisów w Dzienniku"),
+        ("SELECT COUNT(DISTINCT session_id) FROM ranking_session_items rsi JOIN ranking_sessions rs ON rs.id = rsi.session_id WHERE rsi.perfume_id = ? AND rs.profile_id = ?", "sesji Areny"),
+        ("SELECT COUNT(*) FROM decant_offers WHERE perfume_id = ? AND profile_id = ?", "ofert Straganu"),
+        ("SELECT COUNT(*) FROM batch_records WHERE perfume_id = ? AND profile_id = ?", "partii / batchy"),
+        ("SELECT COUNT(*) FROM capsule_items ci JOIN capsules c ON c.id = ci.capsule_id WHERE ci.perfume_id = ? AND c.profile_id = ?", "pozycji w Kapsułach"),
+        ("SELECT COUNT(*) FROM price_alerts WHERE perfume_id = ? AND profile_id = ?", "alertów cenowych"),
+    )
+    for sql, lbl in checks:
+        try:
+            cnt = int(conn.execute(sql, (pid, int(prof_id or 1))).fetchone()[0])
+            if cnt > 0:
+                parts.append(f"{cnt} {lbl}")
+        except Exception:  # noqa: BLE001
+            continue
+    return parts
+
+
+def confirm_delete_perfume(
+    parent: QWidget,
+    perfume: Perfume,
+    *,
+    db: PerfumeDatabase | None = None,
+) -> bool:
+    """Wyświetla ujednolicone okno potwierdzenia usunięcia perfuma (z informacją o danych kaskadowych)."""
+    details = _cascade_delete_summary(db, perfume.id)
+    body = f"Czy na pewno usunąć „{perfume.display_title}”?"
+    if details:
+        body += "\n\nZostaną również usunięte powiązane dane:\n• " + "\n• ".join(details)
     reply = show_plain_message(
         parent,
         "Usuń perfum",
-        f"Czy na pewno usunąć „{perfume.display_title}”?",
+        body,
         icon=QMessageBox.Icon.Question,
         buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         default_button=QMessageBox.StandardButton.No,
@@ -203,7 +276,7 @@ def build_perfume_context_menu(
     on_move_list: Callable[[Perfume], None],
     on_delete: Callable[[Perfume], None],
     show_toast: Callable[[str], None],
-    on_move_to_target: Callable[[Perfume, str], None] | None = None,
+    on_move_to_target: Callable[[Perfume, str], None] | None = None,  # noqa: ARG001
     on_copy_to_target: Callable[[Perfume, str, int | None], None] | None = None,
     available_shops: list[Shop] | None = None,
     on_move_to_shop: Callable[[Perfume, int], None] | None = None,
@@ -215,6 +288,14 @@ def build_perfume_context_menu(
     on_open_price_alert: Callable[[Perfume], None] | None = None,
     on_open_batch_tracker: Callable[[Perfume], None] | None = None,
     on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+    on_set_tier: Callable[[Perfume, str], None] | None = None,
+    on_set_kind: Callable[[Perfume, str], None] | None = None,
+    on_set_volume: Callable[[Perfume, str], None] | None = None,
+    on_set_price: Callable[[Perfume, str], None] | None = None,
+    on_add_tag: Callable[[Perfume, str], None] | None = None,
+    on_remove_tag: Callable[[Perfume, str], None] | None = None,
+    quick_tags: list[str] | None = None,
+    item_kinds: list[str] | None = None,
     on_filter_brand: Callable[[str], None] | None = None,
     on_open_dupe_finder: Callable[[Perfume], None] | None = None,
     on_open_decant_studio: Callable[[Perfume], None] | None = None,
@@ -334,6 +415,73 @@ def build_perfume_context_menu(
             act_custom_rem = rem_menu.addAction("Własny %...")
             act_custom_rem.triggered.connect(_prompt_single_pct)
 
+    if any((on_set_tier, on_set_kind, on_set_volume, on_set_price, on_add_tag, on_remove_tag)):
+        menu.addSeparator()
+        if on_set_tier is not None:
+            tier_m = menu.addMenu("🏅 Ustaw Tier")
+            for t_val in VALID_TIERS:
+                pref = "✓ " if perfume.tier == t_val else ""
+                tier_m.addAction(f"{pref}Tier {t_val}", lambda _=False, t=t_val: on_set_tier(perfume, t))
+            tier_m.addSeparator()
+            tier_m.addAction("✕ Wyczyść tier", lambda: on_set_tier(perfume, ""))
+        if any((on_set_kind, on_set_volume, on_set_price)):
+            meta_m = menu.addMenu("🧴 Forma / Pojemność / Cena")
+            if on_set_kind is not None:
+                for kind in (item_kinds or ()):
+                    if not kind:
+                        continue
+                    pref = "✓ " if perfume.item_kind == kind else ""
+                    meta_m.addAction(f"{pref}{escape_qt_mnemonic(kind)}", lambda _=False, k=kind: on_set_kind(perfume, k))
+                meta_m.addAction("✕ Wyczyść formę", lambda: on_set_kind(perfume, ""))
+            if on_set_volume is not None:
+                meta_m.addSeparator()
+
+                def _prompt_single_vol() -> None:
+                    txt, ok = QInputDialog.getText(
+                        parent,
+                        "Ustaw pojemność",
+                        f"Pojemność dla „{perfume.display_title}” (puste = wyczyść):",
+                        text=perfume.volume,
+                    )
+                    if ok and (val := _validate_volume_input(parent, txt)) is not None:
+                        on_set_volume(perfume, val)
+
+                meta_m.addAction("📏 Ustaw pojemność...", _prompt_single_vol)
+            if on_set_price is not None:
+                meta_m.addSeparator()
+
+                def _prompt_single_price() -> None:
+                    txt, ok = QInputDialog.getText(
+                        parent,
+                        "Ustaw cenę",
+                        f"Cena (zł) dla „{perfume.display_title}” (puste = wyczyść):",
+                        text=perfume.price,
+                    )
+                    if ok and (val := _validate_price_input(parent, txt)) is not None:
+                        on_set_price(perfume, val)
+
+                meta_m.addAction("💰 Ustaw cenę (zł)...", _prompt_single_price)
+        if on_add_tag is not None or on_remove_tag is not None:
+            tag_m = menu.addMenu("🏷 Tagi")
+            existing_cf = {t.casefold() for t in (perfume.user_tags or ())}
+            if on_add_tag is not None:
+                add_s = tag_m.addMenu("＋ Dodaj tag")
+                for tg in (quick_tags or ()):
+                    if tg.casefold() not in existing_cf:
+                        add_s.addAction(escape_qt_mnemonic(tg), lambda _=False, x=tg: on_add_tag(perfume, x))
+                add_s.addSeparator()
+
+                def _prompt_single_add_tag() -> None:
+                    txt, ok = QInputDialog.getText(parent, "Dodaj tag", "Nazwa tagu:")
+                    if ok and txt.strip():
+                        on_add_tag(perfume, txt.strip())
+
+                add_s.addAction("Własny tag...", _prompt_single_add_tag)
+            if on_remove_tag is not None and perfume.user_tags:
+                rem_s = tag_m.addMenu("− Usuń tag")
+                for tg in perfume.user_tags:
+                    rem_s.addAction(escape_qt_mnemonic(tg), lambda _=False, x=tg: on_remove_tag(perfume, x))
+
     if target_list.dragEnabled() and target_list.count() > 1:
         menu.addSeparator()
         act_pos = menu.addAction("↕ Ustaw pozycję w rankingu (#N)...")
@@ -346,16 +494,14 @@ def build_perfume_context_menu(
     menu.addSeparator()
     copy_cb = on_copy_to_target
     if list_type == "shop":
+        act_wl = menu.addAction("📋 Kopiuj na Listę Życzeń")
+        act_own = menu.addAction("📋 Kupiłem! Kopiuj do Kolekcji")
         if copy_cb is not None:
-            act_wl = menu.addAction("📋 Kopiuj na Listę Życzeń")
             act_wl.triggered.connect(lambda: copy_cb(perfume, "wishlist", None))
-            act_own = menu.addAction("📋 Kupiłem! Kopiuj do Kolekcji")
             act_own.triggered.connect(lambda: copy_cb(perfume, "owned", None))
-        elif on_move_to_target is not None:
-            act_wl = menu.addAction("📋 Kopiuj na Listę Życzeń")
-            act_wl.triggered.connect(lambda: on_move_to_target(perfume, "wishlist"))
-            act_own = menu.addAction("📋 Kupiłem! Kopiuj do Kolekcji")
-            act_own.triggered.connect(lambda: on_move_to_target(perfume, "owned"))
+        else:
+            act_wl.setEnabled(False)
+            act_own.setEnabled(False)
         if available_shops:
             other_shops = [s for s in available_shops if s.id is not None and s.id != perfume.shop_id]
             if other_shops and copy_cb is not None:
@@ -448,6 +594,14 @@ def exec_perfume_context_menu(
     on_open_price_alert: Callable[[Perfume], None] | None = None,
     on_open_batch_tracker: Callable[[Perfume], None] | None = None,
     on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+    on_set_tier: Callable[[Perfume, str], None] | None = None,
+    on_set_kind: Callable[[Perfume, str], None] | None = None,
+    on_set_volume: Callable[[Perfume, str], None] | None = None,
+    on_set_price: Callable[[Perfume, str], None] | None = None,
+    on_add_tag: Callable[[Perfume, str], None] | None = None,
+    on_remove_tag: Callable[[Perfume, str], None] | None = None,
+    quick_tags: list[str] | None = None,
+    item_kinds: list[str] | None = None,
     on_filter_brand: Callable[[str], None] | None = None,
     on_open_dupe_finder: Callable[[Perfume], None] | None = None,
     on_open_decant_studio: Callable[[Perfume], None] | None = None,
@@ -480,6 +634,14 @@ def exec_perfume_context_menu(
         on_open_price_alert=on_open_price_alert,
         on_open_batch_tracker=on_open_batch_tracker,
         on_set_remaining_pct=on_set_remaining_pct,
+        on_set_tier=on_set_tier,
+        on_set_kind=on_set_kind,
+        on_set_volume=on_set_volume,
+        on_set_price=on_set_price,
+        on_add_tag=on_add_tag,
+        on_remove_tag=on_remove_tag,
+        quick_tags=quick_tags,
+        item_kinds=item_kinds,
         on_filter_brand=on_filter_brand,
         on_open_dupe_finder=on_open_dupe_finder,
         on_open_decant_studio=on_open_decant_studio,
@@ -515,7 +677,7 @@ def exec_batch_context_menu(
     on_send_to_cart: Callable[[], None] | None = None,
     on_add_to_capsule: Callable[[], None] | None = None,
     on_create_price_alerts: Callable[[], None] | None = None,
-    on_move_to_target: Callable[[str], None] | None = None,
+    on_move_to_target: Callable[[str], None] | None = None,  # noqa: ARG001
     on_copy_to_target: Callable[[str, int | None], None] | None = None,
     available_shops: list[Shop] | None = None,
     current_shop_id: int | None = None,
@@ -554,10 +716,10 @@ def exec_batch_context_menu(
             txt, ok = QInputDialog.getText(
                 parent,
                 "Ustaw pojemność zbiorczo",
-                f"Podaj pojemność dla {count} zaznaczonych pozycji (np. 100ml, 5ml, 2ml):",
+                f"Podaj pojemność dla {count} zaznaczonych pozycji (np. 100ml, 5ml; puste = wyczyść):",
             )
-            if ok and txt.strip():
-                on_set_volume(txt.strip())
+            if ok and (val := _validate_volume_input(parent, txt)) is not None:
+                on_set_volume(val)
 
         act_vol = kind_menu.addAction("📏 Ustaw pojemność...")
         act_vol.triggered.connect(_prompt_vol)
@@ -573,10 +735,10 @@ def exec_batch_context_menu(
             txt, ok = QInputDialog.getText(
                 parent,
                 "Ustaw cenę zbiorczo",
-                f"Podaj cenę (zł) dla {count} zaznaczonych pozycji (np. 299 zł):",
+                f"Podaj cenę (zł) dla {count} zaznaczonych pozycji (np. 299 zł; puste = wyczyść):",
             )
-            if ok and txt.strip():
-                on_set_price(txt.strip())
+            if ok and (val := _validate_price_input(parent, txt)) is not None:
+                on_set_price(val)
 
         kind_menu.addAction("💰 Ustaw cenę (zł)...", _prompt_price)
         kind_menu.addAction("✕ Wyczyść cenę", lambda: on_set_price(""))
@@ -669,16 +831,14 @@ def exec_batch_context_menu(
 
     batch_copy_cb = on_copy_to_target
     if list_type == "shop":
+        act_wl = menu.addAction(f"📋 Kopiuj zaznaczone na Listę Życzeń ({count})")
+        act_own = menu.addAction(f"📋 Kupiłem! Kopiuj zaznaczone do Kolekcji ({count})")
         if batch_copy_cb is not None:
-            act_wl = menu.addAction(f"📋 Kopiuj zaznaczone na Listę Życzeń ({count})")
             act_wl.triggered.connect(lambda: batch_copy_cb("wishlist", None))
-            act_own = menu.addAction(f"📋 Kupiłem! Kopiuj zaznaczone do Kolekcji ({count})")
             act_own.triggered.connect(lambda: batch_copy_cb("owned", None))
-        elif on_move_to_target is not None:
-            act_wl = menu.addAction(f"📋 Kopiuj zaznaczone na Listę Życzeń ({count})")
-            act_wl.triggered.connect(lambda: on_move_to_target("wishlist"))
-            act_own = menu.addAction(f"📋 Kupiłem! Kopiuj zaznaczone do Kolekcji ({count})")
-            act_own.triggered.connect(lambda: on_move_to_target("owned"))
+        else:
+            act_wl.setEnabled(False)
+            act_own.setEnabled(False)
         if available_shops:
             target_shops = [s for s in available_shops if s.id is not None and s.id != current_shop_id]
             if target_shops and batch_copy_cb is not None:

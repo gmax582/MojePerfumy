@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSpinBox,
@@ -39,9 +40,10 @@ from src.perfumehub_importer import (
     is_valid_perfumehub_listing_url,
     scan_perfumehub_listing,
 )
+from src.ui.saved_views import profile_pref_key, read_profile_pref
 from src.ui.shop_dialogs import ALL_SHOPS_ID, NEW_SHOP_SENTINEL
 from src.ui.shop_picker_widget import populate_shop_target_combo, validate_new_shop_name
-from src.ui.widgets import install_no_wheel_without_focus, set_plain_text_format
+from src.ui.widgets import install_no_wheel_without_focus, set_plain_text_format, show_plain_message
 
 
 class _NumericSortItem(QTableWidgetItem):
@@ -119,6 +121,7 @@ class PerfumeHubImportDialog(QDialog):
         initial_url: str = "",
         get_setting_cb=None,
         set_setting_cb=None,
+        profile_id: int | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -133,6 +136,9 @@ class PerfumeHubImportDialog(QDialog):
         self._shop_perfumes = list(all_shop_perfumes or [])
         self._get_setting = get_setting_cb
         self._set_setting = set_setting_cb
+        self._profile_id = profile_id
+        self._recent_urls: list[str] = []
+        self._manual_check_overrides: set[int] = set()
         self._shop_idx_cache: dict[int | None, PerfumeMatchIndex] = {}
         self._offers: list[PerfumeHubImportedOffer] = []
         self._chosen_variants: dict[int, PerfumeHubVariant] = {}
@@ -204,10 +210,15 @@ class PerfumeHubImportDialog(QDialog):
         # URL + opcje
         url_row = QHBoxLayout()
         url_row.addWidget(QLabel("Link PerfumeHub:"))
+        self._url_combo = QComboBox()
+        self._url_combo.setEditable(True)
         self._url_edit = QLineEdit(prefill_url)
         self._url_edit.setPlaceholderText("https://perfumehub.pl/marki/al-haramain?genders%5B%5D=male&genders%5B%5D=unisex")
         self._url_edit.setClearButtonEnabled(True)
-        url_row.addWidget(self._url_edit, 1)
+        self._url_combo.setLineEdit(self._url_edit)
+        if prefill_url:
+            self._url_edit.setText(prefill_url)
+        url_row.addWidget(self._url_combo, 1)
         self._btn_scan = QPushButton("🔍 Skanuj link")
         self._btn_scan.setProperty("variant", "primary")
         self._btn_scan.clicked.connect(self._on_start_scan)
@@ -318,6 +329,15 @@ class PerfumeHubImportDialog(QDialog):
         self._btn_sel_all.clicked.connect(lambda: self._set_all_checked(True))
         self._btn_sel_none = QPushButton("Odznacz widoczne")
         self._btn_sel_none.clicked.connect(lambda: self._set_all_checked(False))
+        from PySide6.QtWidgets import QMenu  # noqa: PLC0415
+
+        self._btn_variants_preset = QPushButton("Warianty ▾")
+        self._btn_variants_preset.setToolTip("Zbiorczo wybiera wariant (respektując filtry rozmiaru/formy)")
+        var_menu = QMenu(self._btn_variants_preset)
+        var_menu.addAction("Najtańsze zł/100ml", lambda: self._apply_variant_preset("per_100ml"))
+        var_menu.addAction("Najtańsza cena całkowita", lambda: self._apply_variant_preset("price_total"))
+        var_menu.addAction("Największa pojemność (ml)", lambda: self._apply_variant_preset("max_ml"))
+        self._btn_variants_preset.setMenu(var_menu)
         self._btn_open_offer = QPushButton("↗ Otwórz ofertę")
         self._btn_open_offer.setEnabled(False)
         self._btn_open_offer.clicked.connect(self._on_open_selected_offer)
@@ -326,6 +346,7 @@ class PerfumeHubImportDialog(QDialog):
         sel_row.addWidget(self._search_edit, 1)
         sel_row.addWidget(self._dup_filter_combo)
         sel_row.addWidget(self._btn_refilter_local)
+        sel_row.addWidget(self._btn_variants_preset)
         sel_row.addWidget(self._btn_sel_new)
         sel_row.addWidget(self._btn_sel_all)
         sel_row.addWidget(self._btn_sel_none)
@@ -334,9 +355,9 @@ class PerfumeHubImportDialog(QDialog):
         root.addLayout(sel_row)
 
         # Tabela wyników
-        self._table = QTableWidget(0, 8)
+        self._table = QTableWidget(0, 9)
         self._table.setHorizontalHeaderLabels(
-            ["✓", "Nazwa", "Marka", "Płeć", "Status", "Wybrany wariant", "Cena / zł/100ml", "Dostępne pojemności"]
+            ["✓", "Nazwa", "Marka", "Płeć", "Status", "Wybrany wariant", "Cena (zł)", "zł/100ml", "Dostępne pojemności"]
         )
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -349,15 +370,17 @@ class PerfumeHubImportDialog(QDialog):
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
-        self._table.itemChanged.connect(self._update_selected_counter)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        self._table.itemChanged.connect(self._on_table_item_changed)
         root.addWidget(self._table, 1)
 
         btns = QHBoxLayout()
         btns.addStretch()
         btn_cancel = QPushButton("Anuluj")
         btn_cancel.clicked.connect(self.reject)
-        self._btn_save = QPushButton("🛒 Dodaj zaznaczone do sklepu")
+        self._btn_save = QPushButton("🛒 Dodaj zaznaczone (0)")
         self._btn_save.setProperty("variant", "primary")
         self._btn_save.setEnabled(False)
         self._btn_save.clicked.connect(self._on_accept)
@@ -407,12 +430,15 @@ class PerfumeHubImportDialog(QDialog):
         if idx is not None and self._offers[idx].url:
             open_external_url(self._offers[idx].url)
 
+    def _prefs_key(self) -> str:
+        return profile_pref_key("ph_import_prefs", self._profile_id)
+
     def _load_scan_prefs(self) -> None:
         if self._get_setting is None:
             return
         import json  # noqa: PLC0415
 
-        raw = self._get_setting("ph_import_prefs", "")
+        raw = read_profile_pref(self._get_setting, "ph_import_prefs", self._profile_id, "")
         if not raw:
             return
         try:
@@ -421,6 +447,15 @@ class PerfumeHubImportDialog(QDialog):
             return
         if not isinstance(data, dict):
             return
+        if isinstance(data.get("recent_urls"), list):
+            self._recent_urls = [str(u).strip() for u in data["recent_urls"] if str(u).strip()][:10]
+            if hasattr(self, "_url_combo"):
+                cur_text = self._url_edit.text()
+                self._url_combo.blockSignals(True)
+                self._url_combo.clear()
+                self._url_combo.addItems(self._recent_urls)
+                self._url_edit.setText(cur_text)
+                self._url_combo.blockSignals(False)
         if isinstance(data.get("min_ml"), (int, float)):
             self._min_ml_spin.setValue(int(data["min_ml"]))
         if isinstance(data.get("min_p100"), (int, float)):
@@ -458,8 +493,70 @@ class PerfumeHubImportDialog(QDialog):
             "skip_owned": self._chk_skip_owned.isChecked(),
             "enrich_rest": self._chk_enrich_rest.isChecked(),
             "max_items": int(self._max_items_spin.value()) if hasattr(self, "_max_items_spin") else 0,
+            "recent_urls": list(self._recent_urls[:10]),
         }
-        self._set_setting("ph_import_prefs", json.dumps(payload, ensure_ascii=False))
+        self._set_setting(self._prefs_key(), json.dumps(payload, ensure_ascii=False))
+
+    def _record_recent_url(self, url: str) -> None:
+        clean = url.strip()
+        if not clean:
+            return
+        self._recent_urls = [clean, *[u for u in self._recent_urls if u != clean]][:10]
+        if hasattr(self, "_url_combo"):
+            self._url_combo.blockSignals(True)
+            self._url_combo.clear()
+            self._url_combo.addItems(self._recent_urls)
+            self._url_edit.setText(clean)
+            self._url_combo.blockSignals(False)
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == 0:
+            idx = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(idx, int):
+                self._manual_check_overrides.add(idx)
+        self._update_selected_counter()
+
+    def _apply_variant_preset(self, mode: str) -> None:
+        from src.perfumehub_importer import is_damaged_variant  # noqa: PLC0415
+
+        min_ml = float(self._min_ml_spin.value())
+        allow_testers = self._chk_testers.isChecked()
+        allow_damaged = self._chk_damaged.isChecked()
+        allow_refills = self._chk_refills.isChecked()
+        allow_sets = self._chk_sets.isChecked()
+        for row in range(self._table.rowCount()):
+            idx = self._offer_index_for_row(row)
+            if idx is None:
+                continue
+            off = self._offers[idx]
+            candidates = [
+                (vi, v)
+                for vi, v in enumerate(off.matching_variants)
+                if v.volume_ml >= min_ml
+                and ((v.kind or "").strip().casefold() != "tester" or allow_testers)
+                and ((v.kind or "").strip().casefold() != "wkład" or allow_refills)
+                and ((v.kind or "").strip().casefold() != "zestaw" or allow_sets)
+                and (
+                    allow_damaged
+                    or not is_damaged_variant(v, product_name=off.display_name if len(off.matching_variants) == 1 else "")
+                )
+            ]
+            if not candidates:
+                candidates = list(enumerate(off.matching_variants))
+            if not candidates:
+                continue
+            if mode == "per_100ml":
+                best_vi, _best_v = min(candidates, key=lambda pair: (pair[1].per_100ml, pair[1].price_pln))
+            elif mode == "price_total":
+                best_vi, _best_v = min(candidates, key=lambda pair: (pair[1].price_pln, pair[1].per_100ml))
+            else:
+                best_vi, _best_v = max(candidates, key=lambda pair: (pair[1].volume_ml, -pair[1].per_100ml))
+            w = self._table.cellWidget(row, 5)
+            if isinstance(w, QComboBox):
+                w.blockSignals(True)
+                w.setCurrentIndex(best_vi)
+                w.blockSignals(False)
+            self._on_variant_combo_changed(idx, best_vi)
 
     def _apply_results_filter(self, *, keep_visible_offer_idx: int | None = None) -> None:
         from src.perfumehub_importer import is_damaged_variant  # noqa: PLC0415
@@ -512,8 +609,9 @@ class PerfumeHubImportDialog(QDialog):
                 continue
             offer = self._offers[idx]
             dup = self._is_duplicate_offer(offer)
-            it0.setCheckState(Qt.CheckState.Unchecked if dup else Qt.CheckState.Checked)
-            it0.setToolTip(f"Pominięto domyślnie ({dup})" if dup else "Zaznaczono do dodania")
+            if idx not in self._manual_check_overrides:
+                it0.setCheckState(Qt.CheckState.Unchecked if dup else Qt.CheckState.Checked)
+                it0.setToolTip(f"Pominięto domyślnie ({dup})" if dup else "Zaznaczono do dodania")
             it_st = self._table.item(row, 4)
             if it_st is not None:
                 it_st.setText(f"⚠ {dup}" if dup else "✓ Nowy")
@@ -558,6 +656,7 @@ class PerfumeHubImportDialog(QDialog):
         extra = f" (ukrytych: {hidden_selected})" if hidden_selected else ""
         self._selected_lbl.setText(f"Zaznaczono: {selected} / {len(self._offers)}{extra}")
         scanning = self._worker is not None and self._worker.isRunning()
+        self._btn_save.setText(f"🛒 Dodaj zaznaczone ({selected})")
         self._btn_save.setEnabled(selected > 0 and not scanning)
 
     def _on_start_scan(self) -> None:
@@ -573,12 +672,14 @@ class PerfumeHubImportDialog(QDialog):
             self._status_lbl.setText("⚠ Minimalna cena za 100 ml nie może być większa od maksymalnej.")
             return
         self._status_lbl.setStyleSheet("")
+        self._record_recent_url(url)
         self._save_scan_prefs()
         self._stop_worker()
 
         self._offers.clear()
         self._chosen_variants.clear()
         self._seen_offer_urls.clear()
+        self._manual_check_overrides.clear()
         self._table.setSortingEnabled(False)
         self._table.setRowCount(0)
         self._progress.setRange(0, 0)  # tryb nieokreślony podczas pobierania listingu
@@ -646,7 +747,12 @@ class PerfumeHubImportDialog(QDialog):
                 self._table.setItem(
                     row,
                     6,
-                    _NumericSortItem(f"{chosen.price_pln:.2f} zł / {chosen.per_100ml:.0f} zł/100ml", float(chosen.per_100ml)),
+                    _NumericSortItem(f"{chosen.price_pln:.2f} zł", float(chosen.price_pln)),
+                )
+                self._table.setItem(
+                    row,
+                    7,
+                    _NumericSortItem(f"{chosen.per_100ml:.0f} zł/100ml", float(chosen.per_100ml)),
                 )
                 self._table.blockSignals(False)
                 break
@@ -699,9 +805,14 @@ class PerfumeHubImportDialog(QDialog):
         self._table.setItem(
             row,
             6,
-            _NumericSortItem(f"{best.price_pln:.2f} zł / {best.per_100ml:.0f} zł/100ml", float(best.per_100ml)),
+            _NumericSortItem(f"{best.price_pln:.2f} zł", float(best.price_pln)),
         )
-        self._table.setItem(row, 7, QTableWidgetItem(avail_txt))
+        self._table.setItem(
+            row,
+            7,
+            _NumericSortItem(f"{best.per_100ml:.0f} zł/100ml", float(best.per_100ml)),
+        )
+        self._table.setItem(row, 8, QTableWidgetItem(avail_txt))
         self._table.blockSignals(False)
         if was_sorting:
             self._table.setSortingEnabled(True)
@@ -736,16 +847,47 @@ class PerfumeHubImportDialog(QDialog):
 
     def _on_accept(self) -> None:
         chosen: list[PerfumeHubImportedOffer] = []
+        hidden_checked = 0
         for row in range(self._table.rowCount()):
             it = self._table.item(row, 0)
             if it is None or it.checkState() != Qt.CheckState.Checked:
                 continue
+            if self._table.isRowHidden(row):
+                hidden_checked += 1
             idx = self._offer_index_for_row(row)
             if idx is None:
                 continue
             off = self._offers[idx]
             sel_var = self._chosen_variants.get(idx)
             chosen.append(replace(off, best_variant=sel_var) if sel_var is not None and sel_var != off.best_variant else off)
+        if hidden_checked > 0:
+            reply_hid = show_plain_message(
+                self,
+                "Ukryte zaznaczone oferty",
+                f"Masz zaznaczonych {hidden_checked} pozycji ukrytych przez aktywny filtr widoku.\n\n"
+                "• Tak — pomiń ukryte i dodaj tylko widoczne\n"
+                "• Nie — dodaj wszystkie zaznaczone (w tym ukryte)\n"
+                "• Anuluj — wróć do tabeli",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                default_button=QMessageBox.StandardButton.Yes,
+            )
+            if reply_hid == QMessageBox.StandardButton.Cancel:
+                return
+            if reply_hid == QMessageBox.StandardButton.Yes:
+                chosen = []
+                for row in range(self._table.rowCount()):
+                    if self._table.isRowHidden(row):
+                        continue
+                    it = self._table.item(row, 0)
+                    if it is None or it.checkState() != Qt.CheckState.Checked:
+                        continue
+                    idx = self._offer_index_for_row(row)
+                    if idx is None:
+                        continue
+                    off = self._offers[idx]
+                    sel_var = self._chosen_variants.get(idx)
+                    chosen.append(replace(off, best_variant=sel_var) if sel_var is not None and sel_var != off.best_variant else off)
         if not chosen:
             return
         data = self._shop_combo.currentData()
@@ -768,6 +910,7 @@ class PerfumeHubImportDialog(QDialog):
             new_shop_name=new_shop_name,
             auto_enrich_rest=self._chk_enrich_rest.isChecked(),
         )
+        self._save_scan_prefs()
         self.accept()
 
     def reject(self) -> None:

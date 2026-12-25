@@ -755,6 +755,8 @@ class PerfumeDatabase(
         family: str | None = None,
         subfamily: str | None = None,
         description: str | None = None,
+        accords: list[Accord] | None = None,
+        notes: PerfumeNotes | None = None,
         profile_id: int | None = None,
     ) -> None:
         """Atomowo zapisuje pola użytkownika oraz (opcjonalnie) ręczne metryki/specyfikację w jednej transakcji."""
@@ -840,6 +842,12 @@ class PerfumeDatabase(
             if raw_val is not None:
                 fields.append(f"{col_name} = ?")
                 values.append(raw_val.strip())
+        if accords is not None:
+            fields.append("accords_json = ?")
+            values.append(json.dumps([a.to_dict() for a in accords], ensure_ascii=False))
+        if notes is not None:
+            fields.append("notes_json = ?")
+            values.append(json.dumps(notes.to_dict(), ensure_ascii=False))
 
         if len(fields) <= 1:
             return
@@ -1143,6 +1151,7 @@ class PerfumeDatabase(
         perfume_ids: Iterable[int],
         *,
         tier: str | None = None,
+        user_rating: float | None = None,
         item_kind: str | None = None,
         volume: str | None = None,
         price: str | None = None,
@@ -1174,6 +1183,9 @@ class PerfumeDatabase(
         if clean_tier is not None:
             static_fields.append("tier = ?")
             static_values.append(clean_tier)
+        if user_rating is not None:
+            static_fields.append("user_rating = ?")
+            static_values.append(max(0.0, min(10.0, round(float(user_rating), 1))))
         if item_kind is not None:
             static_fields.append("item_kind = ?")
             static_values.append(item_kind.strip())

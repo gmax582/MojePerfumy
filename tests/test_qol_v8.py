@@ -254,7 +254,8 @@ def test_p3_bulk_import_and_dedupe_editability_and_non_destructive_send() -> Non
 
         wl._kept_table.item(0, 1).setText("15 ml")
         wl._kept_table.item(0, 2).setText("120 zł")
-        wl._chk_rm_wishlist.setChecked(not wl._chk_rm_wishlist.isChecked())
+        with patch("src.ui.wishlist_tab.show_plain_message", return_value=QMessageBox.StandardButton.Yes):
+            wl._chk_rm_wishlist.setChecked(not wl._chk_rm_wishlist.isChecked())
         app.processEvents()
         # Po zmianie opcji filtru deduplikacja uruchamia się ponownie automatycznie
         assert wl._kept_table.rowCount() == 1
@@ -333,11 +334,9 @@ def test_p4_arena_filters_sort_plan_blotter_remove_slot_and_history_undo() -> No
         arena._on_remove_slot(2)
         assert len(arena._current_items) == 2
 
-        # Podgląd zmian w zastosowaniu sugerowanych tierów
-        with patch("src.ui.ranking_arena_views_mixin.show_plain_message", return_value=QMessageBox.StandardButton.No) as mbox:
+        # Podgląd zmian w zastosowaniu sugerowanych tierów (checkable QDialog od v28)
+        with patch("src.ui.ranking_arena_views_mixin.QDialog.exec", return_value=QDialog.DialogCode.Rejected):
             arena._on_apply_suggested_tiers()
-            if mbox.called:
-                assert "→" in mbox.call_args.args[2]
 
         # Filtr historii i klonowanie
         arena._history_search_edit.setText("wieczorny")

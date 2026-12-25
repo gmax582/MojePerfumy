@@ -94,8 +94,12 @@ def recommend_sotd(
     now_ref = _to_naive_local(now_dt) if now_dt is not None else datetime.now(tz=UTC).astimezone().replace(tzinfo=None)
     worn_map = last_worn_at or {}
     arena_map = arena_stats_by_id or {}
-    tag_clean = normalize_key(tag)
-    tag_pat = re.compile(rf"(?<![a-z0-9]){re.escape(tag_clean)}") if tag_clean else None
+    from src.collection_filter import parse_search_query  # noqa: PLC0415
+
+    tag_inc_tokens, tag_exc_tokens = parse_search_query(tag)
+    tag_inc_pats = [re.compile(rf"(?<![a-z0-9]){re.escape(t)}") for t in tag_inc_tokens]
+    tag_exc_pats = [re.compile(rf"(?<![a-z0-9]){re.escape(t)}") for t in tag_exc_tokens]
+    tag_pat = tag_inc_pats[0] if len(tag_inc_pats) == 1 else None
     skip_days = max(0, int(skip_recent_days))
 
     scored: list[tuple[bool, SotdRecommendation]] = []
@@ -131,26 +135,38 @@ def recommend_sotd(
             else:
                 score += 4.0
 
-        # 3. Dopasowanie tagu / okazji / akordu / nut (bez diakrytyków, od granicy słowa)
+        # 3. Dopasowanie tagów / okazji / akordów / nut (AND dla fraz + wykluczanie '-słowo')
         tag_matched = False
-        if tag_pat is not None:
+        if tag_inc_pats or tag_exc_pats:
             user_tags_norm = [normalize_key(t) for t in p.user_tags]
             accords_norm = [normalize_key(a.name) for a in p.accords[:8]]
             notes_norm = [normalize_key(n) for n in p.notes.all_notes()]
-            if any(tag_pat.search(t) for t in user_tags_norm):
-                score += 28.0
+            all_searchable = [*user_tags_norm, *accords_norm, *notes_norm, normalize_key(p.display_title)]
+            excluded_hit = any(any(ep.search(x) for x in all_searchable) for ep in tag_exc_pats)
+            if excluded_hit:
+                continue
+            if not tag_inc_pats:
                 tag_matched = True
-                reasons.append(f"Tag: {tag.strip()}")
-            elif any(tag_pat.search(a) for a in accords_norm):
-                score += 18.0
-                tag_matched = True
-                reasons.append(f"Akord: {tag.strip()}")
-            elif any(tag_pat.search(n) for n in notes_norm):
-                score += 14.0
-                tag_matched = True
-                reasons.append(f"Nuta: {tag.strip()}")
             else:
-                score -= 14.0
+                hits_all = True
+                hit_kind = ""
+                for pat in tag_inc_pats:
+                    if any(pat.search(t) for t in user_tags_norm):
+                        hit_kind = hit_kind or "Tag"
+                    elif any(pat.search(a) for a in accords_norm):
+                        hit_kind = hit_kind or "Akord"
+                    elif any(pat.search(n) for n in notes_norm):
+                        hit_kind = hit_kind or "Nuta"
+                    else:
+                        hits_all = False
+                        break
+                if hits_all:
+                    score += 28.0 if hit_kind == "Tag" else (18.0 if hit_kind == "Akord" else 14.0)
+                    tag_matched = True
+                    reasons.append(f"{hit_kind}: {tag.strip()}")
+                else:
+                    score -= 14.0
+        _ = tag_pat
 
         # 4. Jakość zapachu: Arena Bradley-Terry > własna ocena > Fragrantica (fallback)
         st = arena_map.get(pid)
@@ -202,7 +218,7 @@ def recommend_sotd(
             if wind >= 25.0 and ((lon is not None and lon >= 7.0) or (sil is not None and sil >= 7.0)):
                 score += 3.5
                 reasons.append("trzyma bazę na wietrze")
-            if precip >= 0.5:
+            if precip >= 0.2 or str(getattr(weather, "condition", "")).casefold() in ("deszcz", "burza"):
                 acc_low = {a.name.strip().casefold() for a in p.accords[:5]}
                 if acc_low & {"woody", "drzewny", "amber", "ambrowy", "warm spicy", "ciepły korzenny", "vanilla", "waniliowy"}:
                     score += 3.0
@@ -215,7 +231,7 @@ def recommend_sotd(
         rec = SotdRecommendation(perfume=p, score=round(score, 2), reasons=final_reasons, days_since_worn=days_ago)
         scored.append((tag_matched, rec))
 
-    if tag_clean:
+    if tag_inc_pats:
         matching_only = [rec for matched, rec in scored if matched]
         matching_only.sort(key=lambda r: (-r.score, r.perfume.rank_position, r.perfume.id or 0))
         return matching_only[: max(1, int(top_k))]

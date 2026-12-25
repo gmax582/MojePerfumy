@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -37,14 +37,46 @@ class _PriceSparklineWidget(QWidget):
         super().__init__(parent)
         self._palette = palette
         self._points: list[tuple[float, bool, bool]] = []  # (per_100ml, is_atl, is_outlier)
+        self._labels: list[str] = []
+        self._timestamps: list[float] = []
+        self._coords: list[QPointF] = []
         self._median: float | None = None
-        self.setFixedHeight(78)
-        self.setMinimumWidth(240)
+        self.setMouseTracking(True)
+        self.setFixedHeight(96)
+        self.setMinimumWidth(260)
 
-    def set_series(self, points: Sequence[tuple[float, bool, bool]], median: float | None) -> None:
+    def set_series(
+        self,
+        points: Sequence[tuple[float, bool, bool]],
+        median: float | None,
+        *,
+        labels: Sequence[str] = (),
+        timestamps: Sequence[float] = (),
+    ) -> None:
         self._points = list(points)
+        self._labels = list(labels)
+        self._timestamps = list(timestamps)
         self._median = median
         self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        if not self._coords or not self._points:
+            return
+        pos = event.position()
+        best_i = -1
+        best_d = 18.0
+        for i, pt in enumerate(self._coords):
+            d = ((pt.x() - pos.x()) ** 2 + (pt.y() - pos.y()) ** 2) ** 0.5
+            if d < best_d:
+                best_d = d
+                best_i = i
+        if best_i >= 0:
+            val, is_atl, is_out = self._points[best_i]
+            lbl = self._labels[best_i] if best_i < len(self._labels) else ""
+            tag = " · ⚠ anomalia" if is_out else (" · ★ ATL" if is_atl else "")
+            self.setToolTip(f"{lbl}\n{val:.2f} zł / 100 ml{tag}".strip())
+        else:
+            self.setToolTip("Krzywa ceny/100ml · linia przerywana = mediana · zielony = ATL · pomarańczowy = anomalia")
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -55,6 +87,7 @@ class _PriceSparklineWidget(QWidget):
         painter.drawRoundedRect(rect, 8, 8)
 
         if not self._points:
+            self._coords = []
             painter.setPen(QColor(self._palette.text_muted))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Brak punktów do wykresu")
             return
@@ -66,22 +99,43 @@ class _PriceSparklineWidget(QWidget):
             vmin = min(vmin, self._median)
             vmax = max(vmax, self._median)
         span = max(1e-6, vmax - vmin)
-        pad_x, pad_y = 14.0, 12.0
-        w = max(10.0, rect.width() - 2 * pad_x)
-        h = max(10.0, rect.height() - 2 * pad_y)
+        pad_left, pad_right, pad_top, pad_bottom = 58.0, 14.0, 12.0, 22.0
+        w = max(10.0, rect.width() - pad_left - pad_right)
+        h = max(10.0, rect.height() - pad_top - pad_bottom)
+        use_time = len(self._timestamps) == len(self._points) and len(self._points) >= 2
+        tmin = min(self._timestamps) if use_time else 0.0
+        tspan = (max(self._timestamps) - tmin) if use_time else 0.0
+        if tspan <= 0.0:
+            use_time = False
 
         def _xy(idx: int, val: float) -> QPointF:
-            x = rect.left() + pad_x + (w * idx / max(1, len(self._points) - 1) if len(self._points) > 1 else w / 2.0)
-            y = rect.top() + pad_y + h * (1.0 - (val - vmin) / span) if vmax > vmin else rect.top() + pad_y + h / 2.0
+            if use_time:
+                fx = (self._timestamps[idx] - tmin) / tspan
+            else:
+                fx = idx / max(1, len(self._points) - 1) if len(self._points) > 1 else 0.5
+            x = rect.left() + pad_left + w * fx
+            y = rect.top() + pad_top + h * (1.0 - (val - vmin) / span) if vmax > vmin else rect.top() + pad_top + h / 2.0
             return QPointF(x, y)
+
+        font = painter.font()
+        font.setPointSize(max(7, font.pointSize() - 2))
+        painter.setFont(font)
+        painter.setPen(QColor(self._palette.text_muted))
+        painter.drawText(QRectF(rect.left() + 4, rect.top() + 4, pad_left - 8, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{vmax:.0f} zł")
+        painter.drawText(QRectF(rect.left() + 4, rect.bottom() - pad_bottom - 10, pad_left - 8, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{vmin:.0f} zł")
+        if self._labels:
+            painter.drawText(QRectF(rect.left() + pad_left, rect.bottom() - 18, w * 0.48, 15), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._labels[0][:10])
+            if len(self._labels) > 1:
+                painter.drawText(QRectF(rect.left() + pad_left + w * 0.52, rect.bottom() - 18, w * 0.48, 15), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._labels[-1][:10])
 
         if self._median is not None:
             my = _xy(0, self._median).y()
             dash_pen = QPen(QColor(self._palette.text_muted), 1, Qt.PenStyle.DashLine)
             painter.setPen(dash_pen)
-            painter.drawLine(QPointF(rect.left() + pad_x, my), QPointF(rect.right() - pad_x, my))
+            painter.drawLine(QPointF(rect.left() + pad_left, my), QPointF(rect.right() - pad_right, my))
 
         coords = [_xy(i, v) for i, (v, _a, _o) in enumerate(self._points)]
+        self._coords = coords
         if len(coords) >= 2:
             line_pen = QPen(QColor(self._palette.accent), 2)
             painter.setPen(line_pen)
@@ -181,12 +235,8 @@ class PriceHistoryDialog(QDialog):
         flt_row = QHBoxLayout()
         flt_row.setSpacing(8)
         self._vol_filter = QComboBox()
-        self._vol_filter.addItem("Pojemność: wszystkie", "all")
-        self._vol_filter.addItem("Tylko flakony (≥ 15 ml)", "bottles")
-        vols = sorted({round(float(r.get("volume_ml") or 0.0), 1) for r in self._chronological if float(r.get("volume_ml") or 0.0) > 0})
-        for v in vols:
-            self._vol_filter.addItem(f"Tylko {v:g} ml", f"vol:{v:g}")
         self._vol_filter.currentIndexChanged.connect(self._render_table)
+        self._rebuild_vol_filter()
         self._summary_lbl = set_plain_text_format(QLabel(""))
         self._summary_lbl.setProperty("muted", True)
         self._chk_pl_csv = QCheckBox("Przecinek dziesiętny (Excel PL)")
@@ -250,14 +300,62 @@ class PriceHistoryDialog(QDialog):
         root.addLayout(btns)
         self._render_table()
 
+    def _rebuild_vol_filter(self) -> None:
+        prev = str(self._vol_filter.currentData() or "all")
+        self._vol_filter.blockSignals(True)
+        try:
+            self._vol_filter.clear()
+            self._vol_filter.addItem("Pojemność: wszystkie", "all")
+            self._vol_filter.addItem("Tylko flakony (≥ 15 ml)", "bottles")
+            self._vol_filter.addItem("Tylko odlewki (< 15 ml)", "decants")
+            vols = sorted(
+                {round(float(r.get("volume_ml") or 0.0), 1) for r in self._chronological if float(r.get("volume_ml") or 0.0) > 0}
+            )
+            for v in vols:
+                self._vol_filter.addItem(f"Tylko {v:g} ml", f"vol:{v:g}")
+            idx = self._vol_filter.findData(prev)
+            self._vol_filter.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._vol_filter.blockSignals(False)
+
     def _filtered_chronological(self) -> list[dict[str, Any]]:
         flt = str(self._vol_filter.currentData() or "all")
         if flt == "bottles":
             return [r for r in self._chronological if float(r.get("volume_ml") or 0.0) >= 15.0]
+        if flt == "decants":
+            return [r for r in self._chronological if 0.0 < float(r.get("volume_ml") or 0.0) < 15.0]
         if flt.startswith("vol:"):
             target = float(flt[4:])
             return [r for r in self._chronological if abs(float(r.get("volume_ml") or 0.0) - target) <= 0.5]
         return list(self._chronological)
+
+    @staticmethod
+    def _compute_rows_with_delta(
+        filtered: list[dict[str, Any]],
+        outliers: dict[int, str],
+        *,
+        use_ids: bool,
+    ) -> list[tuple[dict[str, Any], float | None, float | None, bool, str]]:
+        rows_with_delta: list[tuple[dict[str, Any], float | None, float | None, bool, str]] = []
+        prev_per100: float | None = None
+        prev_vol: float | None = None
+        for idx_f, r in enumerate(filtered):
+            cur_p100 = float(r.get("per_100ml") or 0.0)
+            cur_vol = float(r.get("volume_ml") or 0.0)
+            vol_changed = prev_vol is not None and cur_vol > 0 and prev_vol > 0 and abs(cur_vol - prev_vol) > 0.5
+            if prev_per100 is not None and prev_per100 > 0 and cur_p100 > 0 and not vol_changed:
+                delta_pln = cur_p100 - prev_per100
+                delta_pct = (delta_pln / prev_per100) * 100.0
+            else:
+                delta_pln = None
+                delta_pct = None
+            okey = int(r["id"]) if use_ids else idx_f
+            rows_with_delta.append((r, delta_pln, delta_pct, vol_changed, outliers.get(okey, "")))
+            if cur_p100 > 0:
+                prev_per100 = cur_p100
+            if cur_vol > 0:
+                prev_vol = cur_vol
+        return rows_with_delta
 
     def _render_table(self) -> None:
         filtered = self._filtered_chronological()
@@ -286,13 +384,23 @@ class PriceHistoryDialog(QDialog):
         else:
             med_val = None
         spark_pts: list[tuple[float, bool, bool]] = []
+        spark_labels: list[str] = []
+        spark_ts: list[float] = []
         for idx_f, r in enumerate(filtered):
             v = float(r.get("per_100ml") or 0.0)
             if v <= 0:
                 continue
             okey = int(r["id"]) if use_ids else idx_f
             spark_pts.append((v, min_p100 is not None and abs(v - min_p100) <= 0.01, okey in outliers))
-        self._sparkline.set_series(spark_pts, med_val)
+            raw_rec = str(r.get("recorded_at") or "")
+            spark_labels.append(_format_recorded_at(raw_rec))
+            try:
+                from datetime import datetime as _dt  # noqa: PLC0415
+
+                spark_ts.append(_dt.fromisoformat(raw_rec.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                spark_ts.append(float(idx_f))
+        self._sparkline.set_series(spark_pts, med_val, labels=spark_labels, timestamps=spark_ts)
 
         if outliers:
             self._btn_select_outliers.setText(f"⚠ Zaznacz anomalie ({len(outliers)})")
@@ -300,25 +408,7 @@ class PriceHistoryDialog(QDialog):
         else:
             self._btn_select_outliers.hide()
 
-        rows_with_delta: list[tuple[dict[str, Any], float | None, float | None, bool, str]] = []
-        prev_per100: float | None = None
-        prev_vol: float | None = None
-        for idx_f, r in enumerate(filtered):
-            cur_p100 = float(r.get("per_100ml") or 0.0)
-            cur_vol = float(r.get("volume_ml") or 0.0)
-            vol_changed = prev_vol is not None and cur_vol > 0 and prev_vol > 0 and abs(cur_vol - prev_vol) > 0.5
-            if prev_per100 is not None and prev_per100 > 0 and cur_p100 > 0 and not vol_changed:
-                delta_pln = cur_p100 - prev_per100
-                delta_pct = (delta_pln / prev_per100) * 100.0
-            else:
-                delta_pln = None
-                delta_pct = None
-            okey = int(r["id"]) if use_ids else idx_f
-            rows_with_delta.append((r, delta_pln, delta_pct, vol_changed, outliers.get(okey, "")))
-            if cur_p100 > 0:
-                prev_per100 = cur_p100
-            if cur_vol > 0:
-                prev_vol = cur_vol
+        rows_with_delta = self._compute_rows_with_delta(filtered, outliers, use_ids=use_ids)
 
         self._table.setSortingEnabled(False)
         self._table.setRowCount(len(rows_with_delta))
@@ -444,6 +534,7 @@ class PriceHistoryDialog(QDialog):
                 if hasattr(self, "_btn_undo_del"):
                     self._btn_undo_del.show()
             self._status_lbl.setText(f"🗑 Usunięto {len(deleted_rows)} odczytów.")
+            self._rebuild_vol_filter()
             self._render_table()
 
     def _on_undo_deleted(self) -> None:
@@ -462,12 +553,16 @@ class PriceHistoryDialog(QDialog):
         if hasattr(self, "_btn_undo_del"):
             self._btn_undo_del.setVisible(bool(self._undo_deleted))
         self._status_lbl.setText(f"↩ Przywrócono {restored} odczytów.")
+        self._rebuild_vol_filter()
         self._render_table()
 
     def _on_export_csv(self) -> None:
+        import re as _re  # noqa: PLC0415
         from pathlib import Path  # noqa: PLC0415
 
-        path, _flt = QFileDialog.getSaveFileName(self, "Zapisz historię cen CSV", "historia_cen.csv", "CSV (*.csv)")
+        slug = _re.sub(r"[^a-z0-9]+", "_", self._title.casefold()).strip("_")[:40]
+        default_name = f"historia_cen_{slug}.csv" if slug else "historia_cen.csv"
+        path, _flt = QFileDialog.getSaveFileName(self, "Zapisz historię cen CSV", default_name, "CSV (*.csv)")
         if not path:
             return
         out = Path(path)
@@ -476,32 +571,44 @@ class PriceHistoryDialog(QDialog):
         use_comma = hasattr(self, "_chk_pl_csv") and self._chk_pl_csv.isChecked()
 
         def _fmt_num(val: float, spec: str) -> str:
+            if spec.startswith("+") and abs(val) < 0.01:
+                val = 0.0
+                spec = spec[1:]
             txt = format(val, spec)
             return txt.replace(".", ",") if use_comma else txt
 
-        lines = ["Data;Cena (PLN);Pojemnosc (ml);Cena za 100ml (PLN)"]
-        by_id = {int(r["id"]): r for r in self._visible_rows if r.get("id") is not None}
-        ordered_rows: list[dict] = []
+        filtered = self._filtered_chronological()
+        outliers = detect_price_history_outliers(filtered)
+        use_ids = bool(filtered) and all(isinstance(r.get("id"), int) for r in filtered)
+        rows_with_delta = self._compute_rows_with_delta(filtered, outliers, use_ids=use_ids)
+        by_key: dict[int, tuple[dict[str, Any], float | None, float | None, bool, str]] = {
+            (int(item[0]["id"]) if use_ids else idx_f): item
+            for idx_f, item in enumerate(rows_with_delta)
+        }
+
+        ordered_items: list[tuple[dict[str, Any], float | None, float | None, bool, str]] = []
         for row_idx in range(self._table.rowCount()):
             it0 = self._table.item(row_idx, 0)
             if it0 is None:
                 continue
-            rid = it0.data(Qt.ItemDataRole.UserRole)
-            if isinstance(rid, int) and rid in by_id:
-                ordered_rows.append(by_id[rid])
-            else:
-                okey = it0.data(Qt.ItemDataRole.UserRole + 1)
-                if isinstance(okey, int) and 0 <= okey < len(self._visible_rows):
-                    ordered_rows.append(self._visible_rows[okey])
-        if not ordered_rows:
-            ordered_rows = list(self._visible_rows)
-        lines.extend(
-            f"{_format_recorded_at(str(r.get('recorded_at') or ''))};"
-            f"{_fmt_num(float(r.get('price_pln') or 0.0), '.2f')};"
-            f"{_fmt_num(float(r.get('volume_ml') or 0.0), 'g')};"
-            f"{_fmt_num(float(r.get('per_100ml') or 0.0), '.2f')}"
-            for r in ordered_rows
-        )
+            key_val = it0.data(Qt.ItemDataRole.UserRole) if use_ids else it0.data(Qt.ItemDataRole.UserRole + 1)
+            if isinstance(key_val, int) and key_val in by_key:
+                ordered_items.append(by_key[key_val])
+        if not ordered_items:
+            ordered_items = list(reversed(rows_with_delta))
+
+        lines = ["Data;Cena (PLN);Pojemnosc (ml);Cena za 100ml (PLN);Zmiana (PLN);Zmiana (%);Anomalia"]
+        for r, delta_pln, delta_pct, _vol_changed, outlier_reason in ordered_items:
+            cur_p100 = float(r.get("per_100ml") or 0.0)
+            d_pln = _fmt_num(delta_pln, "+.2f") if delta_pln is not None else ""
+            d_pct = _fmt_num(delta_pct, "+.1f") if delta_pct is not None else ""
+            is_out = "tak" if outlier_reason else "nie"
+            lines.append(
+                f"{_format_recorded_at(str(r.get('recorded_at') or ''))};"
+                f"{_fmt_num(float(r.get('price_pln') or 0.0), '.2f')};"
+                f"{_fmt_num(float(r.get('volume_ml') or 0.0), 'g')};"
+                f"{_fmt_num(cur_p100, '.2f')};{d_pln};{d_pct};{is_out}"
+            )
         try:
             out.write_text("\n".join(lines), encoding="utf-8-sig")
         except OSError as exc:

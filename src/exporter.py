@@ -643,6 +643,7 @@ def export_json(
                     if s.free_shipping_threshold_pln is not None
                     else None
                 ),
+                "store_url": s.store_url or "",
             }
             ser_shops.append(entry_s)
         if ser_shops:

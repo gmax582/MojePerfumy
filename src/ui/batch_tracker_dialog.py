@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import QDate, Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -12,12 +13,14 @@ from PySide6.QtWidgets import (
     QDateEdit,
     QDialog,
     QDoubleSpinBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -44,12 +47,14 @@ class _NumericSortItem(QTableWidgetItem):
 
     def __lt__(self, other: QTableWidgetItem) -> bool:
         if isinstance(other, _NumericSortItem):
+            hdr = self.tableWidget().horizontalHeader() if self.tableWidget() is not None else None
+            is_desc = hdr is not None and hdr.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
             if self._sort_val is None and other._sort_val is None:
                 return False
             if self._sort_val is None:
-                return False
+                return is_desc
             if other._sort_val is None:
-                return True
+                return not is_desc
             if isinstance(self._sort_val, (int, float)) and isinstance(other._sort_val, (int, float)):
                 return self._sort_val < other._sort_val
             return str(self._sort_val) < str(other._sort_val)
@@ -80,6 +85,7 @@ class BatchTrackerDialog(QDialog):
         self._initial_perfume_id = int(initial_perfume_id) if initial_perfume_id is not None else None
         self._editing_batch_id: int | None = None
         self._editing_log_id: int | None = None
+        self._temp_orphan_perf_idx: int | None = None
         self._undo_stack: list[tuple[str, object]] = []
         self._batches_by_id: dict[int, BatchRecord] = {}
         self._last_shown: list[tuple[BatchRecord, str, object]] = []
@@ -176,7 +182,45 @@ class BatchTrackerDialog(QDialog):
         self._flt_status.currentIndexChanged.connect(self._refresh)
         flt_row.addWidget(self._flt_search, 1)
         flt_row.addWidget(self._flt_status)
+        self._chk_csv_comma = QCheckBox("CSV PL (,)")
+        self._chk_csv_comma.setToolTip("Używaj przecinka dziesiętnego w eksporcie CSV (dla polskiego Excela)")
+        self._chk_csv_comma.setChecked(self._db.get_setting(self._csv_comma_setting_key(), "1") == "1")
+        self._chk_csv_comma.toggled.connect(
+            lambda c: self._db.set_setting(self._csv_comma_setting_key(), "1" if c else "0")
+        )
+        flt_row.addWidget(self._chk_csv_comma)
+        self._btn_pao_cfg = QPushButton("⚙ Progi PAO")
+        self._btn_pao_cfg.setCheckable(True)
+        self._btn_pao_cfg.toggled.connect(lambda c: self._pao_panel.setVisible(c))
+        flt_row.addWidget(self._btn_pao_cfg)
         root.addLayout(flt_row)
+
+        self._pao_panel = QFrame()
+        self._pao_panel.setProperty("card", "subtle")
+        p_lay = QHBoxLayout(self._pao_panel)
+        p_lay.setContentsMargins(10, 6, 10, 6)
+        self._pao_fresh_spin = QSpinBox()
+        self._pao_fresh_spin.setRange(6, 120)
+        self._pao_fresh_spin.setValue(36)
+        self._pao_fresh_spin.setPrefix("Świeże PAO: ")
+        self._pao_fresh_spin.setSuffix(" m.")
+        self._pao_other_spin = QSpinBox()
+        self._pao_other_spin.setRange(6, 240)
+        self._pao_other_spin.setValue(60)
+        self._pao_other_spin.setPrefix("Pozostałe PAO: ")
+        self._pao_other_spin.setSuffix(" m.")
+        self._pao_rest_spin = QSpinBox()
+        self._pao_rest_spin.setRange(1, 24)
+        self._pao_rest_spin.setValue(2)
+        self._pao_rest_spin.setPrefix("Odpoczynek: ")
+        self._pao_rest_spin.setSuffix(" m.")
+        self._load_pao_prefs()
+        for sp in (self._pao_fresh_spin, self._pao_other_spin, self._pao_rest_spin):
+            sp.valueChanged.connect(self._on_pao_prefs_changed)
+            p_lay.addWidget(sp)
+        p_lay.addStretch()
+        self._pao_panel.hide()
+        root.addWidget(self._pao_panel)
 
         self._kpi_lbl = set_plain_text_format(QLabel(""))
         self._kpi_lbl.setProperty("muted", True)
@@ -192,35 +236,41 @@ class BatchTrackerDialog(QDialog):
         self._table.setHorizontalHeaderLabels(["Perfum", "Batch", "Prod. / Otwarto", "Status", "Trwałość / Δ", "Alert PAO", "Uwagi / ost. log"])
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._table.verticalHeader().setVisible(False)
-        self._table.itemSelectionChanged.connect(self._refresh_selected_logs)
+        self._table.itemSelectionChanged.connect(self._on_batch_selection_changed)
         self._table.itemDoubleClicked.connect(lambda _it: self._on_edit_selected_batch())
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-        hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self._table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         top_lay.addWidget(self._table, 1)
+        self._batches_empty_lbl = set_plain_text_format(QLabel(""))
+        self._batches_empty_lbl.setProperty("muted", True)
+        self._batches_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._batches_empty_lbl.hide()
+        top_lay.addWidget(self._batches_empty_lbl)
 
         b_acts = QHBoxLayout()
-        btn_edit = QPushButton("✏️ Edytuj partię")
-        btn_edit.clicked.connect(self._on_edit_selected_batch)
+        self._btn_edit_batch = QPushButton("✏️ Edytuj partię")
+        self._btn_edit_batch.clicked.connect(self._on_edit_selected_batch)
         self._quick_status_combo = QComboBox()
         for k, lbl in _STATUS_LABELS.items():
             self._quick_status_combo.addItem(lbl, k)
         ready_idx = self._quick_status_combo.findData("ready")
         if ready_idx >= 0:
             self._quick_status_combo.setCurrentIndex(ready_idx)
-        btn_set_status = QPushButton("Ustaw status")
-        btn_set_status.setToolTip("Zmienia status zaznaczonej partii (Odpoczywa / Gotowy / Dojrzały)")
-        btn_set_status.clicked.connect(
+        self._btn_set_status = QPushButton("Ustaw status")
+        self._btn_set_status.setToolTip("Zmienia status zaznaczonych partii (Odpoczywa / Gotowy / Dojrzały)")
+        self._btn_set_status.clicked.connect(
             lambda: self._on_quick_status(str(self._quick_status_combo.currentData() or "ready"))
         )
-        btn_del = QPushButton("🗑 Usuń partię")
-        btn_del.setProperty("variant", "danger")
-        btn_del.clicked.connect(self._on_delete)
+        self._btn_del_batch = QPushButton("🗑 Usuń partię")
+        self._btn_del_batch.setProperty("variant", "danger")
+        self._btn_del_batch.clicked.connect(self._on_delete)
         self._btn_undo = QPushButton("↩ Cofnij")
         self._btn_undo.setEnabled(False)
-        self._btn_undo.setToolTip("Cofnij ostatnie usunięcie partii (z checkpointami), checkpointu lub zmianę statusu")
+        self._btn_undo.setToolTip("Cofnij ostatnie usunięcie partii (z checkpointami), checkpointu lub zmianę statusu [Ctrl+Z]")
         self._btn_undo.clicked.connect(self._on_undo)
         self._btn_jump = QPushButton("👁 Pokaż")
         self._btn_jump.setEnabled(False)
@@ -231,19 +281,24 @@ class BatchTrackerDialog(QDialog):
         self._btn_labels.setVisible(self._on_open_labels is not None)
         self._btn_labels.setToolTip("Otwórz generator etykiet odlewek PDF")
         self._btn_labels.clicked.connect(self._on_open_labels_clicked)
+        self._btn_compare_batches = QPushButton("⚖️ Porównaj partie (2)")
+        self._btn_compare_batches.setEnabled(False)
+        self._btn_compare_batches.setToolTip("Zaznacz 2 partie tego samego perfuma (z Ctrl), aby porównać parametry")
+        self._btn_compare_batches.clicked.connect(self._on_compare_two_batches)
         self._btn_copy_md = QPushButton("📋 Kopiuj raport (MD)")
         self._btn_copy_md.setToolTip("Kopiuje raport Markdown z widocznych partii i ich checkpointów do schowka")
         self._btn_copy_md.clicked.connect(self._on_copy_markdown)
         self._btn_export_file = QPushButton("💾 Zapisz CSV/MD")
         self._btn_export_file.setToolTip("Zapisuje widoczne partie do pliku CSV lub Markdown")
         self._btn_export_file.clicked.connect(self._on_export_file)
-        b_acts.addWidget(btn_edit)
+        b_acts.addWidget(self._btn_edit_batch)
         b_acts.addWidget(self._quick_status_combo)
-        b_acts.addWidget(btn_set_status)
-        b_acts.addWidget(btn_del)
+        b_acts.addWidget(self._btn_set_status)
+        b_acts.addWidget(self._btn_del_batch)
         b_acts.addWidget(self._btn_undo)
         b_acts.addWidget(self._btn_jump)
         b_acts.addWidget(self._btn_labels)
+        b_acts.addWidget(self._btn_compare_batches)
         b_acts.addStretch()
         b_acts.addWidget(self._btn_export_file)
         b_acts.addWidget(self._btn_copy_md)
@@ -263,8 +318,14 @@ class BatchTrackerDialog(QDialog):
         self._logs_tbl.verticalHeader().setVisible(False)
         self._logs_tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self._logs_tbl.itemDoubleClicked.connect(lambda _it: self._on_edit_selected_log())
+        self._logs_tbl.itemSelectionChanged.connect(self._sync_log_buttons)
         self._logs_tbl.setMinimumHeight(90)
         bot_lay.addWidget(self._logs_tbl, 1)
+        self._logs_empty_lbl = set_plain_text_format(QLabel("Brak checkpointów dla wybranej partii."))
+        self._logs_empty_lbl.setProperty("muted", True)
+        self._logs_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._logs_empty_lbl.hide()
+        bot_lay.addWidget(self._logs_empty_lbl)
 
         log_row = QHBoxLayout()
         self._log_date_edit = QDateEdit(QDate.currentDate())
@@ -281,17 +342,17 @@ class BatchTrackerDialog(QDialog):
         self._btn_cancel_log.hide()
         self._btn_save_log = QPushButton("📝 Dodaj checkpoint")
         self._btn_save_log.clicked.connect(self._on_submit_log)
-        btn_edit_log = QPushButton("✏️ Edytuj checkpoint")
-        btn_edit_log.clicked.connect(self._on_edit_selected_log)
-        btn_del_log = QPushButton("🗑 Usuń checkpoint")
-        btn_del_log.clicked.connect(self._on_delete_log)
+        self._btn_edit_log = QPushButton("✏️ Edytuj checkpoint")
+        self._btn_edit_log.clicked.connect(self._on_edit_selected_log)
+        self._btn_del_log = QPushButton("🗑 Usuń checkpoint")
+        self._btn_del_log.clicked.connect(self._on_delete_log)
         log_row.addWidget(self._log_date_edit)
         log_row.addWidget(self._log_lon_spin)
         log_row.addWidget(self._log_note_edit, 1)
         log_row.addWidget(self._btn_cancel_log)
         log_row.addWidget(self._btn_save_log)
-        log_row.addWidget(btn_edit_log)
-        log_row.addWidget(btn_del_log)
+        log_row.addWidget(self._btn_edit_log)
+        log_row.addWidget(self._btn_del_log)
         bot_lay.addLayout(log_row)
         splitter.addWidget(bot_pane)
         splitter.setStretchFactor(0, 2)
@@ -306,6 +367,30 @@ class BatchTrackerDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         btns.addWidget(btn_close)
         root.addLayout(btns)
+        QShortcut(
+            QKeySequence("Ctrl+Z"),
+            self,
+            activated=self._on_undo_shortcut,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
+        )
+
+    def _pao_setting_key(self) -> str:
+        pid = getattr(self._db, "active_profile_id", None)
+        return f"batch_pao_thresholds_p{int(pid)}" if pid is not None else "batch_pao_thresholds"
+
+    def _csv_comma_setting_key(self) -> str:
+        pid = getattr(self._db, "active_profile_id", None)
+        return f"export_csv_decimal_comma_p{int(pid)}" if pid is not None else "export_csv_decimal_comma"
+
+    def _on_undo_shortcut(self) -> None:
+        if isinstance(self.focusWidget(), (QLineEdit, QDoubleSpinBox, QSpinBox)):
+            return
+        self._on_undo()
+
+    def _clear_temp_orphan_perf_item(self) -> None:
+        if self._temp_orphan_perf_idx is not None and 0 <= self._temp_orphan_perf_idx < self._perf_combo.count():
+            self._perf_combo.removeItem(self._temp_orphan_perf_idx)
+        self._temp_orphan_perf_idx = None
 
     def _populate_perf_combo(self, *, keep_perfume_id: int | None = None) -> None:
         prev = keep_perfume_id if keep_perfume_id is not None else self._perf_combo.currentData()
@@ -344,6 +429,7 @@ class BatchTrackerDialog(QDialog):
 
     def _reset_batch_form(self) -> None:
         self._editing_batch_id = None
+        self._clear_temp_orphan_perf_item()
         self._code_edit.clear()
         self._notes_edit.clear()
         self._chk_prod.setChecked(False)
@@ -427,16 +513,33 @@ class BatchTrackerDialog(QDialog):
             self._status_lbl.setText(f"Nie rozpoznano formatu kodu „{code}” — ustaw datę produkcji ręcznie.")
             return
         qd = QDate(hint.produced_date.year, hint.produced_date.month, hint.produced_date.day)
-        self._chk_prod.setChecked(True)
-        self._prod_date.setDate(qd)
-        note_sfx = f" · {hint.note}" if hint.note else ""
+        if self._chk_prod.isChecked() and self._prod_date.date() != qd:
+            reply = show_plain_message(
+                self,
+                "Nadpisać datę produkcji?",
+                f"Kod „{code}” wskazuje datę {qd.toString('yyyy-MM-dd')}, ale masz już wpisaną datę "
+                f"{self._prod_date.date().toString('yyyy-MM-dd')}. Nadpisać ją?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         open_str = self._open_date.date().toString("yyyy-MM-dd") if self._chk_open.isChecked() else ""
         if open_str and hint.produced_date.isoformat() > open_str:
             self._status_lbl.setText(
                 f"⚠ Zdekodowana data produkcji ({hint.produced_date.isoformat()}) jest późniejsza niż otwarcia ({open_str}) "
-                f"— sprawdź kod „{code}” ({hint.manufacturer})."
+                f"— nie nadpisano daty; sprawdź kod „{code}” ({hint.manufacturer})."
             )
             return
+        if qd > QDate.currentDate():
+            self._status_lbl.setText(
+                f"⚠ Zdekodowana data produkcji ({hint.produced_date.isoformat()}) jest w przyszłości — sprawdź kod „{code}”."
+            )
+            return
+        self._chk_prod.setChecked(True)
+        self._prod_date.setDate(qd)
+        note_sfx = f" · {hint.note}" if hint.note else ""
         self._status_lbl.setText(
             f"🔎 {hint.manufacturer} ({hint.confidence}): {hint.produced_date.isoformat()} [{hint.pattern_label}]{note_sfx}"
         )
@@ -454,13 +557,17 @@ class BatchTrackerDialog(QDialog):
         b = self._batches_by_id.get(bid) if bid is not None else None
         if b is None or b.id is None:
             return
+        self._clear_temp_orphan_perf_item()
         self._editing_batch_id = int(b.id)
         p_idx = self._perf_combo.findData(int(b.perfume_id))
         if p_idx < 0 and self._perf_search.text().strip():
             self._perf_search.clear()
             p_idx = self._perf_combo.findData(int(b.perfume_id))
-        if p_idx >= 0:
-            self._perf_combo.setCurrentIndex(p_idx)
+        if p_idx < 0:
+            self._temp_orphan_perf_idx = self._perf_combo.count()
+            self._perf_combo.addItem(f"[archiwum] ID {b.perfume_id}", int(b.perfume_id))
+            p_idx = self._temp_orphan_perf_idx
+        self._perf_combo.setCurrentIndex(p_idx)
         self._code_edit.setText(b.batch_code)
         self._notes_edit.setText(b.notes)
         s_idx = self._status_combo.findData(b.status)
@@ -478,20 +585,33 @@ class BatchTrackerDialog(QDialog):
         self._btn_cancel_edit.show()
 
     def _on_quick_status(self, status: str) -> None:
-        bid = self._selected_batch_id()
-        if bid is None:
+        bids = self._selected_batch_ids()
+        if not bids:
+            single = self._selected_batch_id()
+            bids = [single] if single is not None else []
+        if not bids:
             self._status_lbl.setText("⚠ Wybierz najpierw partię w tabeli.")
             return
-        b = self._batches_by_id.get(bid)
-        old_status = b.status if b is not None else ""
-        if old_status == status:
-            self._status_lbl.setText(f"Partia ma już status: {_STATUS_LABELS.get(status, status)}")
+        changed: list[tuple[int, str]] = []
+        for bid in bids:
+            b = self._batches_by_id.get(bid)
+            old_status = b.status if b is not None else ""
+            if old_status == status:
+                continue
+            self._db.update_batch_status(bid, status)
+            if old_status:
+                changed.append((bid, old_status))
+        if not changed:
+            self._status_lbl.setText(f"Zaznaczone partie mają już status: {_STATUS_LABELS.get(status, status)}")
             return
-        self._db.update_batch_status(bid, status)
-        if old_status:
-            self._undo_stack.append(("status", (bid, old_status)))
-            self._update_undo_button()
-        self._status_lbl.setText(f"✓ Zmieniono status na: {_STATUS_LABELS.get(status, status)} (możesz cofnąć)")
+        if len(changed) == 1:
+            self._undo_stack.append(("status", changed[0]))
+        else:
+            self._undo_stack.append(("status_batch", changed))
+        self._update_undo_button()
+        self._status_lbl.setText(
+            f"✓ Zmieniono status ({len(changed)} szt.) na: {_STATUS_LABELS.get(status, status)} (Ctrl+Z cofa)"
+        )
         self._refresh()
 
     def _on_jump_selected(self) -> None:
@@ -501,11 +621,149 @@ class BatchTrackerDialog(QDialog):
             self._on_jump_perfume(int(b.perfume_id))
             self.accept()
 
+    def _load_pao_prefs(self) -> None:
+        import json  # noqa: PLC0415
+
+        getter = getattr(self._db, "get_setting", None)
+        if getter is None:
+            return
+        raw = getter(self._pao_setting_key(), "") or getter("batch_pao_thresholds", "") or ""
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if isinstance(data, dict):
+            if isinstance(data.get("fresh"), int):
+                self._pao_fresh_spin.setValue(max(6, min(120, data["fresh"])))
+            if isinstance(data.get("other"), int):
+                self._pao_other_spin.setValue(max(6, min(240, data["other"])))
+            if isinstance(data.get("rest"), int):
+                self._pao_rest_spin.setValue(max(1, min(24, data["rest"])))
+
+    def _on_pao_prefs_changed(self) -> None:
+        import json  # noqa: PLC0415
+
+        setter = getattr(self._db, "set_setting", None)
+        if setter is not None:
+            setter(
+                self._pao_setting_key(),
+                json.dumps(
+                    {
+                        "fresh": int(self._pao_fresh_spin.value()),
+                        "other": int(self._pao_other_spin.value()),
+                        "rest": int(self._pao_rest_spin.value()),
+                    }
+                ),
+            )
+        self._refresh()
+
+    def _selected_batch_ids(self) -> list[int]:
+        sm = self._table.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
+        out: list[int] = []
+        for r in rows:
+            it = self._table.item(r, 0)
+            bid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+            if isinstance(bid, int):
+                out.append(bid)
+        return out
+
+    def _on_batch_selection_changed(self) -> None:
+        self._refresh_selected_logs()
+        bids = self._selected_batch_ids()
+        has_sel = bool(bids) or self._selected_batch_id() is not None
+        for b in (getattr(self, "_btn_edit_batch", None), getattr(self, "_btn_set_status", None), getattr(self, "_btn_del_batch", None)):
+            if b is not None:
+                b.setEnabled(has_sel)
+        can_cmp = False
+        if len(bids) == 2:
+            b1 = self._batches_by_id.get(bids[0])
+            b2 = self._batches_by_id.get(bids[1])
+            can_cmp = b1 is not None and b2 is not None and b1.perfume_id == b2.perfume_id
+        if hasattr(self, "_btn_compare_batches"):
+            self._btn_compare_batches.setEnabled(can_cmp)
+
+    def _sync_log_buttons(self) -> None:
+        has_l = self._logs_tbl.currentRow() >= 0 and self._logs_tbl.rowCount() > 0
+        if hasattr(self, "_btn_edit_log"):
+            self._btn_edit_log.setEnabled(has_l)
+        if hasattr(self, "_btn_del_log"):
+            self._btn_del_log.setEnabled(has_l)
+
+    def _on_compare_two_batches(self) -> None:
+        from PySide6.QtWidgets import QDialog  # noqa: PLC0415
+
+        bids = self._selected_batch_ids()
+        if len(bids) != 2:
+            return
+        b1 = self._batches_by_id.get(bids[0])
+        b2 = self._batches_by_id.get(bids[1])
+        if b1 is None or b2 is None or b1.perfume_id != b2.perfume_id:
+            return
+        p = self._by_id.get(b1.perfume_id)
+        hs1 = evaluate_batch_health(b1, p, pao_fresh_months=int(self._pao_fresh_spin.value()), pao_other_months=int(self._pao_other_spin.value()), rest_months=int(self._pao_rest_spin.value()))
+        hs2 = evaluate_batch_health(b2, p, pao_fresh_months=int(self._pao_fresh_spin.value()), pao_other_months=int(self._pao_other_spin.value()), rest_months=int(self._pao_rest_spin.value()))
+
+        def _avg_lon(b) -> str:
+            vals = [float(lg.longevity_hours) for lg in b.logs if lg.longevity_hours is not None]
+            return f"{sum(vals) / len(vals):.1f} h" if vals else "—"
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"⚖️ Porównanie partii — {p.display_title if p else ''}")
+        dlg.resize(580, 320)
+        vl = QVBoxLayout(dlg)
+        tbl = QTableWidget(8, 3)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setHorizontalHeaderLabels(["Parametr", f"Partia {b1.batch_code or '#1'}", f"Partia {b2.batch_code or '#2'}"])
+        tbl.verticalHeader().setVisible(False)
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        m1_open = getattr(hs1, "months_since_open", None)
+        m2_open = getattr(hs2, "months_since_open", None)
+        rows = [
+            ("Kod batch", b1.batch_code or "—", b2.batch_code or "—"),
+            ("Produkcja / Otwarto", f"{b1.produced_date or '—'} / {b1.opened_date or '—'}", f"{b2.produced_date or '—'} / {b2.opened_date or '—'}"),
+            ("Wiek prod. (mies.)", str(hs1.months_since_prod if hs1.months_since_prod is not None else "—"), str(hs2.months_since_prod if hs2.months_since_prod is not None else "—")),
+            ("Od otwarcia (mies.)", str(m1_open if m1_open is not None else "—"), str(m2_open if m2_open is not None else "—")),
+            ("Status", _STATUS_LABELS.get(b1.status, b1.status), _STATUS_LABELS.get(b2.status, b2.status)),
+            ("Śr. trwałość", _avg_lon(b1), _avg_lon(b2)),
+            ("Delta trwałości", f"{hs1.longevity_delta_h:+.1f} h" if hs1.longevity_delta_h is not None else "—", f"{hs2.longevity_delta_h:+.1f} h" if hs2.longevity_delta_h is not None else "—"),
+            ("Obserwacje", b1.notes or "—", b2.notes or "—"),
+        ]
+        for r, (lbl, v1, v2) in enumerate(rows):
+            tbl.setItem(r, 0, QTableWidgetItem(lbl))
+            tbl.setItem(r, 1, QTableWidgetItem(v1))
+            tbl.setItem(r, 2, QTableWidgetItem(v2))
+        vl.addWidget(tbl)
+        btn_ok = QPushButton("Zamknij")
+        btn_ok.clicked.connect(dlg.accept)
+        vl.addWidget(btn_ok)
+        dlg.exec()
+
     def _on_open_labels_clicked(self) -> None:
         if self._on_open_labels is not None:
+            has_unsaved = bool(self._code_edit.text().strip() or self._notes_edit.text().strip() or self._editing_batch_id is not None)
+            if has_unsaved:
+                reply = show_plain_message(
+                    self,
+                    "Niezapisane zmiany w formularzu",
+                    "Masz niezapisane dane partii w formularzu.\nZamknąć okno i przejść do generatora etykiet?",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    default_button=QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
             cb = self._on_open_labels
+            bid = self._selected_batch_id()
+            b = self._batches_by_id.get(bid) if bid is not None else None
+            sel_ids = {int(b.perfume_id)} if b is not None else None
             self.accept()
-            cb()
+            try:
+                cb(initial_selected_ids=sel_ids)  # type: ignore[call-arg]
+            except TypeError:
+                cb()
 
     def _on_submit_log(self) -> None:
         bid = self._selected_batch_id()
@@ -557,7 +815,7 @@ class BatchTrackerDialog(QDialog):
         self._btn_save_log.setText("💾 Zapisz checkpoint")
         self._btn_cancel_log.show()
 
-    def _on_delete_log(self) -> None:
+    def _on_delete_log(self, *, confirm: bool = True) -> None:
         bid = self._selected_batch_id()
         b = self._batches_by_id.get(bid) if bid is not None else None
         row = self._logs_tbl.currentRow()
@@ -566,65 +824,98 @@ class BatchTrackerDialog(QDialog):
         it = self._logs_tbl.item(row, 0)
         lid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
         lg = next((x for x in b.logs if x.id == lid), None) if (b is not None and isinstance(lid, int)) else None
-        if isinstance(lid, int) and self._db.delete_maceration_log(lid):
-            if b is not None and b.id is not None and lg is not None:
-                self._undo_stack.append(("log", (int(b.id), lg)))
-                self._update_undo_button()
-            if self._editing_log_id == lid:
-                self._reset_log_form()
-            self._status_lbl.setText("🗑 Usunięto checkpoint (możesz cofnąć)")
-            self._refresh()
-
-    def _on_delete(self, *, confirm: bool = True) -> None:
-        bid = self._selected_batch_id()
-        if bid is None:
-            return
-        b = self._batches_by_id.get(bid)
-        if confirm:
-            label = f"batch {b.batch_code}" if (b and b.batch_code) else f"#{bid}"
+        if confirm and lg is not None:
             reply = show_plain_message(
                 self,
-                "Usuń partię",
-                f"Usunąć {label} wraz ze wszystkimi jego checkpointami maceracji?",
+                "Usuń checkpoint",
+                f"Usunąć checkpoint z dnia {lg.logged_at}?",
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 default_button=QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        if b is not None and self._db.delete_batch_record(bid):
-            self._undo_stack.append(("batch", b))
+        if isinstance(lid, int) and self._db.delete_maceration_log(lid):
+            if b is not None and b.id is not None and lg is not None:
+                self._undo_stack.append(("log", (int(b.id), lg)))
+                self._update_undo_button()
+            if self._editing_log_id == lid:
+                self._reset_log_form()
+            self._status_lbl.setText("🗑 Usunięto checkpoint (Ctrl+Z cofa)")
+            self._refresh()
+
+    def _on_delete(self, *, confirm: bool = True) -> None:
+        bids = self._selected_batch_ids()
+        if not bids:
+            single = self._selected_batch_id()
+            bids = [single] if single is not None else []
+        if not bids:
+            return
+        targets = [self._batches_by_id[bid] for bid in bids if bid in self._batches_by_id]
+        if not targets:
+            return
+        if confirm:
+            if len(targets) == 1:
+                b0 = targets[0]
+                label = f"batch {b0.batch_code}" if b0.batch_code else f"#{b0.id}"
+                msg = f"Usunąć {label} wraz ze wszystkimi jego checkpointami maceracji?"
+            else:
+                msg = f"Usunąć {len(targets)} zaznaczone partie wraz z ich checkpointami maceracji?"
+            reply = show_plain_message(
+                self,
+                "Usuń partie",
+                msg,
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        deleted: list[BatchRecord] = []
+        for b in targets:
+            if b.id is not None and self._db.delete_batch_record(int(b.id)):
+                deleted.append(b)
+                if self._editing_batch_id == b.id:
+                    self._reset_batch_form()
+        if deleted:
+            self._undo_stack.append(("batches", deleted))
             self._update_undo_button()
-            self._status_lbl.setText("🗑 Usunięto partię (możesz cofnąć)")
-        if self._editing_batch_id == bid:
-            self._reset_batch_form()
+            self._status_lbl.setText(f"🗑 Usunięto {len(deleted)} partii (Ctrl+Z cofa)")
         self._refresh()
 
     def _on_undo(self) -> None:
         if not self._undo_stack:
             return
         kind, payload = self._undo_stack.pop()
-        if kind == "batch" and isinstance(payload, BatchRecord):
-            old_bid = int(payload.id) if payload.id is not None else None
-            restored = self._db.add_batch_record(payload)
-            if restored.id is not None:
-                new_bid = int(restored.id)
-                for lg in reversed(payload.logs):
-                    self._db.add_maceration_log(
-                        new_bid,
-                        lg.scent_note or "Checkpoint",
-                        longevity_hours=lg.longevity_hours,
-                        logged_at=lg.logged_at,
-                    )
-                if old_bid is not None and old_bid != new_bid:
-                    remapped: list[tuple[str, object]] = []
-                    for ekind, epayload in self._undo_stack:
-                        if ekind in ("log", "status") and isinstance(epayload, tuple) and epayload[0] == old_bid:
-                            remapped.append((ekind, (new_bid, epayload[1])))
-                        else:
-                            remapped.append((ekind, epayload))
-                    self._undo_stack = remapped
-            self._status_lbl.setText(f"↩ Przywrócono partię {payload.batch_code or ''} ({len(payload.logs)} logów)")
+        if kind in ("batch", "batches"):
+            items = [payload] if isinstance(payload, BatchRecord) else (list(payload) if isinstance(payload, list) else [])
+            total_logs = 0
+            for rec in items:
+                if not isinstance(rec, BatchRecord):
+                    continue
+                old_bid = int(rec.id) if rec.id is not None else None
+                restored = self._db.add_batch_record(rec)
+                if restored.id is not None:
+                    new_bid = int(restored.id)
+                    for lg in reversed(rec.logs):
+                        self._db.add_maceration_log(
+                            new_bid,
+                            lg.scent_note or "Checkpoint",
+                            longevity_hours=lg.longevity_hours,
+                            logged_at=lg.logged_at,
+                        )
+                    total_logs += len(rec.logs)
+                    if old_bid is not None and old_bid != new_bid:
+                        remapped: list[tuple[str, object]] = []
+                        for ekind, epayload in self._undo_stack:
+                            if ekind in ("log", "status") and isinstance(epayload, tuple) and epayload[0] == old_bid:
+                                remapped.append((ekind, (new_bid, epayload[1])))
+                            elif ekind == "status_batch" and isinstance(epayload, list):
+                                remapped.append((ekind, [(new_bid if x[0] == old_bid else x[0], x[1]) for x in epayload]))
+                            else:
+                                remapped.append((ekind, epayload))
+                        self._undo_stack = remapped
+            self._status_lbl.setText(f"↩ Przywrócono {len(items)} partii ({total_logs} logów)")
         elif kind == "log" and isinstance(payload, tuple):
             batch_id, lg = payload
             if isinstance(batch_id, int) and isinstance(lg, MacerationLog):
@@ -646,6 +937,11 @@ class BatchTrackerDialog(QDialog):
                 else:
                     self._db.update_batch_status(batch_id, prev_status)
                     self._status_lbl.setText(f"↩ Przywrócono status: {_STATUS_LABELS.get(prev_status, prev_status)}")
+        elif kind == "status_batch" and isinstance(payload, list):
+            for batch_id, prev_status in payload:
+                if self._db.get_batch_record(int(batch_id)) is not None:
+                    self._db.update_batch_status(int(batch_id), str(prev_status))
+            self._status_lbl.setText(f"↩ Przywrócono status dla {len(payload)} partii")
         self._update_undo_button()
         self._refresh()
 
@@ -708,20 +1004,31 @@ class BatchTrackerDialog(QDialog):
                     out = out.with_suffix(".csv")
                 with out.open("w", encoding="utf-8-sig", newline="") as fh:
                     writer = csv.writer(fh, delimiter=";")
+                    use_comma = hasattr(self, "_chk_csv_comma") and self._chk_csv_comma.isChecked()
                     writer.writerow(["Perfum", "Batch", "Produkcja", "Otwarto", "Status", "Delta trwałości (h)", "Alert PAO", "Uwagi", "Checkpointy"])
                     for b, p_title, hs in ordered_rows:
                         delta_h = getattr(hs, "longevity_delta_h", None)
+                        d_str = f"{delta_h:+.1f}" if delta_h is not None else ""
+                        if use_comma and d_str:
+                            d_str = d_str.replace(".", ",")
                         logs_s = " | ".join(
-                            f"{lg.logged_at}" + (f" ({lg.longevity_hours:.1f}h)" if lg.longevity_hours is not None else "") + f": {lg.scent_note or ''}"
+                            f"{lg.logged_at}"
+                            + (
+                                f" ({(f'{lg.longevity_hours:.1f}'.replace('.', ',') if use_comma else f'{lg.longevity_hours:.1f}')}h)"
+                                if lg.longevity_hours is not None
+                                else ""
+                            )
+                            + f": {lg.scent_note or ''}"
                             for lg in b.logs
                         )
+                        status_pl = _STATUS_LABELS.get(b.status, b.status).split(" ", 1)[-1]
                         writer.writerow([
                             p_title,
                             b.batch_code,
                             b.produced_date,
                             b.opened_date,
-                            b.status,
-                            f"{delta_h:+.1f}" if delta_h is not None else "",
+                            status_pl,
+                            d_str,
                             getattr(hs, "age_warning", "") or "OK",
                             b.notes,
                             logs_s,
@@ -759,6 +1066,9 @@ class BatchTrackerDialog(QDialog):
             self._logs_tbl.setItem(r, 0, it_d)
             self._logs_tbl.setItem(r, 1, QTableWidgetItem(f"{lg.longevity_hours:.1f} h" if lg.longevity_hours is not None else "—"))
             self._logs_tbl.setItem(r, 2, QTableWidgetItem(lg.scent_note or "—"))
+        if hasattr(self, "_logs_empty_lbl"):
+            self._logs_empty_lbl.setVisible(not logs)
+        self._sync_log_buttons()
 
     def _refresh(self) -> None:
         prev_bid = self._selected_batch_id()
@@ -774,7 +1084,13 @@ class BatchTrackerDialog(QDialog):
         alert_cnt = 0
         for b in batches:
             p = self._by_id.get(b.perfume_id)
-            hs = evaluate_batch_health(b, p)
+            hs = evaluate_batch_health(
+                b,
+                p,
+                pao_fresh_months=int(self._pao_fresh_spin.value()) if hasattr(self, "_pao_fresh_spin") else 36,
+                pao_other_months=int(self._pao_other_spin.value()) if hasattr(self, "_pao_other_spin") else 60,
+                rest_months=int(self._pao_rest_spin.value()) if hasattr(self, "_pao_rest_spin") else 2,
+            )
             if b.status == "resting":
                 rest_cnt += 1
             elif b.status in ("ready", "aged"):
@@ -821,9 +1137,9 @@ class BatchTrackerDialog(QDialog):
             elif delta_h is not None:
                 lon_txt = f"{delta_h:+.1f} h"
                 lon_val = float(delta_h)
-            elif b.logs and b.logs[0].longevity_hours is not None:
-                lon_txt = f"{b.logs[0].longevity_hours:.1f} h"
-                lon_val = float(b.logs[0].longevity_hours)
+            elif lon_vals:
+                lon_txt = f"{lon_vals[-1]:.1f} h"
+                lon_val = float(lon_vals[-1])
             else:
                 lon_txt = "—"
                 lon_val = None
@@ -832,10 +1148,20 @@ class BatchTrackerDialog(QDialog):
             note_txt = " · ".join(x for x in (b.logs[0].scent_note if b.logs else "", b.notes) if x) or "—"
             self._table.setItem(r, 6, QTableWidgetItem(note_txt))
         self._table.setSortingEnabled(True)
+        if hasattr(self, "_batches_empty_lbl"):
+            if not shown:
+                self._batches_empty_lbl.setText(
+                    "Brak zapisanych partii — dodaj pierwszą powyżej."
+                    if not batches
+                    else "Brak partii pasujących do aktywnych filtrów."
+                )
+                self._batches_empty_lbl.show()
+            else:
+                self._batches_empty_lbl.hide()
         if prev_bid is not None:
             for r in range(self._table.rowCount()):
                 it = self._table.item(r, 0)
                 if it is not None and it.data(Qt.ItemDataRole.UserRole) == prev_bid:
                     self._table.selectRow(r)
                     break
-        self._refresh_selected_logs()
+        self._on_batch_selection_changed()

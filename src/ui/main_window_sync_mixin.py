@@ -652,6 +652,10 @@ class MainWindowSyncMixin:
             else:
                 self._batch_fail += 1
                 self._last_worker_fail_summary = (summary or "").strip()
+                failed_ids = list(getattr(self, "_batch_failed_ids", []))
+                if int(perfume.id) not in failed_ids:
+                    failed_ids.append(int(perfume.id))
+                self._batch_failed_ids = failed_ids
             self._flush_detail_for_id(perfume.id)
 
         fresh = self.db.get_perfume(perfume.id, profile_id=job_profile_id)
@@ -715,21 +719,29 @@ class MainWindowSyncMixin:
         ok_cnt = self._batch_ok
         fail_cnt = self._batch_fail
         last_err = str(getattr(self, "_last_worker_fail_summary", "") or "").strip()
+        failed_ids = list(getattr(self, "_batch_failed_ids", []))
         self._batch_ok = 0
         self._batch_fail = 0
         self._last_worker_fail_summary = ""
+        self._batch_failed_ids = []
         if total > 0:
             if fail_cnt == 0:
                 self.show_toast(f"✓ Pobrano dane dla {ok_cnt}/{total} perfum")
-            elif ok_cnt == 0:
-                detail = f": {last_err}" if last_err and last_err != "Brak wyników" else " — użyj „Linki / Szukaj”"
-                self.show_toast(
-                    f"⚠ Nie udało się pobrać danych ({fail_cnt}/{total}){detail}",
-                    duration_ms=4800,
-                )
             else:
-                extra = f" (ostatni błąd: {last_err})" if last_err and last_err != "Brak wyników" else ""
+                def _retry_failed(ids: list[int] = failed_ids) -> None:
+                    items = [p for pid in ids if (p := self.db.get_perfume(pid)) is not None]
+                    if items:
+                        self._start_enrich(items)
+
+                if ok_cnt == 0:
+                    detail = f": {last_err}" if last_err and last_err != "Brak wyników" else " — użyj „Linki / Szukaj”"
+                    msg = f"⚠ Nie udało się pobrać danych ({fail_cnt}/{total}){detail}"
+                else:
+                    extra = f" (ostatni błąd: {last_err})" if last_err and last_err != "Brak wyników" else ""
+                    msg = f"✓ Zakończono pobieranie: pobrano {ok_cnt}/{total}, błędy/brak {fail_cnt}{extra}"
                 self.show_toast(
-                    f"✓ Zakończono pobieranie: pobrano {ok_cnt}/{total}, błędy/brak {fail_cnt}{extra}",
-                    duration_ms=4800,
+                    msg,
+                    duration_ms=7000 if failed_ids else 4800,
+                    action_label=f"🔄 Ponów ({len(failed_ids)})" if failed_ids else "",
+                    on_action=_retry_failed if failed_ids else None,
                 )

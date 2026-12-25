@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCompleter,
+    QDialog,
+    QDialogButtonBox,
     QFrame,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -27,6 +32,7 @@ class BatchActionBar(QFrame):
 
     setTierRequested = Signal(str)  # "S".."D" lub "" (wyczyść)
     setKindRequested = Signal(str)  # "Flakon"... lub "" (wyczyść)
+    setRatingRequested = Signal(object)
     setVolumeRequested = Signal(str)  # np. "100ml" lub "" (wyczyść)
     setPriceRequested = Signal(str)  # np. "18 zł" lub "" (wyczyść)
     setRemainingPctRequested = Signal(object)  # int (0..100) lub None (wyczyść)
@@ -35,7 +41,10 @@ class BatchActionBar(QFrame):
     createPriceAlertsRequested = Signal()
     addTagRequested = Signal(str)
     removeTagRequested = Signal(str)
+    addTagsRequested = Signal(list)
+    removeTagsRequested = Signal(list)
     refreshRequested = Signal()
+    refreshSourceRequested = Signal(str)
     compareRequested = Signal()
     sendToArenaRequested = Signal()
     sendToCartRequested = Signal()
@@ -76,6 +85,11 @@ class BatchActionBar(QFrame):
         self._btn_tier.setMenu(self._build_tier_menu())
         row.addWidget(self._btn_tier)
 
+        self._btn_rating = QPushButton("Ocena ▾")
+        self._btn_rating.setToolTip("Ustaw lub wyczyść ocenę własną dla zaznaczonych pozycji")
+        self._btn_rating.setMenu(self._build_rating_menu())
+        row.addWidget(self._btn_rating)
+
         self._btn_form = QPushButton("Forma / Poj. ▾")
         self._btn_form.setToolTip("Ustaw formę (Flakon/Odlewka/Próbka) lub pojemność dla zaznaczonych")
         self._btn_form.setMenu(self._build_form_menu())
@@ -107,9 +121,15 @@ class BatchActionBar(QFrame):
             self._btn_batch_alerts.clicked.connect(self.createPriceAlertsRequested.emit)
             row.addWidget(self._btn_batch_alerts)
 
-        self._btn_refresh = QPushButton("🔄 Odśwież")
+        self._btn_refresh = QPushButton("🔄 Odśwież ▾")
         self._btn_refresh.setToolTip("Pobierz lub odśwież dane z sieci dla zaznaczonych perfum")
-        self._btn_refresh.clicked.connect(self.refreshRequested.emit)
+        ref_menu = QMenu(self._btn_refresh)
+        ref_menu.addAction("Wszystkie źródła", self.refreshRequested.emit)
+        ref_menu.addSeparator()
+        ref_menu.addAction("Tylko Fragrantica", lambda: self.refreshSourceRequested.emit("fragrantica"))
+        ref_menu.addAction("Tylko Parfumo", lambda: self.refreshSourceRequested.emit("parfumo"))
+        ref_menu.addAction("Tylko PerfumeHub", lambda: self.refreshSourceRequested.emit("perfumehub"))
+        self._btn_refresh.setMenu(ref_menu)
         row.addWidget(self._btn_refresh)
 
         self._btn_compare = QPushButton("⚖️ Porównaj")
@@ -243,6 +263,40 @@ class BatchActionBar(QFrame):
             act_clr_lvl.triggered.connect(lambda: self.setRemainingPctRequested.emit(None))
         return menu
 
+    def _build_rating_menu(self) -> QMenu:
+        menu = QMenu(self)
+        act_clr = menu.addAction("— Wyczyść ocenę")
+        act_clr.triggered.connect(lambda: self.setRatingRequested.emit(0.0))
+        menu.addSeparator()
+        for val in (10, 9, 8, 7, 6, 5, 4, 3, 2, 1):
+            act = menu.addAction(f"♥ {val}/10")
+            act.triggered.connect(lambda _=False, v=float(val): self.setRatingRequested.emit(v))
+        menu.addSeparator()
+        menu.addAction("Własna ocena...", self._prompt_rating)
+        return menu
+
+    def _prompt_rating(self) -> None:
+        val, ok = QInputDialog.getDouble(
+            self,
+            "Ustaw ocenę zbiorczo",
+            f"Ocena własna (0.0–10.0) dla {self._count} zaznaczonych pozycji:",
+            7.0,
+            0.0,
+            10.0,
+            1,
+        )
+        if ok:
+            self.setRatingRequested.emit(round(float(val), 1))
+
+    def set_selected_tags(self, tags: list[str]) -> None:
+        """Zawęża podmenu usuwania tagów do tagów realnie występujących na zaznaczonych pozycjach."""
+        self._selected_tags = sorted({t.strip() for t in tags if t and t.strip()}, key=str.casefold)
+        if hasattr(self, "_btn_tags"):
+            old_menu = self._btn_tags.menu()
+            self._btn_tags.setMenu(self._build_tags_menu())
+            if old_menu is not None:
+                old_menu.deleteLater()
+
     def _build_tags_menu(self) -> QMenu:
         menu = QMenu(self)
         add_sub = menu.addMenu("＋ Dodaj tag")
@@ -254,49 +308,95 @@ class BatchActionBar(QFrame):
         act_custom_add.triggered.connect(self._prompt_add_tag)
 
         rem_sub = menu.addMenu("− Usuń tag")
-        for tag in self._quick_tags:
-            act = rem_sub.addAction(escape_qt_mnemonic(tag))
-            act.triggered.connect(lambda _=False, t=tag: self.removeTagRequested.emit(t))
+        present_tags = getattr(self, "_selected_tags", None)
+        if present_tags is None:
+            present_tags = list(self._quick_tags)
+        if present_tags:
+            for tag in present_tags:
+                act = rem_sub.addAction(escape_qt_mnemonic(tag))
+                act.triggered.connect(lambda _=False, t=tag: self.removeTagRequested.emit(t))
+        else:
+            empty_act = rem_sub.addAction("Brak tagów na zaznaczonych pozycjach")
+            empty_act.setEnabled(False)
         rem_sub.addSeparator()
         act_custom_rem = rem_sub.addAction("Wpisz tag do usunięcia...")
         act_custom_rem.triggered.connect(self._prompt_remove_tag)
         return menu
 
     def _prompt_volume(self) -> None:
+        from src.ui.perfume_actions import _validate_volume_input  # noqa: PLC0415
+
         text, ok = QInputDialog.getText(
             self,
             "Ustaw pojemność zbiorczo",
-            f"Podaj pojemność dla {self._count} zaznaczonych pozycji (np. 100ml, 5ml, 2ml):",
+            f"Podaj pojemność dla {self._count} zaznaczonych pozycji (np. 100ml, 5ml; puste = wyczyść):",
         )
-        if ok and text.strip():
-            self.setVolumeRequested.emit(text.strip())
+        if ok and (val := _validate_volume_input(self, text)) is not None:
+            self.setVolumeRequested.emit(val)
 
     def _prompt_price(self) -> None:
+        from src.ui.perfume_actions import _validate_price_input  # noqa: PLC0415
+
         text, ok = QInputDialog.getText(
             self,
             "Ustaw cenę zbiorczo",
-            f"Podaj cenę dla {self._count} zaznaczonych pozycji (np. 18 zł, 249.50 zł):",
+            f"Podaj cenę dla {self._count} zaznaczonych pozycji (np. 18 zł, 249.50 zł; puste = wyczyść):",
         )
-        if ok and text.strip():
-            self.setPriceRequested.emit(text.strip())
+        if ok and (val := _validate_price_input(self, text)) is not None:
+            self.setPriceRequested.emit(val)
+
+    def _prompt_tag_with_completer(self, title: str, prompt: str, suggestions: list[str]) -> str | None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setMinimumWidth(360)
+        lay = QVBoxLayout(dlg)
+        lbl = QLabel(prompt)
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+        ed = QLineEdit()
+        ed.setPlaceholderText("np. do biura, na zimę")
+        unique_sugg = sorted({s.strip() for s in suggestions if s and s.strip()}, key=str.casefold)
+        if unique_sugg:
+            comp = QCompleter(unique_sugg, ed)
+            comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            comp.setFilterMode(Qt.MatchFlag.MatchContains)
+            ed.setCompleter(comp)
+        lay.addWidget(ed)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addWidget(btns)
+        ed.setFocus()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            return ed.text().strip()
+        return None
 
     def _prompt_add_tag(self) -> None:
-        text, ok = QInputDialog.getText(
-            self,
-            "Dodaj własny tag",
-            f"Nazwa tagu do dodania dla {self._count} zaznaczonych pozycji:",
+        text = self._prompt_tag_with_completer(
+            "Dodaj własne tagi",
+            f"Nazwa tagu (lub kilka po przecinku) dla {self._count} zaznaczonych pozycji:",
+            self._quick_tags,
         )
-        if ok and text.strip():
-            self.addTagRequested.emit(text.strip())
+        if text:
+            cleaned = [raw_t.strip() for raw_t in text.split(",") if raw_t.strip()]
+            if len(cleaned) == 1:
+                self.addTagRequested.emit(cleaned[0])
+            elif cleaned:
+                self.addTagsRequested.emit(cleaned)
 
     def _prompt_remove_tag(self) -> None:
-        text, ok = QInputDialog.getText(
-            self,
+        pool = getattr(self, "_selected_tags", None) or self._quick_tags
+        text = self._prompt_tag_with_completer(
             "Usuń tag zbiorczo",
-            f"Nazwa tagu do usunięcia z {self._count} zaznaczonych pozycji:",
+            f"Nazwa tagu (lub kilka po przecinku) do usunięcia z {self._count} zaznaczonych pozycji:",
+            pool,
         )
-        if ok and text.strip():
-            self.removeTagRequested.emit(text.strip())
+        if text:
+            cleaned = [raw_t.strip() for raw_t in text.split(",") if raw_t.strip()]
+            if len(cleaned) == 1:
+                self.removeTagRequested.emit(cleaned[0])
+            elif cleaned:
+                self.removeTagsRequested.emit(cleaned)
 
     def set_selection_count(self, count: int) -> None:
         self._count = max(0, int(count))

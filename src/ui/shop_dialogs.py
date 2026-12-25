@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -114,6 +117,15 @@ class ShopEditorDialog(QDialog):
         root.addWidget(lbl_notes)
         root.addWidget(self.notes_edit)
 
+        lbl_url = QLabel("Adres sklepu / ogłoszenia (opcjonalnie, http/https)")
+        lbl_url.setProperty("muted", True)
+        self.url_edit = QLineEdit(getattr(shop, "store_url", "") if shop else "")
+        self.url_edit.setMaxLength(500)
+        self.url_edit.setPlaceholderText("np. https://www.olx.pl/... lub https://sklep.pl")
+        self.url_edit.textChanged.connect(lambda: self._error_lbl.hide())
+        root.addWidget(lbl_url)
+        root.addWidget(self.url_edit)
+
         from PySide6.QtWidgets import QDoubleSpinBox  # noqa: PLC0415
 
         ship_row = QHBoxLayout()
@@ -177,6 +189,9 @@ class ShopEditorDialog(QDialog):
             return
         try:
             self.saved_notes = validate_shop_notes(self.notes_edit.text())
+            from src.models import validate_shop_store_url  # noqa: PLC0415
+
+            self.saved_store_url = validate_shop_store_url(self.url_edit.text())
         except ValueError as exc:
             self._error_lbl.setText(str(exc))
             self._error_lbl.show()
@@ -346,8 +361,10 @@ class PasteShopOfferDialog(QDialog):
         self._kept_entries: list[CleanedPerfumeEntry] = []
         self._removed_matches: list[DuplicateMatch] = []
         self._skip_flags: list[bool] = []  # True = pomiń duplikat, False = zachowaj (użytkownik odznaczył)
-        self._manual_keep_keys: set[tuple[int, str]] = set()
+        self._manual_keep_keys: set[tuple[str, str]] = set()
+        self._excluded_kept_keys: set[tuple[str, str]] = set()
         self._updating_dups_table = False
+        self._updating_kept_table = False
         self._total_input = 0
         self.result_data: PasteShopOfferResult | None = None
 
@@ -364,8 +381,11 @@ class PasteShopOfferDialog(QDialog):
         self._build_ui()
 
     @staticmethod
-    def _match_key(match: DuplicateMatch) -> tuple[int, str]:
-        return (int(match.entry.source_line_no), match.entry.clean_name.strip().casefold())
+    def _match_key(match: DuplicateMatch) -> tuple[str, str]:
+        return (
+            match.entry.clean_name.strip().casefold(),
+            (match.entry.raw_line or "").strip().casefold(),
+        )
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -427,6 +447,30 @@ class PasteShopOfferDialog(QDialog):
             sbl.addWidget(self._shop_error_lbl)
 
             root.addWidget(shop_box)
+
+        text_hdr_row = QHBoxLayout()
+        text_hdr_row.setSpacing(6)
+        btn_paste_txt = QPushButton("📋 Wklej")
+        btn_paste_txt.setAutoDefault(False)
+        btn_paste_txt.setToolTip("Wkleja listę ze schowka i od razu analizuje")
+        btn_paste_txt.clicked.connect(self._paste_from_clipboard)
+        btn_load_txt = QPushButton("📂 Plik .txt")
+        btn_load_txt.setAutoDefault(False)
+        btn_load_txt.setToolTip("Wczytuje ofertę z pliku .txt / .csv (UTF-8 / Windows-1250, maks. 2 MB)")
+        btn_load_txt.clicked.connect(self._load_text_file)
+        mode_lbl = QLabel("Tryb:")
+        mode_lbl.setProperty("muted", True)
+        self._mode_combo = QComboBox()
+        self._mode_combo.addItem("Inteligentny (Zalecany)", "smart")
+        self._mode_combo.addItem("Ścisły", "strict")
+        self._mode_combo.addItem("Agresywny", "aggressive")
+        self._mode_combo.currentIndexChanged.connect(self._recompute_preview)
+        text_hdr_row.addWidget(btn_paste_txt)
+        text_hdr_row.addWidget(btn_load_txt)
+        text_hdr_row.addStretch()
+        text_hdr_row.addWidget(mode_lbl)
+        text_hdr_row.addWidget(self._mode_combo)
+        root.addLayout(text_hdr_row)
 
         self._text_edit = QPlainTextEdit()
         self._text_edit.setPlaceholderText(
@@ -508,14 +552,14 @@ class PasteShopOfferDialog(QDialog):
         self._dups_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._dups_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._dups_table.verticalHeader().setVisible(False)
-        self._dups_table.setMaximumHeight(185)
+        self._dups_table.setMinimumHeight(110)
         dh = self._dups_table.horizontalHeader()
         dh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         dh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         dh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         dh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         dh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self._preview_split = QSplitter(Qt.Orientation.Horizontal)
+        self._preview_split = QSplitter(Qt.Orientation.Vertical)
         self._kept_box = QFrame()
         self._kept_box.setProperty("card", "subtle")
         kbl = QVBoxLayout(self._kept_box)
@@ -524,17 +568,20 @@ class PasteShopOfferDialog(QDialog):
         self._kept_hdr = set_plain_text_format(QLabel("✓ Pozycje do zapisania (0):"))
         self._kept_hdr.setProperty("tone", "success")
         self._kept_hdr.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
-        self._kept_table = QTableWidget(0, 4)
-        self._kept_table.setHorizontalHeaderLabels(["Nazwa", "Pojemność", "Forma", "Cena"])
-        self._kept_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._kept_table = QTableWidget(0, 5)
+        self._kept_table.setHorizontalHeaderLabels(["Nazwa", "Pojemność", "Forma", "Cena", "zł/100ml"])
         self._kept_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._kept_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._kept_table.verticalHeader().setVisible(False)
-        self._kept_table.setMaximumHeight(185)
+        self._kept_table.setMinimumHeight(110)
+        self._kept_table.setSortingEnabled(True)
         kh = self._kept_table.horizontalHeader()
         kh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         kh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         kh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         kh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        kh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self._kept_table.itemChanged.connect(self._on_kept_item_changed)
         kbl.addWidget(self._kept_hdr)
         kbl.addWidget(self._kept_table)
         self._kept_box.hide()
@@ -543,12 +590,16 @@ class PasteShopOfferDialog(QDialog):
         self._dups_table.itemChanged.connect(self._on_dup_checkbox_changed)
         from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
 
+        self._kept_del_sc = QShortcut(QKeySequence(Qt.Key.Key_Delete), self._kept_table)
+        self._kept_del_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._kept_del_sc.activated.connect(self._remove_selected_kept_rows)
         self._dups_space_sc = QShortcut(QKeySequence(Qt.Key.Key_Space), self._dups_table)
         self._dups_space_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
         self._dups_space_sc.activated.connect(self._toggle_selected_dup_rows)
         dl.addWidget(self._dups_table)
         self._dups_box.hide()
         self._preview_split.addWidget(self._dups_box)
+        self._preview_split.setSizes([200, 200])
         root.addWidget(self._preview_split)
 
         self._summary_lbl = set_plain_text_format(QLabel("Wklej listę powyżej, aby zobaczyć podsumowanie."))
@@ -627,6 +678,50 @@ class PasteShopOfferDialog(QDialog):
             return [p for p in self._existing_shop_perfumes if p.shop_id == data]
         return list(self._existing_shop_perfumes)
 
+    @staticmethod
+    def _entry_key(entry: CleanedPerfumeEntry) -> tuple[str, str]:
+        return (
+            entry.clean_name.strip().casefold(),
+            (entry.raw_line or "").strip().casefold(),
+        )
+
+    def _paste_from_clipboard(self) -> None:
+        cb = QApplication.clipboard()
+        txt = cb.text() if cb is not None else ""
+        if txt.strip():
+            self._text_edit.setPlainText(txt)
+            self._recompute_preview()
+
+    def _load_text_file(self) -> None:
+        path_str, _flt = QFileDialog.getOpenFileName(
+            self,
+            "Wczytaj ofertę sklepu",
+            "",
+            "Pliki tekstowe (*.txt *.csv);;Wszystkie pliki (*)",
+        )
+        if not path_str:
+            return
+        path = Path(path_str)
+        try:
+            if path.stat().st_size > 2 * 1024 * 1024:
+                show_plain_message(
+                    self,
+                    "Plik jest za duży",
+                    "Maksymalny obsługiwany rozmiar pliku tekstowego to 2 MB.",
+                    icon=QMessageBox.Icon.Warning,
+                )
+                return
+            raw_bytes = path.read_bytes()
+        except OSError as exc:
+            show_plain_message(self, "Błąd odczytu pliku", str(exc), icon=QMessageBox.Icon.Warning)
+            return
+        try:
+            content = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            content = raw_bytes.decode("cp1250", errors="replace")
+        self._text_edit.setPlainText(content)
+        self._recompute_preview()
+
     def _recompute_preview(self) -> None:
         self._timer.stop()
         raw = self._text_edit.toPlainText()
@@ -635,6 +730,7 @@ class PasteShopOfferDialog(QDialog):
             self._removed_matches = []
             self._skip_flags = []
             self._manual_keep_keys.clear()
+            self._excluded_kept_keys.clear()
             self._total_input = 0
             self._render_duplicates_table()
             self._render_kept_table()
@@ -642,6 +738,7 @@ class PasteShopOfferDialog(QDialog):
             return
 
         target_shop_items = self._current_target_shop_items()
+        mode = str(self._mode_combo.currentData() or "smart") if hasattr(self, "_mode_combo") else "smart"
         report = deduplicate_store_list(
             raw,
             self._owned if self._chk_skip_owned.isChecked() else (),
@@ -649,9 +746,9 @@ class PasteShopOfferDialog(QDialog):
             remove_wishlist_duplicates=self._chk_skip_wishlist.isChecked(),
             remove_internal_duplicates=self._chk_skip_internal.isChecked(),
             target_shop_perfumes=target_shop_items,
-            mode="smart",
+            mode=mode,
         )
-        self._kept_entries = list(report.kept)
+        self._kept_entries = [e for e in report.kept if self._entry_key(e) not in self._excluded_kept_keys]
         self._removed_matches = list(report.removed)
         # Zachowaj ręcznie odznaczone wiersze przy zmianie opcji filtrowania
         self._skip_flags = [self._match_key(m) not in self._manual_keep_keys for m in self._removed_matches]
@@ -660,22 +757,124 @@ class PasteShopOfferDialog(QDialog):
         self._render_kept_table()
         self._update_summary_counts()
 
+    def _make_p100_item(self, entry: CleanedPerfumeEntry) -> QTableWidgetItem:
+        from src.models import parse_price_pln, parse_volume_ml  # noqa: PLC0415
+
+        class _NumSortItem(QTableWidgetItem):
+            def __lt__(self, other: object) -> bool:
+                if isinstance(other, QTableWidgetItem):
+                    a = self.data(Qt.ItemDataRole.UserRole)
+                    b = other.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                        return float(a) < float(b)
+                return super().__lt__(other)  # type: ignore[arg-type]
+
+        pr = parse_price_pln(entry.extracted_price or "")
+        vl = parse_volume_ml(entry.extracted_volume or "")
+        if pr is not None and vl is not None and vl > 0:
+            rate = (pr / vl) * 100.0
+            it = _NumSortItem(f"{rate:.0f} zł")
+            it.setData(Qt.ItemDataRole.UserRole, float(rate))
+        else:
+            it = _NumSortItem("—")
+            it.setData(Qt.ItemDataRole.UserRole, float("inf"))
+        it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        return it
+
     def _render_kept_table(self) -> None:
         if not hasattr(self, "_kept_table"):
             return
         final_items = self._final_entries_to_save()
-        kept_cnt = len(self._kept_entries)
-        restored_cnt = len(final_items) - kept_cnt
+        kept_ids = {id(e) for e in self._kept_entries}
+        restored_cnt = sum(1 for e in final_items if id(e) not in kept_ids)
         self._kept_box.setVisible(bool(final_items))
         hdr_extra = f" (w tym przywrócone: {restored_cnt})" if restored_cnt > 0 else ""
         self._kept_hdr.setText(f"✓ Pozycje do zapisania ({len(final_items)}){hdr_extra}:")
-        self._kept_table.setRowCount(len(final_items))
-        for row, entry in enumerate(final_items):
-            prefix = "↩ " if row >= kept_cnt else ""
-            self._kept_table.setItem(row, 0, QTableWidgetItem(f"{prefix}{entry.clean_name}"))
-            self._kept_table.setItem(row, 1, QTableWidgetItem(entry.extracted_volume or "—"))
-            self._kept_table.setItem(row, 2, QTableWidgetItem(entry.extracted_kind or "—"))
-            self._kept_table.setItem(row, 3, QTableWidgetItem(entry.extracted_price or "—"))
+        was_sorting = self._kept_table.isSortingEnabled()
+        self._updating_kept_table = True
+        self._kept_table.setSortingEnabled(False)
+        self._kept_table.setUpdatesEnabled(False)
+        try:
+            self._kept_table.setRowCount(len(final_items))
+            for row, entry in enumerate(final_items):
+                is_restored = id(entry) not in kept_ids
+                c0 = QTableWidgetItem(f"↩ {entry.clean_name}" if is_restored else entry.clean_name)
+                c0.setData(Qt.ItemDataRole.UserRole, entry)
+                if is_restored:
+                    c0.setToolTip("Przywrócone z wykrytych duplikatów")
+                self._kept_table.setItem(row, 0, c0)
+                self._kept_table.setItem(row, 1, QTableWidgetItem(entry.extracted_volume or ""))
+                self._kept_table.setItem(row, 2, QTableWidgetItem(entry.extracted_kind or ""))
+                self._kept_table.setItem(row, 3, QTableWidgetItem(entry.extracted_price or ""))
+                self._kept_table.setItem(row, 4, self._make_p100_item(entry))
+        finally:
+            self._kept_table.setSortingEnabled(was_sorting)
+            self._kept_table.setUpdatesEnabled(True)
+            self._updating_kept_table = False
+
+    def _on_kept_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_kept_table:
+            return
+        row = item.row()
+        c0 = self._kept_table.item(row, 0)
+        entry = c0.data(Qt.ItemDataRole.UserRole) if c0 is not None else None
+        if not isinstance(entry, CleanedPerfumeEntry):
+            return
+        col = item.column()
+        val = item.text().strip()
+        if col == 0:
+            clean_val = val.removeprefix("↩ ").strip()
+            if clean_val:
+                entry.clean_name = clean_val
+                entry.search_query = clean_val
+        elif col == 1:
+            entry.extracted_volume = "" if val == "—" else val
+        elif col == 2:
+            entry.extracted_kind = "" if val == "—" else val
+        elif col == 3:
+            entry.extracted_price = "" if val == "—" else val
+        if col in (1, 3):
+            self._updating_kept_table = True
+            try:
+                self._kept_table.setItem(row, 4, self._make_p100_item(entry))
+            finally:
+                self._updating_kept_table = False
+
+    def _remove_selected_kept_rows(self) -> None:
+        sm = self._kept_table.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
+        if not rows and self._kept_table.currentRow() >= 0:
+            rows = [self._kept_table.currentRow()]
+        removed_any = False
+        for row in rows:
+            c0 = self._kept_table.item(row, 0)
+            entry = c0.data(Qt.ItemDataRole.UserRole) if c0 is not None else None
+            if not isinstance(entry, CleanedPerfumeEntry):
+                continue
+            ekey = self._entry_key(entry)
+            if entry in self._kept_entries:
+                self._kept_entries.remove(entry)
+                self._excluded_kept_keys.add(ekey)
+                removed_any = True
+            else:
+                for i, m in enumerate(self._removed_matches):
+                    if m.entry is entry:
+                        self._skip_flags[i] = True
+                        self._manual_keep_keys.discard(self._match_key(m))
+                        cell = self._dups_table.item(i, 0)
+                        if cell is not None:
+                            self._updating_dups_table = True
+                            try:
+                                cell.setCheckState(Qt.CheckState.Checked)
+                                cell.setText("Pomiń")
+                            finally:
+                                self._updating_dups_table = False
+                        removed_any = True
+                        break
+        if removed_any:
+            self._render_kept_table()
+            self._update_summary_counts()
 
     def _render_duplicates_table(self) -> None:
         removed = self._removed_matches

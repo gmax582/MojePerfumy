@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -48,12 +49,14 @@ class _NumericSortItem(QTableWidgetItem):
 
     def __lt__(self, other: QTableWidgetItem) -> bool:
         if isinstance(other, _NumericSortItem):
+            hdr = self.tableWidget().horizontalHeader() if self.tableWidget() is not None else None
+            is_desc = hdr is not None and hdr.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
             if self._sort_val is None and other._sort_val is None:
-                return False
+                return super().__lt__(other)
             if self._sort_val is None:
-                return False
+                return is_desc
             if other._sort_val is None:
-                return True
+                return not is_desc
             return self._sort_val < other._sort_val
         return super().__lt__(other)
 
@@ -89,7 +92,11 @@ class DealsCenterDialog(QDialog):
         self._all_alerts: list[PriceAlertRule] = []
         self._editing_alert_pid: int | None = None
         self._temp_alert_idx: int | None = None
+        self._deleted_alerts_stack: list[list[PriceAlertRule]] = []
         self._build_ui()
+        undo_sc = QShortcut(QKeySequence.StandardKey.Undo, self)
+        undo_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        undo_sc.activated.connect(self._on_undo_shortcut)
         self._refresh(mark_triggered=True)
         if self._initial_perfume_id is not None:
             self._apply_initial_perfume(self._initial_perfume_id)
@@ -103,7 +110,7 @@ class DealsCenterDialog(QDialog):
             idx = self._perf_combo.findData(pid)
             if idx < 0:
                 self._temp_alert_idx = self._perf_combo.count()
-                p = self._watched_by_id.get(pid)
+                p = self._watched_by_id.get(pid) or self._db.get_perfume(pid)
                 lbl = p.display_title if p is not None else f"[archiwum] ID {pid}"
                 self._perf_combo.addItem(lbl, pid)
                 idx = self._temp_alert_idx
@@ -222,10 +229,16 @@ class DealsCenterDialog(QDialog):
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         dl.addWidget(self._table, 1)
+        self._deals_empty_lbl = QLabel("")
+        self._deals_empty_lbl.setProperty("muted", True)
+        self._deals_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._deals_empty_lbl.setWordWrap(True)
+        self._deals_empty_lbl.hide()
+        dl.addWidget(self._deals_empty_lbl)
 
         d_btns = QHBoxLayout()
-        btn_jump = QPushButton("👁 Pokaż zapach")
-        btn_jump.clicked.connect(self._on_jump_clicked)
+        self._btn_jump_deal = QPushButton("👁 Pokaż zapach")
+        self._btn_jump_deal.clicked.connect(self._on_jump_clicked)
         self._btn_jump_shop = QPushButton("🏪 Pokaż tańszą ofertę")
         self._btn_jump_shop.setEnabled(False)
         self._btn_jump_shop.clicked.connect(self._on_jump_shop_clicked)
@@ -236,17 +249,22 @@ class DealsCenterDialog(QDialog):
         self._btn_copy_deals = QPushButton("📋 Kopiuj okazje")
         self._btn_copy_deals.setEnabled(False)
         self._btn_copy_deals.clicked.connect(self._on_copy_deals)
-        btn_edit_deal_alert = QPushButton("✏️ Edytuj alert")
-        btn_edit_deal_alert.setToolTip("Wczytuje regułę alertu dla zaznaczonej okazji do formularza")
-        btn_edit_deal_alert.clicked.connect(self._on_edit_deal_alert_from_tab1)
-        btn_rm = QPushButton("🗑 Usuń alert")
-        btn_rm.clicked.connect(self._on_delete_alert)
-        d_btns.addWidget(btn_jump)
+        self._btn_edit_deal_alert = QPushButton("✏️ Edytuj alert")
+        self._btn_edit_deal_alert.setToolTip("Wczytuje regułę alertu dla zaznaczonej okazji do formularza")
+        self._btn_edit_deal_alert.clicked.connect(self._on_edit_deal_alert_from_tab1)
+        self._btn_rm_deal_alert = QPushButton("🗑 Usuń alert")
+        self._btn_rm_deal_alert.clicked.connect(self._on_delete_alert)
+        self._btn_undo_del_tab1 = QPushButton("↩ Cofnij")
+        self._btn_undo_del_tab1.setToolTip("Przywraca ostatnio usunięte reguły alertów (Ctrl+Z)")
+        self._btn_undo_del_tab1.setEnabled(False)
+        self._btn_undo_del_tab1.clicked.connect(self._on_undo_delete_alert)
+        d_btns.addWidget(self._btn_jump_deal)
         d_btns.addWidget(self._btn_jump_shop)
         d_btns.addWidget(self._btn_cart)
         d_btns.addWidget(self._btn_copy_deals)
-        d_btns.addWidget(btn_edit_deal_alert)
-        d_btns.addWidget(btn_rm)
+        d_btns.addWidget(self._btn_edit_deal_alert)
+        d_btns.addWidget(self._btn_rm_deal_alert)
+        d_btns.addWidget(self._btn_undo_del_tab1)
         d_btns.addStretch()
         dl.addLayout(d_btns)
         self._tabs.addTab(t_deals, "🔥 Wykryte okazje")
@@ -277,25 +295,51 @@ class DealsCenterDialog(QDialog):
         ah = self._alerts_table.horizontalHeader()
         ah.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._alerts_table.itemDoubleClicked.connect(lambda _it: self._on_load_alert_into_form())
+        self._alerts_table.itemSelectionChanged.connect(self._update_alert_buttons)
         al.addWidget(self._alerts_table, 1)
+        self._alerts_empty_lbl = QLabel("")
+        self._alerts_empty_lbl.setProperty("muted", True)
+        self._alerts_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._alerts_empty_lbl.setWordWrap(True)
+        self._alerts_empty_lbl.hide()
+        al.addWidget(self._alerts_empty_lbl)
 
         a_btns = QHBoxLayout()
-        btn_edit_a = QPushButton("✏️ Edytuj w formularzu")
-        btn_edit_a.clicked.connect(self._on_load_alert_into_form)
-        btn_toggle_a = QPushButton("⏯ Włącz / Wyłącz zaznaczone")
-        btn_toggle_a.clicked.connect(self._on_toggle_alert_enabled)
-        btn_del_a = QPushButton("🗑 Usuń zaznaczone")
-        btn_del_a.setProperty("variant", "danger")
-        btn_del_a.clicked.connect(self._on_delete_alert_from_tab)
+        self._btn_edit_alert = QPushButton("✏️ Edytuj w formularzu")
+        self._btn_edit_alert.clicked.connect(self._on_load_alert_into_form)
+        self._btn_toggle_alert = QPushButton("⏯ Włącz / Wyłącz zaznaczone")
+        self._btn_toggle_alert.clicked.connect(self._on_toggle_alert_enabled)
+        self._btn_del_alert = QPushButton("🗑 Usuń zaznaczone")
+        self._btn_del_alert.setProperty("variant", "danger")
+        self._btn_del_alert.clicked.connect(self._on_delete_alert_from_tab)
+        self._btn_undo_del = QPushButton("↩ Cofnij usunięcie")
+        self._btn_undo_del.setToolTip("Przywraca ostatnio usunięte reguły alertów (Ctrl+Z)")
+        self._btn_undo_del.setEnabled(False)
+        self._btn_undo_del.clicked.connect(self._on_undo_delete_alert)
         btn_bulk_wl = QPushButton("🔔 Alert dla całej Listy Życzeń")
         btn_bulk_wl.setToolTip("Dodaje regułę spadku cenowego (z pola „spadek ≥ %”) dla pozycji z Listy Życzeń bez alertu")
         btn_bulk_wl.clicked.connect(self._on_bulk_add_wishlist_alerts)
-        a_btns.addWidget(btn_edit_a)
-        a_btns.addWidget(btn_toggle_a)
-        a_btns.addWidget(btn_del_a)
+        a_btns.addWidget(self._btn_edit_alert)
+        a_btns.addWidget(self._btn_toggle_alert)
+        a_btns.addWidget(self._btn_del_alert)
+        a_btns.addWidget(self._btn_undo_del)
+        self._btn_jump_alert: QPushButton | None = None
+        if self._on_jump is not None:
+            self._btn_jump_alert = QPushButton("👁 Pokaż zapach")
+            self._btn_jump_alert.clicked.connect(self._on_jump_from_alerts_tab)
+            a_btns.addWidget(self._btn_jump_alert)
+        self._btn_cart_alert: QPushButton | None = None
+        if self._on_send_to_cart is not None:
+            self._btn_cart_alert = QPushButton("🛒 Do Koszyka")
+            self._btn_cart_alert.clicked.connect(self._on_cart_from_alerts_tab)
+            a_btns.addWidget(self._btn_cart_alert)
+        self._btn_copy_alerts = QPushButton("📋 Kopiuj alerty")
+        self._btn_copy_alerts.clicked.connect(self._on_copy_alerts_tab)
+        a_btns.addWidget(self._btn_copy_alerts)
         a_btns.addStretch()
         a_btns.addWidget(btn_bulk_wl)
         al.addLayout(a_btns)
+        self._update_alert_buttons()
         self._tabs.addTab(t_alerts, "🔔 Wszystkie alerty")
 
         root.addWidget(self._tabs, 1)
@@ -346,15 +390,36 @@ class DealsCenterDialog(QDialog):
         if not isinstance(pid, int):
             return
         tgt = float(self._target_spin.value())
+        new_drop = float(self._drop_spin.value())
+        existing_rule = next((r for r in self._all_alerts if int(r.perfume_id) == int(pid)), None)
         keep_enabled = True
         if self._editing_alert_pid is not None and int(pid) == self._editing_alert_pid:
-            existing_rule = next((r for r in self._all_alerts if int(r.perfume_id) == int(pid)), None)
             if existing_rule is not None:
                 keep_enabled = bool(existing_rule.enabled)
+        elif existing_rule is not None:
+            p = self._watched_by_id.get(int(pid)) or self._db.get_perfume(int(pid))
+            title = p.display_title if p is not None else f"ID {pid}"
+            extra = (
+                "\nReguła była wyłączona — po nadpisaniu zostanie ponownie włączona."
+                if not existing_rule.enabled
+                else ""
+            )
+            reply = show_plain_message(
+                self,
+                "Nadpisać istniejący alert?",
+                f"Dla „{title}” istnieje już reguła alertu "
+                f"(cel: {existing_rule.target_per_100ml or 0:.2f} zł/100ml, spadek ≥ {existing_rule.min_drop_pct:.1f}%)."
+                f"{extra}\n\nCzy nadpisać ją nowymi wartościami?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         self._db.upsert_price_alert(
             pid,
             target_per_100ml=tgt if tgt > 0 else None,
-            min_drop_pct=float(self._drop_spin.value()),
+            min_drop_pct=new_drop,
             enabled=keep_enabled,
         )
         self._reset_alert_form()
@@ -375,12 +440,52 @@ class DealsCenterDialog(QDialog):
         )
 
     def _update_deal_buttons(self) -> None:
-        _pid, sp_pid = self._selected_deal_row_data()
+        pid, sp_pid = self._selected_deal_row_data()
+        has_sel = pid is not None or bool(self._selected_deal_rows_data())
+        if hasattr(self, "_btn_jump_deal"):
+            self._btn_jump_deal.setEnabled(pid is not None and self._on_jump is not None)
+        if hasattr(self, "_btn_edit_deal_alert"):
+            self._btn_edit_deal_alert.setEnabled(pid is not None)
+        if hasattr(self, "_btn_rm_deal_alert"):
+            self._btn_rm_deal_alert.setEnabled(has_sel)
         self._btn_jump_shop.setEnabled(sp_pid is not None and self._on_jump is not None)
         if hasattr(self, "_btn_cart"):
             self._btn_cart.setEnabled(self._on_send_to_cart is not None and bool(self._visible_hits))
         if hasattr(self, "_btn_copy_deals"):
             self._btn_copy_deals.setEnabled(bool(self._visible_hits))
+
+    def _update_undo_buttons(self) -> None:
+        depth = len(self._deleted_alerts_stack)
+        lbl = f"↩ Cofnij usunięcie ({depth})" if depth > 1 else "↩ Cofnij usunięcie"
+        if hasattr(self, "_btn_undo_del"):
+            self._btn_undo_del.setEnabled(depth > 0)
+            self._btn_undo_del.setText(lbl)
+        if hasattr(self, "_btn_undo_del_tab1"):
+            self._btn_undo_del_tab1.setEnabled(depth > 0)
+            self._btn_undo_del_tab1.setText(f"↩ Cofnij ({depth})" if depth > 1 else "↩ Cofnij")
+
+    def _on_undo_shortcut(self) -> None:
+        fw = self.focusWidget()
+        if isinstance(fw, QLineEdit) and fw.isUndoAvailable():
+            fw.undo()
+            return
+        self._on_undo_delete_alert()
+
+    def _on_undo_delete_alert(self) -> None:
+        if not self._deleted_alerts_stack:
+            return
+        batch = self._deleted_alerts_stack.pop()
+        for rule in batch:
+            self._db.upsert_price_alert(
+                int(rule.perfume_id),
+                target_per_100ml=rule.target_per_100ml,
+                min_drop_pct=float(rule.min_drop_pct),
+                enabled=bool(rule.enabled),
+            )
+            if rule.last_triggered_at:
+                self._db.mark_price_alert_triggered(int(rule.perfume_id), str(rule.last_triggered_at))
+        self._update_undo_buttons()
+        self._refresh(mark_triggered=False)
 
     def _selected_alerts(self) -> list[PriceAlertRule]:
         sm = self._alerts_table.selectionModel()
@@ -449,27 +554,45 @@ class DealsCenterDialog(QDialog):
 
     def _on_delete_alert(self) -> None:
         rows_data = self._selected_deal_rows_data()
+        existing_pids = {int(r.perfume_id) for r in self._all_alerts}
         pids = list(dict.fromkeys(pid for pid, _sp in rows_data if pid is not None))
         if not pids:
             return
-        if len(pids) == 1:
-            if not self._confirm_delete_alert(pids[0]):
+        rule_pids = [pid for pid in pids if pid in existing_pids]
+        if not rule_pids:
+            show_plain_message(
+                self,
+                "Brak ręcznej reguły alertu",
+                "Ta okazja została wykryta automatycznie (np. ATL, spadek względem średniej lub tańsza oferta w sklepie) "
+                "i nie ma zapisanej ręcznej reguły alertu do usunięcia.",
+                icon=QMessageBox.Icon.Information,
+            )
+            return
+        if len(rule_pids) == 1:
+            if not self._confirm_delete_alert(rule_pids[0]):
                 return
         else:
             reply = show_plain_message(
                 self,
                 "Usuń alerty cenowe",
-                f"Usunąć {len(pids)} zaznaczone reguły alertów cenowych?",
+                f"Usunąć {len(rule_pids)} zaznaczone reguły alertów cenowych?",
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 default_button=QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        for pid in pids:
+        by_pid = {int(r.perfume_id): r for r in self._all_alerts}
+        deleted_rules: list[PriceAlertRule] = []
+        for pid in rule_pids:
+            if pid in by_pid:
+                deleted_rules.append(by_pid[pid])
             self._db.delete_price_alert(pid)
             if self._editing_alert_pid == pid:
                 self._reset_alert_form()
+        if deleted_rules:
+            self._deleted_alerts_stack.append(deleted_rules)
+            self._update_undo_buttons()
         self._refresh(mark_triggered=False)
 
     def _on_delete_alert_from_tab(self, *, confirm: bool = True) -> None:
@@ -494,10 +617,15 @@ class DealsCenterDialog(QDialog):
                 )
                 if reply != QMessageBox.StandardButton.Yes:
                     return
+        deleted_rules: list[PriceAlertRule] = []
         for rule in rules:
             self._db.delete_price_alert(int(rule.perfume_id))
+            deleted_rules.append(rule)
             if self._editing_alert_pid == int(rule.perfume_id):
                 self._reset_alert_form()
+        if deleted_rules:
+            self._deleted_alerts_stack.append(deleted_rules)
+            self._update_undo_buttons()
         self._refresh(mark_triggered=False)
 
     def _on_load_alert_into_form(self) -> None:
@@ -514,7 +642,9 @@ class DealsCenterDialog(QDialog):
         idx = self._perf_combo.findData(target_pid)
         if idx < 0:
             self._temp_alert_idx = self._perf_combo.count()
-            self._perf_combo.addItem(f"[archiwum] ID {target_pid}", target_pid)
+            db_p = self._db.get_perfume(target_pid)
+            lbl = db_p.display_title if db_p is not None else f"[archiwum] ID {target_pid}"
+            self._perf_combo.addItem(lbl, target_pid)
             idx = self._temp_alert_idx
         self._perf_combo.setCurrentIndex(idx)
         self._perf_combo.setEnabled(False)
@@ -524,6 +654,66 @@ class DealsCenterDialog(QDialog):
         self._btn_cancel_alert_edit.show()
         self._target_spin.setValue(float(rule.target_per_100ml or 0.0))
         self._drop_spin.setValue(max(1.0, float(rule.min_drop_pct)))
+
+    def _on_jump_from_alerts_tab(self) -> None:
+        if self._on_jump is None:
+            return
+        rule = self._selected_alert()
+        if rule is not None:
+            self._on_jump(int(rule.perfume_id))
+            self.accept()
+
+    def _update_alert_buttons(self) -> None:
+        has_sel = bool(self._selected_alerts()) or self._selected_alert() is not None
+        if hasattr(self, "_btn_edit_alert"):
+            self._btn_edit_alert.setEnabled(has_sel)
+        if hasattr(self, "_btn_toggle_alert"):
+            self._btn_toggle_alert.setEnabled(has_sel)
+        if hasattr(self, "_btn_del_alert"):
+            self._btn_del_alert.setEnabled(has_sel)
+        if getattr(self, "_btn_jump_alert", None) is not None:
+            self._btn_jump_alert.setEnabled(has_sel)
+        if getattr(self, "_btn_cart_alert", None) is not None:
+            self._btn_cart_alert.setEnabled(has_sel)
+        if hasattr(self, "_btn_copy_alerts"):
+            self._btn_copy_alerts.setEnabled(self._alerts_table.rowCount() > 0)
+
+    def _on_cart_from_alerts_tab(self) -> None:
+        if self._on_send_to_cart is None:
+            return
+        rules = self._selected_alerts()
+        if not rules:
+            single = self._selected_alert()
+            rules = [single] if single is not None else []
+        ids: set[int] = set()
+        for r in rules:
+            pid = int(r.perfume_id)
+            p = self._watched_by_id.get(pid) or self._db.get_perfume(pid)
+            if p is not None and p.list_type == "owned":
+                continue
+            ids.add(pid)
+        if not ids:
+            self._summary_lbl.setText("ℹ Wybrane alerty dotyczą już posiadanych perfum — brak pozycji do Koszyka.")
+            return
+        self._on_send_to_cart(ids)
+        self.accept()
+
+    def _on_copy_alerts_tab(self) -> None:
+        from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
+
+        sel_rows = sorted({idx.row() for idx in self._alerts_table.selectionModel().selectedRows()}) if self._alerts_table.selectionModel() else []
+        rows_to_copy = sel_rows if sel_rows else list(range(self._alerts_table.rowCount()))
+        lines = ["Perfum | Cel zł/100ml | Min. spadek | Aktywny | Ostatnie trafienie"]
+        for r in rows_to_copy:
+            vals = [self._alerts_table.item(r, c).text() if self._alerts_table.item(r, c) else "" for c in range(5)]
+            lines.append(" | ".join(vals))
+        if len(lines) > 1:
+            copy_text_with_button_feedback(
+                self._btn_copy_alerts,
+                "\n".join(lines),
+                feedback_text=f"✓ Skopiowano ({len(lines) - 1})",
+                reset_text="📋 Kopiuj alerty",
+            )
 
     def _on_toggle_alert_enabled(self) -> None:
         rules = self._selected_alerts()
@@ -570,25 +760,6 @@ class DealsCenterDialog(QDialog):
             self._db.upsert_price_alert(int(p.id), target_per_100ml=None, min_drop_pct=drop_pct, enabled=True)  # type: ignore[arg-type]
         self._refresh(mark_triggered=False)
 
-    def _selected_deal_rows_data(self) -> list[tuple[int | None, int | None]]:
-        sm = self._table.selectionModel()
-        if sm is None:
-            return []
-        out: list[tuple[int | None, int | None]] = []
-        for row in sorted({idx.row() for idx in sm.selectedRows()}):
-            it = self._table.item(row, 0)
-            if it is None:
-                continue
-            pid = it.data(Qt.ItemDataRole.UserRole)
-            sp_pid = it.data(Qt.ItemDataRole.UserRole + 1)
-            out.append(
-                (
-                    int(pid) if isinstance(pid, int) else None,
-                    int(sp_pid) if isinstance(sp_pid, int) else None,
-                )
-            )
-        return out
-
     def _on_send_to_cart_clicked(self) -> None:
         if self._on_send_to_cart is None:
             return
@@ -626,7 +797,7 @@ class DealsCenterDialog(QDialog):
             return
         rows_data = self._selected_deal_rows_data()
         hits_to_copy = self._visible_hits
-        if len(rows_data) >= 2:
+        if len(rows_data) >= 1:
             sel_pids = {pid for pid, _sp in rows_data if pid is not None}
             sel_hits = [h for h in self._visible_hits if h.perfume.id is not None and int(h.perfume.id) in sel_pids]
             if sel_hits:
@@ -720,6 +891,15 @@ class DealsCenterDialog(QDialog):
             )
             self._table.setItem(r, 4, QTableWidgetItem(" · ".join(h.reasons)))
         self._table.setSortingEnabled(was_sorting)
+        if hasattr(self, "_deals_empty_lbl"):
+            if not rows:
+                if self._all_hits:
+                    self._deals_empty_lbl.setText("Brak okazji pasujących do wybranych filtrów.")
+                else:
+                    self._deals_empty_lbl.setText("Brak wykrytych okazji cenowych — zeskanuj ceny lub dodaj alert powyżej.")
+                self._deals_empty_lbl.show()
+            else:
+                self._deals_empty_lbl.hide()
         self._update_deal_buttons()
 
     def _render_alerts_table(self) -> None:
@@ -732,6 +912,10 @@ class DealsCenterDialog(QDialog):
             if status_mode == "disabled" and rule.enabled:
                 continue
             p = self._watched_by_id.get(int(rule.perfume_id))
+            if p is None:
+                p = self._db.get_perfume(int(rule.perfume_id))
+                if p is not None:
+                    self._watched_by_id[int(rule.perfume_id)] = p
             title = p.display_title if p is not None else f"ID {rule.perfume_id}"
             if inc or exc:
                 hay = normalize_search_text(f"{title} {p.brand if p else ''}")
@@ -756,8 +940,19 @@ class DealsCenterDialog(QDialog):
             )
             self._alerts_table.setItem(r, 2, _NumericSortItem(f"{rule.min_drop_pct:.1f}%", float(rule.min_drop_pct)))
             self._alerts_table.setItem(r, 3, QTableWidgetItem("✓ Tak" if rule.enabled else "✕ Nie"))
-            self._alerts_table.setItem(r, 4, QTableWidgetItem((rule.last_triggered_at or "—")[:16]))
+            last_hit = (rule.last_triggered_at or "").replace("T", " ")[:16] or "—"
+            self._alerts_table.setItem(r, 4, QTableWidgetItem(last_hit))
         self._alerts_table.setSortingEnabled(was_sorting)
+        if hasattr(self, "_alerts_empty_lbl"):
+            if not shown:
+                if self._all_alerts:
+                    self._alerts_empty_lbl.setText("Brak alertów pasujących do wyszukiwania lub wybranego statusu.")
+                else:
+                    self._alerts_empty_lbl.setText("Brak zapisanych alertów cenowych — dodaj regułę w formularzu powyżej.")
+                self._alerts_empty_lbl.show()
+            else:
+                self._alerts_empty_lbl.hide()
+        self._update_alert_buttons()
 
     def _refresh(self, *, mark_triggered: bool = False) -> None:
         self._all_alerts = self._db.list_price_alerts(enabled_only=False)
@@ -773,12 +968,12 @@ class DealsCenterDialog(QDialog):
             shop_perfumes=self._shop_perfumes,
         )
         if mark_triggered:
-            untriggered_enabled_pids = {int(a.perfume_id) for a in enabled_alerts if not a.last_triggered_at}
-            if untriggered_enabled_pids:
+            enabled_pids = {int(a.perfume_id) for a in enabled_alerts}
+            if enabled_pids:
                 now_iso = utc_now_iso()
                 changed = False
                 for h in self._all_hits:
-                    if h.perfume.id is not None and int(h.perfume.id) in untriggered_enabled_pids:
+                    if h.perfume.id is not None and int(h.perfume.id) in enabled_pids:
                         self._db.mark_price_alert_triggered(int(h.perfume.id), now_iso)
                         changed = True
                 if changed:

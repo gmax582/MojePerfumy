@@ -39,6 +39,7 @@ from src.label_sheet_renderer import (
     render_labels_png,
 )
 from src.models import Perfume
+from src.ui.saved_views import profile_pref_key, read_profile_pref
 from src.ui.widgets import set_plain_text_format, show_plain_message
 
 if TYPE_CHECKING:
@@ -53,6 +54,8 @@ class DecantLabelsDialog(QDialog):
         perfumes: Sequence[Perfume],
         *,
         db: PerfumeDatabase | None = None,
+        initial_selected_ids: set[int] | None = None,
+        start_from_reservations: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -61,12 +64,14 @@ class DecantLabelsDialog(QDialog):
         self._perfumes = list(perfumes)
         self._by_id = {int(p.id): p for p in self._perfumes if p.id is not None}
         self._db = db
+        self._initial_selected_ids = set(initial_selected_ids or ()) or None
         self._custom_items: list[LabelItem] = []
         self._item_vol_overrides: dict[int, str] = {}
         self._item_copies_overrides: dict[int, int] = {}
         self._preview_zoom_100 = False
         self._last_rendered_img = None
         self._current_page = 0
+        self._loading_prefs = False
         self._batch_by_pid: dict[int, str] = {}
         self._batch_choices_by_pid: dict[int, list[str]] = {}
         if self._db is not None and hasattr(self._db, "list_batch_records"):
@@ -85,10 +90,14 @@ class DecantLabelsDialog(QDialog):
         self._preview_timer.timeout.connect(self._update_preview)
 
         self._build_ui()
+        self._load_label_prefs()
+        if start_from_reservations:
+            self._on_load_decant_reservations()
         self._update_preview()
 
     def done(self, result: int) -> None:
         self._preview_timer.stop()
+        self._save_label_prefs()
         super().done(result)
 
     def _build_ui(self) -> None:
@@ -108,6 +117,15 @@ class DecantLabelsDialog(QDialog):
         self._chk_notes = QCheckBox("Pokaż nuty")
         self._chk_notes.setChecked(True)
         self._chk_notes.toggled.connect(self._schedule_preview)
+        self._notes_mode_combo = QComboBox()
+        self._notes_mode_combo.addItem("Nuty", "notes")
+        self._notes_mode_combo.addItem("Akordy", "accords")
+        self._notes_mode_combo.currentIndexChanged.connect(self._schedule_preview)
+        self._chk_wrap_title = QCheckBox("Zawijaj tytuł (2 linie)")
+        self._chk_wrap_title.toggled.connect(self._schedule_preview)
+        self._chk_show_buyer = QCheckBox("Nick kupującego")
+        self._chk_show_buyer.setChecked(True)
+        self._chk_show_buyer.toggled.connect(self._schedule_preview)
         self._chk_batch = QCheckBox("Dołącz batch")
         self._chk_batch.setChecked(bool(self._batch_by_pid))
         self._chk_batch.setEnabled(bool(self._batch_by_pid))
@@ -115,6 +133,9 @@ class DecantLabelsDialog(QDialog):
         top.addWidget(self._preset_combo, 1)
         top.addWidget(self._chk_dark)
         top.addWidget(self._chk_notes)
+        top.addWidget(self._notes_mode_combo)
+        top.addWidget(self._chk_wrap_title)
+        top.addWidget(self._chk_show_buyer)
         top.addWidget(self._chk_batch)
         root.addLayout(top)
 
@@ -285,12 +306,7 @@ class DecantLabelsDialog(QDialog):
             ll.addLayout(res_bar)
 
         self._list = QListWidget()
-        for p in self._perfumes:
-            it = QListWidgetItem(self._format_list_label(p))
-            it.setData(Qt.ItemDataRole.UserRole, p)
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(Qt.CheckState.Checked if self._list.count() < 12 else Qt.CheckState.Unchecked)
-            self._list.addItem(it)
+        self._populate_perfumes_list()
         self._list.itemChanged.connect(self._on_list_item_changed)
         self._list.currentItemChanged.connect(lambda cur, _prev: self._sync_item_controls(cur))
         ll.addWidget(self._list, 1)
@@ -468,16 +484,114 @@ class DecantLabelsDialog(QDialog):
             for w in (self._item_ovr_lbl, self._item_vol_edit, self._item_copies_spin):
                 w.hide()
 
+    def _populate_perfumes_list(self) -> None:
+        self._list.blockSignals(True)
+        self._list.clear()
+        for p in self._perfumes:
+            it = QListWidgetItem(self._format_list_label(p))
+            it.setData(Qt.ItemDataRole.UserRole, p)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            if self._initial_selected_ids is not None:
+                is_chk = p.id is not None and int(p.id) in self._initial_selected_ids
+            else:
+                is_chk = self._list.count() < 12
+            it.setCheckState(Qt.CheckState.Checked if is_chk else Qt.CheckState.Unchecked)
+            self._list.addItem(it)
+        self._list.blockSignals(False)
+
     def _exit_custom_mode(self) -> None:
         self._custom_items.clear()
+        self._populate_perfumes_list()
         self._sync_custom_mode_ui()
         self._current_page = 0
         self._update_preview()
 
-    def _on_list_item_changed(self, _it: QListWidgetItem) -> None:
-        if self._custom_items:
-            self._status_lbl.setText("Tryb rezerwacji jest aktywny — kliknij „↩ Lista kolekcji”, aby użyć zaznaczeń.")
+    def _prefs_key(self) -> str:
+        pid = getattr(self._db, "active_profile_id", None) if self._db is not None else None
+        return profile_pref_key("labels_prefs", pid)
+
+    def _load_label_prefs(self) -> None:
+        import json  # noqa: PLC0415
+
+        if self._db is None or not hasattr(self._db, "get_setting"):
             return
+        pid = getattr(self._db, "active_profile_id", None)
+        raw = read_profile_pref(self._db.get_setting, "labels_prefs", pid, "")
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        self._loading_prefs = True
+        try:
+            if isinstance(data.get("preset_idx"), int) and 0 <= data["preset_idx"] < self._preset_combo.count():
+                self._preset_combo.setCurrentIndex(data["preset_idx"])
+            for sp, key in (
+                (self._custom_w_spin, "custom_w"),
+                (self._custom_h_spin, "custom_h"),
+                (self._margin_x_spin, "margin_x"),
+                (self._margin_y_spin, "margin_y"),
+                (self._gap_x_spin, "gap_x"),
+                (self._gap_y_spin, "gap_y"),
+            ):
+                if isinstance(data.get(key), (int, float)):
+                    sp.setValue(float(data[key]))
+            if isinstance(data.get("custom_size"), bool):
+                self._chk_custom_size.setChecked(data["custom_size"])
+            if isinstance(data.get("border_style"), str):
+                b_i = self._border_combo.findData(data["border_style"])
+                if b_i >= 0:
+                    self._border_combo.setCurrentIndex(b_i)
+            if isinstance(data.get("dpi"), int):
+                d_i = self._dpi_combo.findData(data["dpi"])
+                if d_i >= 0:
+                    self._dpi_combo.setCurrentIndex(d_i)
+            if isinstance(data.get("dark_style"), bool):
+                self._chk_dark.setChecked(data["dark_style"])
+            if isinstance(data.get("show_notes"), bool):
+                self._chk_notes.setChecked(data["show_notes"])
+            if isinstance(data.get("notes_mode"), str):
+                nm_i = self._notes_mode_combo.findData(data["notes_mode"])
+                if nm_i >= 0:
+                    self._notes_mode_combo.setCurrentIndex(nm_i)
+            if isinstance(data.get("wrap_title"), bool):
+                self._chk_wrap_title.setChecked(data["wrap_title"])
+            if isinstance(data.get("show_buyer"), bool):
+                self._chk_show_buyer.setChecked(data["show_buyer"])
+            if isinstance(data.get("include_batch"), bool) and self._chk_batch.isEnabled():
+                self._chk_batch.setChecked(data["include_batch"])
+        finally:
+            self._loading_prefs = False
+
+    def _save_label_prefs(self) -> None:
+        import json  # noqa: PLC0415
+
+        if self._db is None or not hasattr(self._db, "set_setting"):
+            return
+        payload = {
+            "preset_idx": int(self._preset_combo.currentIndex()),
+            "custom_size": self._chk_custom_size.isChecked(),
+            "custom_w": float(self._custom_w_spin.value()),
+            "custom_h": float(self._custom_h_spin.value()),
+            "margin_x": float(self._margin_x_spin.value()),
+            "margin_y": float(self._margin_y_spin.value()),
+            "gap_x": float(self._gap_x_spin.value()),
+            "gap_y": float(self._gap_y_spin.value()),
+            "border_style": str(self._border_combo.currentData() or "solid"),
+            "dpi": int(self._dpi_combo.currentData() or 150),
+            "dark_style": self._chk_dark.isChecked(),
+            "show_notes": self._chk_notes.isChecked(),
+            "notes_mode": str(self._notes_mode_combo.currentData() or "notes"),
+            "wrap_title": self._chk_wrap_title.isChecked(),
+            "show_buyer": self._chk_show_buyer.isChecked(),
+            "include_batch": self._chk_batch.isChecked(),
+        }
+        self._db.set_setting(self._prefs_key(), json.dumps(payload, ensure_ascii=False))
+
+    def _on_list_item_changed(self, _it: QListWidgetItem) -> None:
         self._schedule_preview()
 
     def _schedule_preview(self) -> None:
@@ -503,7 +617,10 @@ class DecantLabelsDialog(QDialog):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
+        was_custom = bool(self._custom_items)
         self._custom_items.clear()
+        if was_custom:
+            self._populate_perfumes_list()
         self._sync_custom_mode_ui()
         self._list.blockSignals(True)
         for i in range(self._list.count()):
@@ -555,9 +672,20 @@ class DecantLabelsDialog(QDialog):
             self._status_lbl.setText("Brak aktywnych rezerwacji w Decant Studio.")
             return
         self._custom_items = loaded
+        self._list.blockSignals(True)
+        self._list.clear()
+        for li in loaded:
+            b_part = f" — {li.buyer_note}" if li.buyer_note else ""
+            v_part = f" ({li.volume_text})" if li.volume_text else ""
+            it = QListWidgetItem(f"{li.perfume.display_title}{v_part}{b_part}")
+            it.setData(Qt.ItemDataRole.UserRole, li)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked)
+            self._list.addItem(it)
+        self._list.blockSignals(False)
         self._sync_custom_mode_ui()
         self._current_page = 0
-        self._status_lbl.setText(f"✓ Załadowano {len(loaded)} etykiet z rezerwacji Decant Studio")
+        self._status_lbl.setText(f"✓ Załadowano {len(loaded)} etykiet z rezerwacji Decant Studio (odznacz lub zmień Kopii)")
         self._update_preview()
 
     def _current_size_mm(self) -> tuple[float, float]:
@@ -593,9 +721,23 @@ class DecantLabelsDialog(QDialog):
 
     def _selected_items(self) -> list[LabelItem]:
         use_batch = self._chk_batch.isChecked()
+        copies = int(self._copies_spin.value())
         if self._custom_items:
-            return [
-                LabelItem(
+            list_custom_items: list[LabelItem] = []
+            saw_list_label_item = False
+            for i in range(self._list.count()):
+                it = self._list.item(i)
+                if it is None:
+                    continue
+                li = it.data(Qt.ItemDataRole.UserRole)
+                if isinstance(li, LabelItem):
+                    saw_list_label_item = True
+                    if it.checkState() == Qt.CheckState.Checked:
+                        list_custom_items.append(li)
+            source_items = list_custom_items if saw_list_label_item else self._custom_items
+            out_custom: list[LabelItem] = []
+            for li in source_items:
+                item_obj = LabelItem(
                     perfume=li.perfume,
                     volume_text=li.volume_text,
                     buyer_note=li.buyer_note,
@@ -605,10 +747,9 @@ class DecantLabelsDialog(QDialog):
                         else ""
                     ),
                 )
-                for li in self._custom_items
-            ]
+                out_custom.extend([item_obj] * copies)
+            return out_custom
         vol_override = self._vol_override_edit.text().strip()
-        copies = int(self._copies_spin.value())
         out: list[LabelItem] = []
         for i in range(self._list.count()):
             it = self._list.item(i)
@@ -672,6 +813,9 @@ class DecantLabelsDialog(QDialog):
             dpi=150,
             dark_style=self._chk_dark.isChecked(),
             show_notes=self._chk_notes.isChecked(),
+            notes_mode=str(self._notes_mode_combo.currentData() or "notes"),
+            wrap_title=self._chk_wrap_title.isChecked(),
+            show_buyer=self._chk_show_buyer.isChecked(),
             page_index=self._current_page,
             start_offset=offset,
         )
@@ -691,6 +835,17 @@ class DecantLabelsDialog(QDialog):
         out_path = Path(path)
         if out_path.suffix.lower() != ".pdf":
             out_path = out_path.with_suffix(".pdf")
+            if out_path.exists():
+                reply_ovr = show_plain_message(
+                    self,
+                    "Nadpisać plik PDF?",
+                    f"Plik „{out_path.name}” już istnieje. Czy go nadpisać?",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    default_button=QMessageBox.StandardButton.No,
+                )
+                if reply_ovr != QMessageBox.StandardButton.Yes:
+                    return
         if self._db is not None and hasattr(self._db, "set_setting"):
             self._db.set_setting("export_last_dir", str(out_path.parent))
         kw = self._current_layout_kwargs()
@@ -708,6 +863,9 @@ class DecantLabelsDialog(QDialog):
                 dpi=int(kw["dpi"]),  # type: ignore[arg-type]
                 dark_style=self._chk_dark.isChecked(),
                 show_notes=self._chk_notes.isChecked(),
+                notes_mode=str(self._notes_mode_combo.currentData() or "notes"),
+                wrap_title=self._chk_wrap_title.isChecked(),
+                show_buyer=self._chk_show_buyer.isChecked(),
                 start_offset=int(self._offset_spin.value()),
             )
         except (OSError, ValueError) as exc:
@@ -742,17 +900,19 @@ class DecantLabelsDialog(QDialog):
         out_base = Path(path)
         if out_base.suffix.lower() != ".png":
             out_base = out_base.with_suffix(".png")
-            if out_base.exists():
-                reply_ovr = show_plain_message(
-                    self,
-                    "Nadpisać plik PNG?",
-                    f"Plik „{out_base.name}” już istnieje. Czy go nadpisać?",
-                    icon=QMessageBox.Icon.Question,
-                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    default_button=QMessageBox.StandardButton.No,
-                )
-                if reply_ovr != QMessageBox.StandardButton.Yes:
-                    return
+        existing_sn = sorted(out_base.parent.glob(f"{out_base.stem}_s*{out_base.suffix}"))
+        existing_target = out_base if out_base.exists() else (existing_sn[0] if existing_sn else None)
+        if existing_target is not None and not path.lower().endswith(".png"):
+            reply_ovr = show_plain_message(
+                self,
+                "Nadpisać plik PNG?",
+                f"Plik „{existing_target.name}” już istnieje. Czy go nadpisać?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply_ovr != QMessageBox.StandardButton.Yes:
+                return
         if self._db is not None and hasattr(self._db, "set_setting"):
             self._db.set_setting("export_last_dir", str(out_base.parent))
         kw = self._current_layout_kwargs()
@@ -770,6 +930,9 @@ class DecantLabelsDialog(QDialog):
                 dpi=int(kw["dpi"]),  # type: ignore[arg-type]
                 dark_style=self._chk_dark.isChecked(),
                 show_notes=self._chk_notes.isChecked(),
+                notes_mode=str(self._notes_mode_combo.currentData() or "notes"),
+                wrap_title=self._chk_wrap_title.isChecked(),
+                show_buyer=self._chk_show_buyer.isChecked(),
                 start_offset=int(self._offset_spin.value()),
             )
         except OSError as exc:

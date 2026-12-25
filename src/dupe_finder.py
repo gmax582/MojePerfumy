@@ -26,10 +26,12 @@ class DupeCandidate:
 
 def best_per_100ml(p: Perfume) -> float | None:
     """Zwraca najlepszą dostępną cenę za 100 ml (spójnie dla nagłówka i silnika porównań)."""
+    from src.models import effective_perfumehub_price_per_100ml  # noqa: PLC0415
+
     _pr, _vol, per100, src = _resolve_offer_pricing_with_source(p)
     if src == "own" and per100 is not None and per100 > 0:
         return round(float(per100), 2)
-    ph = p.metrics.perfumehub_best_per_100ml or p.metrics.perfumehub_price_per_100ml
+    ph = effective_perfumehub_price_per_100ml(p.metrics)
     return round(float(ph), 2) if (ph is not None and ph > 0) else None
 
 

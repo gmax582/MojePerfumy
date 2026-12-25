@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from PySide6.QtCore import QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
 from src.ui.theme import DARK_PALETTE, ThemePalette
@@ -31,18 +31,40 @@ class WearCalendarHeatmap(QWidget):
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
+        self._weeks: int = self._WEEKS
         self._counts: Counter[str] = Counter()
         self._selected_date: str = ""
-        self._end_date: date = date.today()  # noqa: DTZ011
+        self._focused_date: str = ""
+        self._end_date: date = datetime.now(tz=UTC).astimezone().date()
         self._cell_rects: list[tuple[QRect, date, int]] = []
         self._month_labels: list[tuple[int, str]] = []
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumHeight(self._TOP_PAD + 7 * (self._CELL + self._GAP) + self._BOTTOM_PAD)
 
+    def weeks(self) -> int:
+        return self._weeks
+
+    def set_weeks(self, weeks: int) -> None:
+        clamped = 52 if int(weeks) >= 52 else 26
+        if clamped == self._weeks:
+            return
+        self._weeks = clamped
+        self._rebuild_rects()
+        self.updateGeometry()
+        self.resize(self.sizeHint())
+        self.update()
+
+    def date_range(self) -> tuple[date, date]:
+        days_to_sun = (6 - self._end_date.weekday()) % 7
+        grid_end = self._end_date + timedelta(days=days_to_sun)
+        grid_start = grid_end - timedelta(days=self._weeks * 7 - 1)
+        return grid_start, grid_end
+
     def sizeHint(self) -> QSize:
         return QSize(
-            self._LEFT_PAD + self._WEEKS * (self._CELL + self._GAP) + 36,
+            self._LEFT_PAD + self._weeks * (self._CELL + self._GAP) + 36,
             self._TOP_PAD + 7 * (self._CELL + self._GAP) + self._BOTTOM_PAD,
         )
 
@@ -61,14 +83,23 @@ class WearCalendarHeatmap(QWidget):
         self.update()
 
     def shift_weeks(self, delta_weeks: int) -> None:
-        today = date.today()  # noqa: DTZ011
+        today = datetime.now(tz=UTC).astimezone().date()
+        min_end = today - timedelta(days=365 * 5)
+        for iso_day, cnt in self._counts.items():
+            if cnt > 0:
+                try:
+                    d = date.fromisoformat(iso_day)
+                except ValueError:
+                    continue
+                if d < min_end:
+                    min_end = d
         target = self._end_date + timedelta(weeks=int(delta_weeks))
-        self._end_date = min(today, target)
+        self._end_date = max(min_end, min(today, target))
         self._rebuild_rects()
         self.update()
 
     def reset_to_today(self) -> None:
-        self._end_date = date.today()  # noqa: DTZ011
+        self._end_date = datetime.now(tz=UTC).astimezone().date()
         self._rebuild_rects()
         self.update()
 
@@ -85,9 +116,7 @@ class WearCalendarHeatmap(QWidget):
         self._month_labels.clear()
         self._last_hover_date = ""
         # Wyrównaj koniec siatki do niedzieli tygodnia zawierającego end_date
-        days_to_sun = (6 - self._end_date.weekday()) % 7
-        grid_end = self._end_date + timedelta(days=days_to_sun)
-        grid_start = grid_end - timedelta(days=self._WEEKS * 7 - 1)
+        grid_start, _grid_end = self.date_range()
         f_lbl = self.font()
         f_lbl.setPointSize(8)
         fm = self.fontMetrics()
@@ -97,10 +126,10 @@ class WearCalendarHeatmap(QWidget):
             fm = QFontMetrics(f_lbl)
         except Exception:  # noqa: BLE001
             pass
-        max_x = self._LEFT_PAD + self._WEEKS * (self._CELL + self._GAP) + 32
+        max_x = self._LEFT_PAD + self._weeks * (self._CELL + self._GAP) + 32
         last_month_key: tuple[int, int] | None = None
         last_label_end_x = -999
-        for wk in range(self._WEEKS):
+        for wk in range(self._weeks):
             wk_first = grid_start + timedelta(days=wk * 7)
             x = self._LEFT_PAD + wk * (self._CELL + self._GAP)
             m_key = (wk_first.year, wk_first.month)
@@ -146,6 +175,10 @@ class WearCalendarHeatmap(QWidget):
             border_col = QColor(self._palette.border)
             sel_col = QColor(self._palette.text)
 
+            today_iso = datetime.now(tz=UTC).astimezone().date().isoformat()
+            accent_pen = QPen(base_accent, 1.5)
+            sel_pen = QPen(sel_col, 2.0)
+            border_pen = QPen(border_col, 1.0)
             for rect, d, cnt in self._cell_rects:
                 if cnt <= 0:
                     fill = empty_col
@@ -153,8 +186,16 @@ class WearCalendarHeatmap(QWidget):
                     alpha = 95 if cnt == 1 else (165 if cnt == 2 else 245)
                     fill = QColor(base_accent.red(), base_accent.green(), base_accent.blue(), alpha)
                 p.setBrush(fill)
-                is_sel = d.isoformat() == self._selected_date
-                p.setPen(sel_col if is_sel else border_col)
+                iso = d.isoformat()
+                is_sel = iso == self._selected_date
+                is_foc = bool(self._focused_date) and iso == self._focused_date and self.hasFocus()
+                is_today = iso == today_iso
+                if is_sel or is_foc:
+                    p.setPen(sel_pen)
+                elif is_today:
+                    p.setPen(accent_pen)
+                else:
+                    p.setPen(border_pen)
                 p.drawRoundedRect(rect, 3, 3)
 
             # Legenda intensywności pod siatką (0, 1, 2, 3+ wpisów)
@@ -180,6 +221,9 @@ class WearCalendarHeatmap(QWidget):
                 return d, cnt
         return None
 
+    def set_day_details(self, day_details: dict[str, list[str]] | None) -> None:
+        self._day_details: dict[str, list[str]] = dict(day_details or {})
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         hit = self._hit_test(event.position().toPoint())
         if hit is not None:
@@ -190,7 +234,14 @@ class WearCalendarHeatmap(QWidget):
 
                 self._last_hover_date = iso
                 word = pl_plural(cnt, "wpis", "wpisy", "wpisów")
-                QToolTip.showText(event.globalPosition().toPoint(), f"{d.strftime('%d.%m.%Y')}: {cnt} {word}", self)
+                tip = f"{d.strftime('%d.%m.%Y')}: {cnt} {word}"
+                names = getattr(self, "_day_details", {}).get(iso) or []
+                if names:
+                    shown = names[:5]
+                    tip += "\n• " + "\n• ".join(shown)
+                    if len(names) > 5:
+                        tip += f"\n(+{len(names) - 5} więcej)"
+                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
         else:
             if getattr(self, "_last_hover_date", ""):
                 self._last_hover_date = ""
@@ -204,10 +255,51 @@ class WearCalendarHeatmap(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
             hit = self._hit_test(event.position().toPoint())
             if hit is not None:
                 iso = hit[0].isoformat()
+                self._focused_date = iso
                 self._selected_date = "" if self._selected_date == iso else iso
                 self.update()
                 self.dateSelected.emit(self._selected_date)
         super().mousePressEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        delta_map = {
+            Qt.Key.Key_Left: -7,
+            Qt.Key.Key_Right: 7,
+            Qt.Key.Key_Up: -1,
+            Qt.Key.Key_Down: 1,
+        }
+        if key in delta_map:
+            grid_start, _grid_end = self.date_range()
+            max_day = self._end_date
+            cur_iso = self._focused_date or self._selected_date
+            try:
+                cur_d = date.fromisoformat(cur_iso) if cur_iso else max_day
+            except ValueError:
+                cur_d = max_day
+            nxt = cur_d + timedelta(days=delta_map[key])
+            nxt = max(grid_start, min(max_day, nxt))
+            self._focused_date = nxt.isoformat()
+            self.update()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            iso = self._focused_date or self._selected_date or self._end_date.isoformat()
+            self._focused_date = iso
+            self._selected_date = "" if self._selected_date == iso else iso
+            self.update()
+            self.dateSelected.emit(self._selected_date)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape and (self._selected_date or self._focused_date):
+            self._selected_date = ""
+            self._focused_date = ""
+            self.update()
+            self.dateSelected.emit("")
+            event.accept()
+            return
+        super().keyPressEvent(event)

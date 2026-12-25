@@ -72,6 +72,9 @@ class LinksDialogResult:
     fragrantica_en_url: str = ""
     fragrantica_en_changed: bool = False
     fragrantica_en_cleared: bool = False
+    scento_url: str = ""
+    scento_changed: bool = False
+    scento_cleared: bool = False
     skip_fetch: bool = False
 
 
@@ -96,10 +99,11 @@ class ManageLinksDialog(QDialog):
         self._orig_frag_en = self._normalize_orig(perfume.fragrantica_en_url, "fragrantica")
         self._orig_parfumo = self._normalize_orig(perfume.parfumo_url, "parfumo")
         self._orig_perfumehub = self._normalize_orig(perfume.perfumehub_url, "perfumehub")
+        self._orig_scento = self._normalize_orig(perfume.scento_url, "scento")
         self._search_thread: CandidateSearchThread | None = None
         self._active_search_source: str = "fragrantica"
         self._url_row_ctrls: list[tuple[QLineEdit, QPushButton, QPushButton]] = []
-        self._last_picked_backup: tuple[QLineEdit, str] | None = None
+        self._url_undo_stack: list[list[tuple[QLineEdit, str]]] = []
         self.result_data: LinksDialogResult | None = None
 
         self.setWindowTitle(f"Zarządzaj linkami — {perfume.display_title}")
@@ -249,12 +253,34 @@ class ManageLinksDialog(QDialog):
             on_search=self._open_perfumehub_browser_search,
             clear_tooltip="Wyczyść link PerfumeHub",
         )
+        self._scento_edit, self._btn_open_scento = self._make_url_row(
+            lc,
+            label="Link Scento (opcjonalny):",
+            initial_value=self._orig_scento,
+            placeholder="https://scento.pl/... lub https://api.scento...",
+            source_key="scento",
+            open_tooltip="Otwórz wpisany link Scento w przeglądarce",
+            search_label="↗ Otwórz Scento",
+            search_tooltip="Otwiera wpisany link Scento w przeglądarce",
+            on_search=lambda: self._open_current_url(self._scento_edit, "scento"),
+            clear_tooltip="Wyczyść link Scento",
+        )
 
+        val_row = QHBoxLayout()
+        val_row.setContentsMargins(0, 0, 0, 0)
+        val_row.setSpacing(8)
         self._validation_lbl = set_plain_text_format(QLabel(""))
         self._validation_lbl.setWordWrap(True)
         self._validation_lbl.setStyleSheet("font-size: 11px; background: transparent;")
         self._validation_lbl.hide()
-        lc.addWidget(self._validation_lbl)
+        self._btn_swap_pl_com = QPushButton("⇄ Zamień .pl / .com")
+        self._btn_swap_pl_com.setAutoDefault(False)
+        self._btn_swap_pl_com.setToolTip("Zamienia miejscami adresy w polach Fragrantica.pl i Fragrantica.com")
+        self._btn_swap_pl_com.clicked.connect(self._on_swap_pl_com)
+        self._btn_swap_pl_com.hide()
+        val_row.addWidget(self._validation_lbl, 1)
+        val_row.addWidget(self._btn_swap_pl_com)
+        lc.addLayout(val_row)
 
         root.addWidget(links_card)
 
@@ -275,6 +301,16 @@ class ManageLinksDialog(QDialog):
         self._search_source_combo.addItem("Parfumo", "parfumo")
         self._search_source_combo.addItem("PerfumeHub", "perfumehub")
         self._search_source_combo.setFixedWidth(120)
+        default_src = "fragrantica"
+        if self._orig_frag:
+            if not self._orig_parfumo:
+                default_src = "parfumo"
+            elif not self._orig_perfumehub:
+                default_src = "perfumehub"
+        def_idx = self._search_source_combo.findData(default_src)
+        if def_idx > 0:
+            self._search_source_combo.setCurrentIndex(def_idx)
+            self._active_search_source = default_src
         self._search_source_combo.currentIndexChanged.connect(self._on_search_source_changed)
         self._query_edit = QLineEdit(self._perfume.display_title)
         self._query_edit.setPlaceholderText("Wpisz markę i nazwę zapachu...")
@@ -360,19 +396,26 @@ class ManageLinksDialog(QDialog):
                 found["parfumo_url"] = norm
             elif src == "perfumehub" and norm:
                 found["perfumehub_url"] = norm
+            elif src == "scento" and norm:
+                found["scento_url"] = norm
         pasted: list[str] = []
-        if url := found.get("fragrantica_url"):
-            self._frag_edit.setText(url)
-            pasted.append("Fragrantica.pl")
-        if url := found.get("fragrantica_en_url"):
-            self._frag_en_edit.setText(url)
-            pasted.append("Fragrantica.com")
-        if url := found.get("parfumo_url"):
-            self._parfumo_edit.setText(url)
-            pasted.append("Parfumo")
-        if url := found.get("perfumehub_url"):
-            self._perfumehub_edit.setText(url)
-            pasted.append("PerfumeHub")
+        undo_batch: list[tuple[QLineEdit, str]] = []
+        mapping = (
+            ("fragrantica_url", self._frag_edit, "Fragrantica.pl"),
+            ("fragrantica_en_url", self._frag_en_edit, "Fragrantica.com"),
+            ("parfumo_url", self._parfumo_edit, "Parfumo"),
+            ("perfumehub_url", self._perfumehub_edit, "PerfumeHub"),
+            ("scento_url", self._scento_edit, "Scento"),
+        )
+        for key, edit, label in mapping:
+            if url := found.get(key):
+                if edit.text() != url:
+                    undo_batch.append((edit, edit.text()))
+                    edit.setText(url)
+                pasted.append(label)
+        if undo_batch:
+            self._url_undo_stack.append(undo_batch)
+            self._update_revert_url_button()
         if pasted:
             if not (self._validation_lbl.isVisible() and self._validation_lbl.property("tone") == "danger"):
                 self._show_validation_hint(f"✓ Wklejono rozpoznane linki: {', '.join(pasted)}.", is_error=False)
@@ -403,6 +446,7 @@ class ManageLinksDialog(QDialog):
             (self._frag_en_edit, self._btn_open_frag_en, "fragrantica", "Fragrantica.com"),
             (self._parfumo_edit, self._btn_open_parf, "parfumo", "Parfumo (.com/.net/.de)"),
             (self._perfumehub_edit, self._btn_open_ph, "perfumehub", "PerfumeHub.pl"),
+            (self._scento_edit, self._btn_open_scento, "scento", "Scento"),
         )
         for edit, btn_open, expected_src, label in checks:
             raw = edit.text().strip()
@@ -411,19 +455,26 @@ class ManageLinksDialog(QDialog):
                 continue
             src, _norm = classify_supported_url(raw)
             valid = src == expected_src
+            if valid and (
+                (edit is self._frag_edit and "fragrantica.com" in raw.lower())
+                or (edit is self._frag_en_edit and "fragrantica.pl" in raw.lower())
+            ):
+                valid = False
             btn_open.setEnabled(valid)
             if not valid:
                 errors.append(label)
         frag_pl_raw = self._frag_edit.text().strip().lower()
         frag_en_raw = self._frag_en_edit.text().strip().lower()
         if "fragrantica.com" in frag_pl_raw:
-            warnings.append("w polu Fragrantica.pl znajduje się adres .com (lepiej przenieść do pola .com)")
+            warnings.append("w polu Fragrantica.pl znajduje się adres .com (użyj ⇄ Zamień .pl / .com)")
         if "fragrantica.pl" in frag_en_raw:
-            warnings.append("w polu Fragrantica.com znajduje się adres .pl (lepiej przenieść do pola .pl)")
+            warnings.append("w polu Fragrantica.com znajduje się adres .pl (użyj ⇄ Zamień .pl / .com)")
         if hasattr(self, "_btn_save_only"):
             self._btn_save_only.setEnabled(not errors)
         if hasattr(self, "_btn_save"):
             self._btn_save.setEnabled(not errors)
+        if hasattr(self, "_btn_swap_pl_com"):
+            self._btn_swap_pl_com.setVisible(bool(warnings))
         if errors:
             self._show_validation_hint(
                 f"⚠️ Niepoprawny adres w polu: {', '.join(errors)}.",
@@ -438,6 +489,29 @@ class ManageLinksDialog(QDialog):
         else:
             self._validation_lbl.hide()
 
+    def _on_swap_pl_com(self) -> None:
+        pl_txt = self._frag_edit.text()
+        en_txt = self._frag_en_edit.text()
+        if pl_txt == en_txt:
+            return
+        self._url_undo_stack.append([(self._frag_edit, pl_txt), (self._frag_en_edit, en_txt)])
+        self._frag_edit.setText(en_txt)
+        self._frag_en_edit.setText(pl_txt)
+        self._update_revert_url_button()
+        self._validate_inputs_live()
+
+    def _update_revert_url_button(self) -> None:
+        if not hasattr(self, "_btn_revert_url"):
+            return
+        depth = len(self._url_undo_stack)
+        if depth > 0:
+            self._btn_revert_url.setText(
+                f"↩ Przywróć poprzedni link ({depth})" if depth > 1 else "↩ Przywróć poprzedni link"
+            )
+            self._btn_revert_url.show()
+        else:
+            self._btn_revert_url.hide()
+
     def _on_search_source_changed(self) -> None:
         if self._search_thread is not None:
             self._detach_active_search()
@@ -449,12 +523,12 @@ class ManageLinksDialog(QDialog):
         self._search_status.setText(f"Zmieniono portal na {source_lbl} — kliknij „Szukaj”, aby pobrać wyniki.")
 
     def _on_revert_picked_url(self) -> None:
-        if self._last_picked_backup is None:
+        if not self._url_undo_stack:
             return
-        edit, prev_text = self._last_picked_backup
-        self._last_picked_backup = None
-        edit.setText(prev_text)
-        self._btn_revert_url.hide()
+        batch = self._url_undo_stack.pop()
+        for edit, prev_text in reversed(batch):
+            edit.setText(prev_text)
+        self._update_revert_url_button()
 
     @staticmethod
     def _open_current_url(edit: QLineEdit, expected_src: str) -> None:
@@ -593,12 +667,40 @@ class ManageLinksDialog(QDialog):
         new_val = norm or url_str
         prev_val = target_edit.text()
         if prev_val != new_val:
-            self._last_picked_backup = (target_edit, prev_val)
-            self._btn_revert_url.show()
+            self._url_undo_stack.append([(target_edit, prev_val)])
+            self._update_revert_url_button()
             target_edit.setText(new_val)
         self._btn_preview_cand.setEnabled(True)
 
     def _on_candidate_double_clicked(self, item: QListWidgetItem) -> None:
+        url = item.data(Qt.ItemDataRole.UserRole)
+        if url:
+            url_str = str(url)
+            src, _norm = classify_supported_url(url_str)
+            if src == "parfumo":
+                existing = self._orig_parfumo
+                label = "Parfumo"
+            elif src == "perfumehub":
+                existing = self._orig_perfumehub
+                label = "PerfumeHub"
+            elif "fragrantica.com" in url_str.lower():
+                existing = self._orig_frag_en
+                label = "Fragrantica.com"
+            else:
+                existing = self._orig_frag
+                label = "Fragrantica.pl"
+            if existing and existing.rstrip("/") != (_norm or url_str).rstrip("/"):
+                reply = show_plain_message(
+                    self,
+                    "Nadpisać istniejący link?",
+                    f"Pole {label} ma już zapisany inny adres:\n{existing}\n\n"
+                    f"Zastąpić go wybranym kandydatem i pobrać dane?\n{_norm or url_str}",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    default_button=QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
         self._on_candidate_picked(item)
         self._on_accept()
 
@@ -607,15 +709,16 @@ class ManageLinksDialog(QDialog):
         raw_frag_en = self._frag_en_edit.text().strip()
         raw_parf = self._parfumo_edit.text().strip()
         raw_ph = self._perfumehub_edit.text().strip()
+        raw_scento = self._scento_edit.text().strip() if hasattr(self, "_scento_edit") else ""
 
         norm_frag = ""
         if raw_frag:
             src, norm_frag = classify_supported_url(raw_frag)
-            if src != "fragrantica":
+            if src != "fragrantica" or "fragrantica.com" in norm_frag.lower():
                 show_plain_message(
                     self,
-                    "Nieprawidłowy link Fragrantica",
-                    "Podaj poprawny adres ze strony fragrantica.pl lub fragrantica.com (albo pozostaw pole puste).",
+                    "Nieprawidłowy link Fragrantica.pl",
+                    "W polu Fragrantica.pl podaj adres z domeny fragrantica.pl (dla .com użyj drugiego pola lub „⇄ Zamień .pl / .com”).",
                     icon=QMessageBox.Icon.Warning,
                 )
                 self._frag_edit.setFocus()
@@ -625,11 +728,11 @@ class ManageLinksDialog(QDialog):
         norm_frag_en = ""
         if raw_frag_en:
             src, norm_frag_en = classify_supported_url(raw_frag_en)
-            if src != "fragrantica":
+            if src != "fragrantica" or "fragrantica.pl" in norm_frag_en.lower():
                 show_plain_message(
                     self,
                     "Nieprawidłowy link Fragrantica.com",
-                    "Podaj poprawny adres ze strony fragrantica.com lub fragrantica.pl (albo pozostaw pole puste).",
+                    "W polu Fragrantica.com podaj adres z domeny fragrantica.com (dla .pl użyj pierwszego pola lub „⇄ Zamień .pl / .com”).",
                     icon=QMessageBox.Icon.Warning,
                 )
                 self._frag_en_edit.setFocus()
@@ -664,14 +767,52 @@ class ManageLinksDialog(QDialog):
                 self._perfumehub_edit.selectAll()
                 return
 
+        norm_scento = ""
+        if raw_scento:
+            src, norm_scento = classify_supported_url(raw_scento)
+            if src != "scento":
+                show_plain_message(
+                    self,
+                    "Nieprawidłowy link Scento",
+                    "Podaj poprawny adres Scento (albo pozostaw pole puste).",
+                    icon=QMessageBox.Icon.Warning,
+                )
+                self._scento_edit.setFocus()
+                self._scento_edit.selectAll()
+                return
+
         frag_changed = norm_frag != self._orig_frag
         frag_en_changed = norm_frag_en != self._orig_frag_en
         parf_changed = norm_parf != self._orig_parfumo
         ph_changed = norm_ph != self._orig_perfumehub
+        scento_changed = norm_scento != self._orig_scento
         frag_cleared = not norm_frag and bool(self._orig_frag)
         frag_en_cleared = not norm_frag_en and bool(self._orig_frag_en)
         parf_cleared = not norm_parf and bool(self._orig_parfumo)
         ph_cleared = not norm_ph and bool(self._orig_perfumehub)
+        scento_cleared = not norm_scento and bool(self._orig_scento)
+
+        cleared_warnings: list[str] = []
+        if (frag_cleared or frag_en_cleared) and not norm_frag and not norm_frag_en:
+            cleared_warnings.append("Fragrantica (akordy, nuty, parametry, okładka i dane Scento)")
+        if parf_cleared:
+            cleared_warnings.append("Parfumo (oceny i głosowania społeczności)")
+        if ph_cleared:
+            cleared_warnings.append("PerfumeHub (ceny i warianty pojemności)")
+        if cleared_warnings:
+            reply = show_plain_message(
+                self,
+                "Potwierdź wyczyszczenie danych portalu",
+                "Wyczyszczenie linków usunie również zapisane dane ze źródeł:\n• "
+                + "\n• ".join(cleared_warnings)
+                + "\n\nCzy na pewno kontynuować?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
         unchanged_with_links = (
             not skip_fetch
             and not (
@@ -679,12 +820,14 @@ class ManageLinksDialog(QDialog):
                 or frag_en_changed
                 or parf_changed
                 or ph_changed
+                or scento_changed
                 or frag_cleared
                 or frag_en_cleared
                 or parf_cleared
                 or ph_cleared
+                or scento_cleared
             )
-            and bool(norm_frag or norm_frag_en or norm_parf or norm_ph)
+            and bool(norm_frag or norm_frag_en or norm_parf or norm_ph or norm_scento)
         )
 
         self.result_data = LinksDialogResult(
@@ -701,6 +844,9 @@ class ManageLinksDialog(QDialog):
             fragrantica_en_url=norm_frag_en,
             fragrantica_en_changed=frag_en_changed,
             fragrantica_en_cleared=frag_en_cleared,
+            scento_url=norm_scento,
+            scento_changed=scento_changed,
+            scento_cleared=scento_cleared,
             skip_fetch=skip_fetch,
         )
         self.accept()

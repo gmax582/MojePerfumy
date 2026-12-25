@@ -389,11 +389,16 @@ def test_wave4_link_dialog_clears_candidates_and_supports_revert() -> None:
     dlg = ManageLinksDialog(p)
     try:
         dlg._cand_list.addItem("Stary wynik")
-        dlg._search_source_combo.setCurrentIndex(1)
+        next_idx = (dlg._search_source_combo.currentIndex() + 1) % dlg._search_source_combo.count()
+        dlg._search_source_combo.setCurrentIndex(next_idx)
         assert dlg._cand_list.count() == 0
 
         dlg._frag_edit.setText("https://www.fragrantica.com/perfume/Test-1.html")
-        assert ".com" in dlg._validation_lbl.text()
+        assert not dlg._btn_save.isEnabled()
+        assert "Fragrantica.pl" in dlg._validation_lbl.text()
+
+        dlg._frag_edit.setText("https://www.fragrantica.pl/perfumy/Test-1.html")
+        dlg._frag_en_edit.setText("https://www.fragrantica.com/perfume/Test-1.html")
         assert dlg._btn_save.isEnabled()
 
         dlg._frag_edit.setText("https://invalid.example.org/foo")
@@ -491,7 +496,7 @@ def test_wave4_shopping_cart_price_history_dupe_gift_sotd_quick_checks(tmp_path:
     p1 = Perfume(id=1, name="Cart Item", list_type="shop", shop_id=1, shop_name="S1", item_kind="Odlewka", price="50 zł", volume="10 ml")
     cart = ShoppingCartDialog([p1])
     try:
-        assert cart._table.columnCount() == 9
+        assert cart._table.columnCount() == 10
     finally:
         cart.close()
 

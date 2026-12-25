@@ -793,7 +793,7 @@ def test_1_12_and_4_x_ui_fixes_and_main_window_isolation(monkeypatch, tmp_path):
         assert "7,0" in exp._last_full_text
         exp.set_csv_decimal_comma(False)
         app.processEvents()
-        assert db.get_setting("export_csv_decimal_comma") == "0"
+        assert db.get_setting(f"export_csv_decimal_comma_p{db.active_profile_id}") == "0"
         assert "7.0" in exp._last_full_text
 
         # 1.12 ProfileCompareDialog nie zostawia starych cellWidget przy przerysowaniu (kol. 6: Akcje)

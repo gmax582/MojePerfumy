@@ -47,7 +47,7 @@ from src.enrichment.fragrantica import GENDER_KEYS, GENDER_LABELS
 from src.enrichment.http_client import HostCircuitBreaker, HttpClient, _HostRateLimiter, open_external_url
 from src.logging_config import get_logger
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import plain_tooltip, set_plain_text_format, show_plain_message
+from src.ui.widgets import FlowLayout, plain_tooltip, set_plain_text_format, show_plain_message
 
 _log = get_logger("ui.discovery_tab")
 
@@ -67,6 +67,17 @@ class _NumericTableItem(QTableWidgetItem):
         v2 = other.data(Qt.ItemDataRole.UserRole)
         if isinstance(v1, (int, float)) and isinstance(v2, (int, float)):
             return v1 < v2
+        return super().__lt__(other)
+
+
+class _DiscoveryNameItem(QTableWidgetItem):
+    """Komórka nazwy sortowana po czystej nazwie bazowej (bez prefiksu „✓ ” lub „[Masz] ”)."""
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        k1 = self.data(Qt.ItemDataRole.UserRole + 1)
+        k2 = other.data(Qt.ItemDataRole.UserRole + 1)
+        if isinstance(k1, str) and isinstance(k2, str):
+            return k1 < k2
         return super().__lt__(other)
 
 
@@ -161,6 +172,8 @@ class DiscoveryTab(QWidget):
         set_setting_cb: Callable[[str, str], None] | None = None,
         get_profile_id_cb: Callable[[], int | None] | None = None,
         get_owned_cb: Callable[[], list] | None = None,
+        get_wishlist_cb: Callable[[], list] | None = None,
+        get_all_shop_cb: Callable[[], list] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -173,6 +186,8 @@ class DiscoveryTab(QWidget):
         self._set_setting = set_setting_cb
         self._get_profile_id = get_profile_id_cb
         self._get_owned = get_owned_cb
+        self._get_wishlist = get_wishlist_cb
+        self._get_all_shop = get_all_shop_cb
         self._palette = palette
         self._worker: DiscoveryWorker | None = None
         self._results: list[DiscoveryResult] = []
@@ -201,6 +216,37 @@ class DiscoveryTab(QWidget):
     def reset_for_profile_switch(self) -> None:
         self.stop_worker()
         self.clear_results()
+        self._reset_criteria_to_defaults()
+        self.load_saved_criteria()
+
+    def _reset_criteria_to_defaults(self) -> None:
+        self._loading_criteria = True
+        try:
+            self._source_combo.setCurrentIndex(0)
+            self._group_combo.setCurrentIndex(0)
+            self._brands_edit.clear()
+            for key, cb in self._gender_checks.items():
+                cb.setChecked(key in {"female", "female_unisex"})
+            self._min_rating_spin.setValue(4.00)
+            self._min_votes_spin.setValue(50)
+            self._require_decant_cb.setChecked(True)
+            self._min_decant_spin.setValue(1.0)
+            self._require_bottle_cb.setChecked(True)
+            self._min_bottle_spin.setValue(50.0)
+            self._min_price_100ml_spin.setValue(60.0)
+            self._max_price_100ml_spin.setValue(500.0)
+            self._max_price_spin.setValue(0.0)
+            self._accords_edit.clear()
+            self._exclude_accords_edit.clear()
+            self._exclude_existing_cb.setChecked(True)
+            self._exclude_shop_cb.setChecked(False)
+            self._exclude_shop_cb.setEnabled(True)
+            self._auto_download_covers_cb.setChecked(False)
+            self._max_results_spin.setValue(5000)
+            self._max_checked_spin.setValue(50000)
+            self._on_source_changed()
+        finally:
+            self._loading_criteria = False
 
     def stop_worker(self, wait_ms: int = 2000) -> None:
         """Bezpiecznie zatrzymuje aktywny wątek odkrywania (np. przy zamykaniu okna)."""
@@ -316,8 +362,10 @@ class DiscoveryTab(QWidget):
         fc.addLayout(row2)
 
         # Wiersz 3: Ocena Fragrantica + Odlewki PerfumeHub
-        row3 = QHBoxLayout()
-        row3.setSpacing(10)
+        row3_host = QWidget()
+        row3_host.setObjectName("DiscRow3Host")
+        row3_host.setStyleSheet("#DiscRow3Host { background: transparent; }")
+        row3 = FlowLayout(row3_host, margin=0, h_spacing=8, v_spacing=6)
 
         row3.addWidget(QLabel("Min. ocena:"))
         self._min_rating_spin = QDoubleSpinBox()
@@ -394,18 +442,27 @@ class DiscoveryTab(QWidget):
         self._max_price_spin.setSpecialValueText("bez limitu")
         self._max_price_spin.setValue(0.0)
         row3.addWidget(self._max_price_spin)
-        row3.addStretch()
-        fc.addLayout(row3)
+        fc.addWidget(row3_host)
 
         # Wiersz 4: Akordy, duplikaty, limity i przyciski sterujące
-        row4 = QHBoxLayout()
-        row4.setSpacing(10)
+        row4_host = QWidget()
+        row4_host.setObjectName("DiscRow4Host")
+        row4_host.setStyleSheet("#DiscRow4Host { background: transparent; }")
+        row4 = FlowLayout(row4_host, margin=0, h_spacing=8, v_spacing=6)
 
         row4.addWidget(QLabel("Akordy / nuty:"))
         self._accords_edit = QLineEdit()
         self._accords_edit.setPlaceholderText("opcjonalnie, np. wanilia, róża, wiśnia")
+        self._accords_edit.setMinimumWidth(180)
         self._accords_edit.returnPressed.connect(self.start_discovery)
-        row4.addWidget(self._accords_edit, 2)
+        row4.addWidget(self._accords_edit)
+
+        row4.addWidget(QLabel("Wyklucz:"))
+        self._exclude_accords_edit = QLineEdit()
+        self._exclude_accords_edit.setPlaceholderText("np. oud, kadzidło")
+        self._exclude_accords_edit.setMaximumWidth(150)
+        self._exclude_accords_edit.returnPressed.connect(self.start_discovery)
+        row4.addWidget(self._exclude_accords_edit)
 
         self._exclude_existing_cb = QCheckBox("Pomiń już posiadane / z Listy Życzeń")
         self._exclude_existing_cb.setChecked(True)
@@ -457,7 +514,7 @@ class DiscoveryTab(QWidget):
         self._btn_clear.clicked.connect(self.clear_results)
         row4.addWidget(self._btn_clear)
 
-        fc.addLayout(row4)
+        fc.addWidget(row4_host)
         root.addWidget(filter_card)
 
         # Pasek postępu i statystyk
@@ -476,10 +533,54 @@ class DiscoveryTab(QWidget):
         status_row.addWidget(self._stats_label)
         self._results_search_edit = QLineEdit()
         self._results_search_edit.setClearButtonEnabled(True)
-        self._results_search_edit.setMaximumWidth(240)
+        self._results_search_edit.setMaximumWidth(220)
         self._results_search_edit.setPlaceholderText("🔎 Filtruj wyniki (nazwa, akordy)...")
         self._results_search_edit.textChanged.connect(self._apply_results_filter)
+        self._post_min_dna_spin = QSpinBox()
+        self._post_min_dna_spin.setRange(0, 100)
+        self._post_min_dna_spin.setPrefix("DNA ≥ ")
+        self._post_min_dna_spin.setSuffix("%")
+        self._post_min_dna_spin.setSpecialValueText("DNA: wszystkie")
+        self._post_min_dna_spin.valueChanged.connect(self._apply_results_filter)
+        self._post_min_rating_spin = QDoubleSpinBox()
+        self._post_min_rating_spin.setRange(0.0, 5.0)
+        self._post_min_rating_spin.setSingleStep(0.1)
+        self._post_min_rating_spin.setDecimals(2)
+        self._post_min_rating_spin.setPrefix("★ ≥ ")
+        self._post_min_rating_spin.setSpecialValueText("★: wszystkie")
+        self._post_min_rating_spin.valueChanged.connect(self._apply_results_filter)
+        self._post_max_p100_spin = QDoubleSpinBox()
+        self._post_max_p100_spin.setRange(0.0, 10000.0)
+        self._post_max_p100_spin.setSingleStep(50.0)
+        self._post_max_p100_spin.setDecimals(0)
+        self._post_max_p100_spin.setPrefix("≤ ")
+        self._post_max_p100_spin.setSuffix(" zł/100ml")
+        self._post_max_p100_spin.setSpecialValueText("zł/100ml: ∞")
+        self._post_max_p100_spin.valueChanged.connect(self._apply_results_filter)
+        self._post_hide_added_cb = QCheckBox("Ukryj dodane")
+        self._post_hide_added_cb.setToolTip("Ukrywa wyniki już dodane do kolekcji / listy życzeń / sklepu w tej sesji")
+        self._post_hide_added_cb.toggled.connect(self._apply_results_filter)
         status_row.addWidget(self._results_search_edit)
+        status_row.addWidget(self._post_min_dna_spin)
+        status_row.addWidget(self._post_min_rating_spin)
+        status_row.addWidget(self._post_max_p100_spin)
+        status_row.addWidget(self._post_hide_added_cb)
+        self._btn_clear_post_filters = QPushButton("✕ Wyczyść filtry")
+        self._btn_clear_post_filters.setProperty("variant", "ghost")
+        self._btn_clear_post_filters.clicked.connect(self._clear_post_filters)
+        self._btn_clear_post_filters.hide()
+        status_row.addWidget(self._btn_clear_post_filters)
+        self._btn_select_visible = QPushButton("☑ Zaznacz widoczne")
+        self._btn_select_visible.setProperty("variant", "ghost")
+        self._btn_select_visible.clicked.connect(self._select_all_visible)
+        self._btn_select_visible.setEnabled(False)
+        status_row.addWidget(self._btn_select_visible)
+        self._btn_retry_rejected = QPushButton("🔄 Ponów odrzucone")
+        self._btn_retry_rejected.setProperty("variant", "ghost")
+        self._btn_retry_rejected.setToolTip("Ponawia skanowanie z pominięciem już zapisanych pozycji w cache")
+        self._btn_retry_rejected.clicked.connect(self.start_discovery)
+        self._btn_retry_rejected.hide()
+        status_row.addWidget(self._btn_retry_rejected)
         root.addLayout(status_row)
 
         # Tabela wyników
@@ -519,6 +620,11 @@ class DiscoveryTab(QWidget):
         self._table.setColumnWidth(5, 120)
         self._table.setColumnWidth(6, 110)
         root.addWidget(self._table, 1)
+        self._empty_lbl = set_plain_text_format(QLabel(""))
+        self._empty_lbl.setProperty("muted", True)
+        self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_lbl.hide()
+        root.addWidget(self._empty_lbl)
 
         # Pasek akcji na dole
         actions_row = QHBoxLayout()
@@ -541,6 +647,11 @@ class DiscoveryTab(QWidget):
         self._btn_copy_results.setEnabled(False)
         self._btn_copy_results.clicked.connect(self._copy_visible_results)
 
+        self._btn_export_csv = QPushButton("💾 Eksportuj CSV")
+        self._btn_export_csv.setProperty("variant", "ghost")
+        self._btn_export_csv.setEnabled(False)
+        self._btn_export_csv.clicked.connect(self._export_results_csv)
+
         self._btn_open_frag = QPushButton("🌐 Otwórz Fragrantica.pl")
         self._btn_open_frag.setProperty("variant", "ghost")
         self._btn_open_frag.setEnabled(False)
@@ -555,6 +666,7 @@ class DiscoveryTab(QWidget):
         actions_row.addWidget(self._btn_add_owned)
         actions_row.addWidget(self._btn_add_shop)
         actions_row.addWidget(self._btn_copy_results)
+        actions_row.addWidget(self._btn_export_csv)
         actions_row.addStretch()
         self._cache_info_label = set_plain_text_format(QLabel(""))
         self._cache_info_label.setProperty("muted", True)
@@ -627,7 +739,11 @@ class DiscoveryTab(QWidget):
         self._source_combo.currentIndexChanged.connect(self._schedule_save_criteria)
         self._group_combo.currentIndexChanged.connect(self._schedule_save_criteria)
         self._brands_edit.editingFinished.connect(self._schedule_save_criteria)
+        self._brands_edit.textChanged.connect(self._schedule_save_criteria)
         self._accords_edit.editingFinished.connect(self._schedule_save_criteria)
+        self._accords_edit.textChanged.connect(self._schedule_save_criteria)
+        self._exclude_accords_edit.editingFinished.connect(self._schedule_save_criteria)
+        self._exclude_accords_edit.textChanged.connect(self._schedule_save_criteria)
         self._min_rating_spin.valueChanged.connect(self._schedule_save_criteria)
         self._min_votes_spin.valueChanged.connect(self._schedule_save_criteria)
         self._require_decant_cb.toggled.connect(self._schedule_save_criteria)
@@ -664,6 +780,7 @@ class DiscoveryTab(QWidget):
             "max_price_100ml": float(self._max_price_100ml_spin.value()),
             "max_decant_price": float(self._max_price_spin.value()),
             "accords": self._accords_edit.text().strip(),
+            "exclude_accords": self._exclude_accords_edit.text().strip(),
             "exclude_existing": bool(self._exclude_existing_cb.isChecked()),
             "exclude_shop": bool(self._exclude_shop_cb.isChecked()),
             "auto_download_covers": bool(self._auto_download_covers_cb.isChecked()),
@@ -683,6 +800,7 @@ class DiscoveryTab(QWidget):
         with contextlib.suppress(Exception):
             raw = self._get_setting(key, "")
         if not raw:
+            self._reset_criteria_to_defaults()
             return
         try:
             data = json.loads(raw)
@@ -726,6 +844,8 @@ class DiscoveryTab(QWidget):
                 self._max_price_spin.setValue(float(data["max_decant_price"]))
             if isinstance(data.get("accords"), str):
                 self._accords_edit.setText(data["accords"])
+            if isinstance(data.get("exclude_accords"), str):
+                self._exclude_accords_edit.setText(data["exclude_accords"])
             if isinstance(data.get("exclude_existing"), bool):
                 self._exclude_existing_cb.setChecked(data["exclude_existing"])
             if isinstance(data.get("exclude_shop"), bool):
@@ -798,10 +918,12 @@ class DiscoveryTab(QWidget):
             if it is not None and isinstance(res_idx, int) and 0 <= res_idx < len(self._results):
                 key = self._result_dedupe_key(self._results[res_idx])
                 is_added = key in self._added_result_keys
+                was_added = bool(it.data(Qt.ItemDataRole.UserRole + 2))
+                it.setData(Qt.ItemDataRole.UserRole + 2, is_added)
                 txt = it.text()
-                if is_added and not txt.startswith("✓ "):
+                if is_added and not was_added and not txt.startswith("✓ "):
                     it.setText(f"✓ {txt}")
-                elif not is_added and txt.startswith("✓ "):
+                elif not is_added and was_added and txt.startswith("✓ "):
                     it.setText(txt[2:])
 
     def _apply_gender_preset(self, keys: set[str]) -> None:
@@ -819,9 +941,12 @@ class DiscoveryTab(QWidget):
         is_cache = mode == "local_cache"
         self._lbl_group.setVisible(is_groups)
         self._group_combo.setVisible(is_groups)
-        self._lbl_brands.setVisible(not is_groups and not is_cache)
-        self._brands_edit.setVisible(not is_groups and not is_cache)
-        if mode == "fragrantica_brands":
+        self._lbl_brands.setVisible(not is_groups)
+        self._brands_edit.setVisible(not is_groups)
+        if is_cache:
+            self._lbl_brands.setText("Marki (opcjonalnie):")
+            self._brands_edit.setPlaceholderText("zostaw puste dla całego cache lub filtruj marki")
+        elif mode == "fragrantica_brands":
             self._lbl_brands.setText("Marki (wymagane):")
             self._brands_edit.setPlaceholderText("np. Xerjoff, Nishane, Parfums de Marly, Lattafa")
         elif mode == "fragrantica_search":
@@ -866,6 +991,7 @@ class DiscoveryTab(QWidget):
             min_price_per_100ml_pln=min_p100 if min_p100 > 0 else None,
             max_price_per_100ml_pln=max_p100 if max_p100 > 0 else None,
             accord_keywords=accords,
+            exclude_accords=self._exclude_accords_edit.text().strip() if hasattr(self, "_exclude_accords_edit") else "",
             exclude_existing=bool(self._exclude_existing_cb.isChecked()),
             max_results=int(self._max_results_spin.value()),
             max_checked=int(self._max_checked_spin.value()),
@@ -879,17 +1005,29 @@ class DiscoveryTab(QWidget):
         wish_idx = self._get_match_index("wishlist")
         incl_shop = hasattr(self, "_exclude_shop_cb") and self._exclude_shop_cb.isChecked()
         shop_idx = self._get_match_index("shop") if incl_shop else None
-        owned_frag_urls: set[str] = set()
+        known_frag_urls: set[str] = set()
         if self._get_owned is not None:
             for op in self._get_owned():
                 for raw_u in (op.fragrantica_url, op.fragrantica_en_url):
                     clean_u = (raw_u or "").split("#")[0].split("?")[0].rstrip("/").casefold()
                     if clean_u:
-                        owned_frag_urls.add(clean_u)
+                        known_frag_urls.add(clean_u)
+        if hasattr(self, "_get_wishlist") and self._get_wishlist is not None:
+            for wp in self._get_wishlist():
+                for raw_u in (wp.fragrantica_url, wp.fragrantica_en_url):
+                    clean_u = (raw_u or "").split("#")[0].split("?")[0].rstrip("/").casefold()
+                    if clean_u:
+                        known_frag_urls.add(clean_u)
+        if incl_shop and hasattr(self, "_get_all_shop") and self._get_all_shop is not None:
+            for sp in self._get_all_shop():
+                for raw_u in (sp.fragrantica_url, sp.fragrantica_en_url):
+                    clean_u = (raw_u or "").split("#")[0].split("?")[0].rstrip("/").casefold()
+                    if clean_u:
+                        known_frag_urls.add(clean_u)
 
         def _checker(name: str, frag_url: str) -> bool:
             clean_u = (frag_url or "").split("#")[0].split("?")[0].rstrip("/").casefold()
-            if clean_u and clean_u in owned_frag_urls:
+            if clean_u and clean_u in known_frag_urls:
                 return True
             if not name or not name.strip():
                 return False
@@ -967,6 +1105,47 @@ class DiscoveryTab(QWidget):
             self._btn_stop.setEnabled(False)
             self._status_label.setText("Zatrzymywanie...")
 
+    def _clear_post_filters(self) -> None:
+        for w in (
+            self._results_search_edit,
+            self._post_min_dna_spin,
+            self._post_min_rating_spin,
+            self._post_max_p100_spin,
+            self._post_hide_added_cb,
+        ):
+            w.blockSignals(True)
+        try:
+            self._results_search_edit.clear()
+            self._post_min_dna_spin.setValue(0)
+            self._post_min_rating_spin.setValue(0.0)
+            self._post_max_p100_spin.setValue(0.0)
+            self._post_hide_added_cb.setChecked(False)
+        finally:
+            for w in (
+                self._results_search_edit,
+                self._post_min_dna_spin,
+                self._post_min_rating_spin,
+                self._post_max_p100_spin,
+                self._post_hide_added_cb,
+            ):
+                w.blockSignals(False)
+        self._apply_results_filter()
+
+    def _select_all_visible(self) -> None:
+        self._table.clearSelection()
+        from PySide6.QtCore import QItemSelectionModel  # noqa: PLC0415
+
+        sm = self._table.selectionModel()
+        model = self._table.model()
+        if sm is None or model is None:
+            return
+        for row in range(self._table.rowCount()):
+            if not self._table.isRowHidden(row):
+                sm.select(
+                    model.index(row, 0),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                )
+
     def clear_results(self) -> None:
         self._results.clear()
         self._seen_result_keys.clear()
@@ -977,10 +1156,14 @@ class DiscoveryTab(QWidget):
         self._last_progress_summary = ""
         self._table.setRowCount(0)
         self._stats_label.setText("")
+        self._status_label.setText("Gotowy do odkrywania. Ustaw kryteria i kliknij „Rozpocznij odkrywanie”.")
         self._progress_bar.setValue(0)
+        if hasattr(self, "_btn_retry_rejected"):
+            self._btn_retry_rejected.hide()
         if hasattr(self, "_results_search_edit"):
-            self._results_search_edit.clear()
-        self._update_action_buttons()
+            self._clear_post_filters()
+        else:
+            self._update_action_buttons()
 
     def _set_running_ui(self, running: bool) -> None:
         self._btn_start.setEnabled(not running)
@@ -999,6 +1182,7 @@ class DiscoveryTab(QWidget):
         self._min_price_100ml_spin.setEnabled((not running) and self._require_bottle_cb.isChecked())
         self._max_price_100ml_spin.setEnabled((not running) and self._require_bottle_cb.isChecked())
         self._accords_edit.setEnabled(not running)
+        self._exclude_accords_edit.setEnabled(not running)
         self._exclude_existing_cb.setEnabled(not running)
         self._exclude_shop_cb.setEnabled((not running) and self._exclude_existing_cb.isChecked())
         self._auto_download_covers_cb.setEnabled(not running)
@@ -1057,6 +1241,11 @@ class DiscoveryTab(QWidget):
         self._update_action_buttons()
         self._on_progress(summary.progress)
         self._refresh_cache_info_label()
+        if hasattr(self, "_btn_retry_rejected"):
+            self._btn_retry_rejected.setVisible(summary.progress.rejected_fetch > 0)
+        if hasattr(self, "_empty_lbl") and not summary.results and not summary.cancelled:
+            self._empty_lbl.setText("Brak perfum spełniających wszystkie kryteria — spróbuj poluzować filtry.")
+            self._empty_lbl.show()
         if summary.warning:
             self.toastRequested.emit(f"⚠ {summary.warning}")
         elif summary.results:
@@ -1068,8 +1257,8 @@ class DiscoveryTab(QWidget):
     # Tabela wyników i akcje
     # ------------------------------------------------------------------
     def append_result(self, result: DiscoveryResult) -> None:
-        """Dodaje pojedynczy wynik do tabeli (deduplikując po URL Fragrantica lub nazwie)."""
-        key = (result.fragrantica_url or result.display_name).strip().lower()
+        """Dodaje pojedynczy wynik do tabeli (deduplikując spójnym kluczem URL/nazwy)."""
+        key = self._result_dedupe_key(result)
         if key in self._seen_result_keys:
             return
         self._seen_result_keys.add(key)
@@ -1083,7 +1272,8 @@ class DiscoveryTab(QWidget):
         row = self._table.rowCount()
         self._table.insertRow(row)
 
-        name_txt = result.display_name
+        base_name = result.display_name
+        name_txt = base_name
         if result.release_year:
             name_txt = f"{name_txt} ({result.release_year})"
         existing_stat = self._existing_status(result.display_name)
@@ -1093,8 +1283,11 @@ class DiscoveryTab(QWidget):
             name_txt = f"[Życzenia] {name_txt}"
         elif existing_stat == "shop":
             name_txt = f"[Sklep] {name_txt}"
-        it_name = QTableWidgetItem(name_txt)
+        it_name = _DiscoveryNameItem(name_txt)
         it_name.setData(Qt.ItemDataRole.UserRole, idx)
+        it_name.setData(Qt.ItemDataRole.UserRole + 1, normalize_search_text(base_name))
+        it_name.setData(Qt.ItemDataRole.UserRole + 2, False)
+        it_name.setData(Qt.ItemDataRole.UserRole + 3, existing_stat)
         tip_parts: list[str] = []
         if existing_stat == "owned":
             tip_parts.append("Już w Twojej Kolekcji")
@@ -1163,12 +1356,7 @@ class DiscoveryTab(QWidget):
             self._table.setItem(row, col, item)
 
         self._style_row(row, rating_val)
-        if hasattr(self, "_results_search_edit") and self._results_search_edit.text().strip():
-            inc, exc = parse_search_query(self._results_search_edit.text().strip())
-            if inc or exc:
-                hay = normalize_search_text(f"{name_txt} {result.gender_label} {accords_txt}")
-                hide = any(tok not in hay for tok in inc) or any(tok in hay for tok in exc)
-                self._table.setRowHidden(row, hide)
+        self._apply_results_filter_to_row(row)
         if was_sorting and not streaming:
             self._table.setSortingEnabled(True)
         if not streaming:
@@ -1183,12 +1371,12 @@ class DiscoveryTab(QWidget):
         for row in range(self._table.rowCount()):
             it_name = self._table.item(row, 0)
             if it_name is not None:
-                nt = it_name.text()
-                if nt.startswith("[Masz] "):
+                ex_stat = str(it_name.data(Qt.ItemDataRole.UserRole + 3) or "")
+                if ex_stat == "owned":
                     it_name.setForeground(QColor(self._palette.text_muted))
-                elif nt.startswith("[Życzenia] "):
+                elif ex_stat == "wishlist":
                     it_name.setForeground(QColor(self._palette.warning))
-                elif nt.startswith("[Sklep] "):
+                elif ex_stat == "shop":
                     it_name.setForeground(QColor(self._palette.accent))
                 else:
                     it_name.setForeground(QColor(self._palette.text))
@@ -1228,46 +1416,87 @@ class DiscoveryTab(QWidget):
     def _visible_row_count(self) -> int:
         return sum(1 for r in range(self._table.rowCount()) if not self._table.isRowHidden(r))
 
-    def _apply_results_filter(self) -> None:
+    def _has_active_post_filters(self) -> bool:
+        return bool(
+            (hasattr(self, "_results_search_edit") and self._results_search_edit.text().strip())
+            or (hasattr(self, "_post_min_dna_spin") and self._post_min_dna_spin.value() > 0)
+            or (hasattr(self, "_post_min_rating_spin") and self._post_min_rating_spin.value() > 0)
+            or (hasattr(self, "_post_max_p100_spin") and self._post_max_p100_spin.value() > 0)
+            or (hasattr(self, "_post_hide_added_cb") and self._post_hide_added_cb.isChecked())
+        )
+
+    def _apply_results_filter_to_row(self, row: int) -> None:
         raw_q = self._results_search_edit.text().strip() if hasattr(self, "_results_search_edit") else ""
         inc, exc = parse_search_query(raw_q)
-        for row in range(self._table.rowCount()):
-            if not inc and not exc:
-                self._table.setRowHidden(row, False)
-                continue
-            name_txt = self._table.item(row, 0).text() if self._table.item(row, 0) else ""
+        min_dna = int(self._post_min_dna_spin.value()) if hasattr(self, "_post_min_dna_spin") else 0
+        min_rat = float(self._post_min_rating_spin.value()) if hasattr(self, "_post_min_rating_spin") else 0.0
+        max_p100 = float(self._post_max_p100_spin.value()) if hasattr(self, "_post_max_p100_spin") else 0.0
+        hide_added = bool(self._post_hide_added_cb.isChecked()) if hasattr(self, "_post_hide_added_cb") else False
+        it0 = self._table.item(row, 0)
+        res_idx = it0.data(Qt.ItemDataRole.UserRole) if it0 is not None else None
+        r = self._results[res_idx] if isinstance(res_idx, int) and 0 <= res_idx < len(self._results) else None
+        hide = False
+        if inc or exc:
+            name_txt = it0.text() if it0 else ""
             gender_txt = self._table.item(row, 3).text() if self._table.item(row, 3) else ""
             acc_txt = self._table.item(row, 7).text() if self._table.item(row, 7) else ""
             hay = normalize_search_text(f"{name_txt} {gender_txt} {acc_txt}")
-            hide = any(tok not in hay for tok in inc) or any(tok in hay for tok in exc)
-            self._table.setRowHidden(row, hide)
+            if any(tok not in hay for tok in inc) or any(tok in hay for tok in exc):
+                hide = True
+        if not hide and r is not None:
+            if min_dna > 0:
+                dna_it = self._table.item(row, 2)
+                dna_val = dna_it.data(Qt.ItemDataRole.UserRole) if dna_it is not None else None
+                if not isinstance(dna_val, (int, float)) or float(dna_val) < min_dna:
+                    hide = True
+            if not hide and min_rat > 0 and (r.fragrantica_rating or 0.0) < min_rat:
+                hide = True
+            if not hide and max_p100 > 0:
+                p100 = r.best_bottle.per_100ml if r.best_bottle is not None else None
+                if p100 is None or p100 > max_p100 + 1e-6:
+                    hide = True
+            if not hide and hide_added and self._result_dedupe_key(r) in self._added_result_keys:
+                hide = True
+        self._table.setRowHidden(row, hide)
+
+    def _apply_results_filter(self) -> None:
+        for row in range(self._table.rowCount()):
+            self._apply_results_filter_to_row(row)
         self._update_action_buttons()
 
-    def _copy_visible_results(self) -> None:
-        from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
-
-        lines: list[str] = []
+    def _results_for_export(self) -> list[DiscoveryResult]:
+        sel = self._selected_results()
+        if sel:
+            return sel
+        out: list[DiscoveryResult] = []
         for row in range(self._table.rowCount()):
             if self._table.isRowHidden(row):
                 continue
             it = self._table.item(row, 0)
             res_idx = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
             if isinstance(res_idx, int) and 0 <= res_idx < len(self._results):
-                r = self._results[res_idx]
-                parts = [f"{len(lines) + 1}. {r.display_name}"]
-                if r.fragrantica_rating:
-                    parts.append(f"★ {r.fragrantica_rating:.2f} ({r.fragrantica_votes})")
-                if r.matching_decants:
-                    ch = min(r.matching_decants, key=lambda v: v.price_pln)
-                    parts.append(f"odlewka od {ch.price_pln:.2f} zł/{ch.volume_ml:g}ml")
-                if r.best_bottle is not None:
-                    parts.append(f"flakon {r.best_bottle.per_100ml:.0f} zł/100ml")
-                if r.accords:
-                    parts.append(", ".join(r.accords[:3]))
-                url = r.perfumehub_url or r.fragrantica_url
-                if url:
-                    parts.append(url)
-                lines.append(" · ".join(parts))
+                out.append(self._results[res_idx])
+        return out
+
+    def _copy_visible_results(self) -> None:
+        from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
+
+        lines: list[str] = []
+        for r in self._results_for_export():
+            parts = [f"{len(lines) + 1}. {r.display_name}"]
+            if r.fragrantica_rating:
+                parts.append(f"★ {r.fragrantica_rating:.2f} ({r.fragrantica_votes})")
+            if r.matching_decants:
+                ch = min(r.matching_decants, key=lambda v: v.price_pln)
+                parts.append(f"odlewka od {ch.price_pln:.2f} zł/{ch.volume_ml:g}ml")
+            if r.best_bottle is not None:
+                parts.append(f"flakon {r.best_bottle.per_100ml:.0f} zł/100ml")
+            if r.accords:
+                parts.append(", ".join(r.accords[:3]))
+            url = r.perfumehub_url or r.fragrantica_url
+            if url:
+                parts.append(url)
+            lines.append(" · ".join(parts))
         if lines:
             copy_text_with_button_feedback(
                 self._btn_copy_results,
@@ -1275,6 +1504,48 @@ class DiscoveryTab(QWidget):
                 feedback_text=f"✓ Skopiowano ({len(lines)})",
                 reset_text="📋 Kopiuj wyniki",
             )
+
+    def _export_results_csv(self) -> None:
+        import csv  # noqa: PLC0415
+
+        from PySide6.QtWidgets import QFileDialog  # noqa: PLC0415
+
+        from src.exporter import _sanitize_csv_cell  # noqa: PLC0415
+
+        rows_data = self._results_for_export()
+        if not rows_data:
+            return
+        path, _flt = QFileDialog.getSaveFileName(self, "Eksportuj wyniki Odkrywcy", "odkrywca_wyniki.csv", "CSV (*.csv)")
+        if not path:
+            return
+        if Path(path).suffix.lower() != ".csv":
+            path = f"{path}.csv"
+        try:
+            with Path(path).open("w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.writer(fh, delimiter=";")
+                writer.writerow(
+                    ["Nazwa", "Ocena Fragrantica", "Głosy", "DNA %", "Płeć", "Odlewki", "Najtańsza odlewka (zł)", "Flakon zł/100ml", "Akordy", "Fragrantica", "PerfumeHub"]
+                )
+                for r in rows_data:
+                    ch = min(r.matching_decants, key=lambda v: v.price_pln) if r.matching_decants else None
+                    dna_p = self._compute_dna_match_pct(r.accords)
+                    dec_list = " · ".join(f"{v.volume_ml:g}ml: {v.price_pln:.2f} zł" for v in r.matching_decants)
+                    writer.writerow([
+                        _sanitize_csv_cell(r.display_name),
+                        f"{r.fragrantica_rating:.2f}" if r.fragrantica_rating else "",
+                        str(r.fragrantica_votes or ""),
+                        f"{dna_p}%" if dna_p is not None else "",
+                        _sanitize_csv_cell(r.gender_label or ""),
+                        _sanitize_csv_cell(dec_list),
+                        f"{ch.price_pln:.2f}" if ch is not None else "",
+                        f"{r.best_bottle.per_100ml:.2f}" if r.best_bottle is not None else "",
+                        _sanitize_csv_cell(", ".join(r.accords)),
+                        _sanitize_csv_cell(r.fragrantica_url or ""),
+                        _sanitize_csv_cell(r.perfumehub_url or ""),
+                    ])
+            self.toastRequested.emit(f"✓ Wyeksportowano {len(rows_data)} wyników do {Path(path).name}")
+        except OSError as exc:
+            self.toastRequested.emit(f"⚠ Błąd zapisu CSV: {exc}")
 
     def _update_action_buttons(self) -> None:
         selected = self._selected_results()
@@ -1293,6 +1564,20 @@ class DiscoveryTab(QWidget):
         )
         self._btn_add_shop.setText(f"🏪 Dodaj do Sklepu ({n_sel})" if n_sel else "🏪 Dodaj do Sklepu")
         self._btn_copy_results.setEnabled(n_vis > 0)
+        if hasattr(self, "_btn_export_csv"):
+            exp_cnt = n_sel if n_sel else n_vis
+            self._btn_export_csv.setText(f"💾 Eksportuj CSV ({exp_cnt})" if exp_cnt else "💾 Eksportuj CSV")
+            self._btn_export_csv.setEnabled(exp_cnt > 0)
+        if hasattr(self, "_btn_clear_post_filters"):
+            self._btn_clear_post_filters.setVisible(self._has_active_post_filters())
+        if hasattr(self, "_btn_select_visible"):
+            self._btn_select_visible.setEnabled(n_vis > 0)
+        if hasattr(self, "_empty_lbl"):
+            if n_tot > 0 and n_vis == 0:
+                self._empty_lbl.setText("Brak wyników pasujących do aktywnych filtrów końcowych.")
+                self._empty_lbl.show()
+            elif n_tot > 0:
+                self._empty_lbl.hide()
         if n_tot > 0:
             self._status_label.setToolTip(f"Widoczne: {n_vis} / {n_tot}")
             if n_vis != n_tot:
@@ -1398,16 +1683,24 @@ class DiscoveryTab(QWidget):
         owned = self._get_owned()
         if not owned:
             return
-        from src.models import Accord, Perfume  # noqa: PLC0415
+        from src.models import Accord, Perfume, PerfumeNotes  # noqa: PLC0415
         from src.profile_compare import compute_pairwise_similarity  # noqa: PLC0415
         from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
 
+        rf = result.raw_fragrantica or {}
+        notes_raw = rf.get("notes")
+        notes_obj = PerfumeNotes.from_dict(notes_raw) if isinstance(notes_raw, dict) else PerfumeNotes()
         cand = Perfume(
             name=result.display_name,
+            brand=result.brand,
             release_year=result.release_year,
+            perfumer=str(rf.get("perfumer") or ""),
+            family=str(rf.get("family") or ""),
+            subfamily=str(rf.get("subfamily") or ""),
             fragrantica_url=result.fragrantica_url,
             perfumehub_url=result.perfumehub_url,
             accords=[Accord(name=a, percentage=max(20.0, 100.0 - i * 12.0)) for i, a in enumerate(result.accords[:8])],
+            notes=notes_obj,
         )
         best = max(owned, key=lambda op: compute_pairwise_similarity(cand, op)[0])
         dlg = ComparePerfumesDialog([cand, best], palette=self._palette, parent=self)

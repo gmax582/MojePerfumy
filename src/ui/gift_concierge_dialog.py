@@ -255,6 +255,10 @@ class GiftConciergeDialog(QDialog):
                 self._limit_spin.setValue(max(3, min(100, data["limit"])))
             if isinstance(data.get("strict_gender"), bool):
                 self._chk_strict_gender.setChecked(data["strict_gender"])
+            if isinstance(data.get("sort_mode"), str):
+                idx_s = self._sort_combo.findData(data["sort_mode"])
+                if idx_s >= 0:
+                    self._sort_combo.setCurrentIndex(idx_s)
         finally:
             self._loading_recipient = False
 
@@ -267,6 +271,7 @@ class GiftConciergeDialog(QDialog):
             "list_filter": str(self._list_filter.currentData() or ""),
             "limit": int(self._limit_spin.value()),
             "strict_gender": self._chk_strict_gender.isChecked(),
+            "sort_mode": str(self._sort_combo.currentData() or "score"),
         }
         try:
             self._set_setting_cb(_PREFS_SETTING_KEY, json.dumps(payload))
@@ -290,6 +295,8 @@ class GiftConciergeDialog(QDialog):
         gender_pref = str(self._gender_combo.currentData() or "")
         strict_g = self._chk_strict_gender.isChecked() and bool(gender_pref)
         inc_unpriced = self._chk_unpriced.isChecked()
+        sort_mode = str(self._sort_combo.currentData() or "score")
+        limit_val = int(self._limit_spin.value())
         hits = recommend_gifts(
             pool,
             liked_keywords=self._liked_edit.text(),
@@ -298,10 +305,11 @@ class GiftConciergeDialog(QDialog):
             strict_gender=strict_g,
             budget_pln=bud if bud > 0 else None,
             include_unpriced=inc_unpriced,
-            limit=int(self._limit_spin.value()),
+            limit=max(len(pool), limit_val) if sort_mode == "cheapest" else limit_val,
         )
-        if str(self._sort_combo.currentData() or "score") == "cheapest":
+        if sort_mode == "cheapest":
             hits.sort(key=lambda g: (g.price_pln is None, g.price_pln if g.price_pln is not None else 1e9, -g.score))
+            hits = hits[:limit_val]
         self._last_hits = hits
         self._table.setSortingEnabled(False)
         self._table.setRowCount(len(hits))
@@ -326,6 +334,12 @@ class GiftConciergeDialog(QDialog):
                 f"Pokazano: {len(hits)} / {len(pool)} · bez ceny ukryto: {unpriced_hidden} · odrzucono/limit: {excluded_est}"
             )
         if hasattr(self, "_empty_lbl"):
+            if not hits:
+                self._empty_lbl.setText(
+                    "Brak propozycji spełniających obecne kryteria — zwiększ budżet, zmień źródło lub zaznacz „Pokaż też bez ceny”."
+                    if bud > 0
+                    else "Brak propozycji spełniających obecne kryteria — zmień filtry nut, płci lub źródła."
+                )
             self._empty_lbl.setVisible(not hits)
         self._sync_action_buttons()
 
@@ -368,17 +382,25 @@ class GiftConciergeDialog(QDialog):
             self._sync_action_buttons()
 
     def _on_copy_shortlist(self) -> None:
-        if not self._last_hits:
+        if self._table.rowCount() == 0:
             return
+        by_obj = {id(h.perfume): h for h in self._last_hits}
         who = self._name_edit.text().strip() or "Prezent"
         lines = [f"Pomysły na prezent ({who}):"]
-        for i, h in enumerate(self._last_hits, 1):
+        cnt = 0
+        for r in range(self._table.rowCount()):
+            it0 = self._table.item(r, 0)
+            p = it0.data(Qt.ItemDataRole.UserRole) if it0 is not None else None
+            h = by_obj.get(id(p)) if isinstance(p, Perfume) else None
+            if h is None:
+                continue
+            cnt += 1
             pr_txt = f"{h.price_pln:.0f} zł" if h.price_pln is not None else "brak ceny"
-            lines.append(f"{i}. {h.perfume.display_title} ({h.score}%, {pr_txt})")
+            lines.append(f"{cnt}. {h.perfume.display_title} ({h.score}%, {pr_txt})")
         cb = QApplication.clipboard()
-        if cb is not None:
+        if cb is not None and cnt > 0:
             cb.setText("\n".join(lines))
-            self._status_lbl.setText(f"✓ Skopiowano {len(self._last_hits)} pomysłów do schowka")
+            self._status_lbl.setText(f"✓ Skopiowano {cnt} pomysłów do schowka")
 
     def _on_clear_recipient_form(self) -> None:
         self._editing_recipient_id = None
@@ -409,13 +431,37 @@ class GiftConciergeDialog(QDialog):
             history_notes=self._history_edit.text().strip(),
         )
         if self._editing_recipient_id is not None:
-            updated = self._db.update_gift_recipient(self._editing_recipient_id, rec)
-            if updated is None:
-                self._status_lbl.setText("⚠ Nie udało się zaktualizować profilu (mógł zostać usunięty).")
-                self._refresh_saved()
-                return
-            saved_id = self._editing_recipient_id
-            self._status_lbl.setText(f"✓ Zaktualizowano profil „{name}”")
+            old_rec = next((r for r in self._db.list_gift_recipients() if r.id == self._editing_recipient_id), None)
+            if old_rec is not None and old_rec.name.strip().casefold() != name.casefold():
+                reply_ow = show_plain_message(
+                    self,
+                    "Zmieniono imię profilu",
+                    f"Masz wczytany profil „{old_rec.name}”, a wpisano „{name}”.\n\n"
+                    f"• Tak — nadpisz istniejący profil „{old_rec.name}”\n"
+                    f"• Nie — zapisz „{name}” jako NOWĄ osobę\n"
+                    "• Anuluj — wróć bez zmian",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                    default_button=QMessageBox.StandardButton.No,
+                )
+                if reply_ow == QMessageBox.StandardButton.Cancel:
+                    return
+                if reply_ow == QMessageBox.StandardButton.No:
+                    self._editing_recipient_id = None
+            if self._editing_recipient_id is not None:
+                updated = self._db.update_gift_recipient(self._editing_recipient_id, rec)
+                if updated is None:
+                    self._status_lbl.setText("⚠ Nie udało się zaktualizować profilu (mógł zostać usunięty).")
+                    self._refresh_saved()
+                    return
+                saved_id = self._editing_recipient_id
+                self._status_lbl.setText(f"✓ Zaktualizowano profil „{name}”")
+            else:
+                created = self._db.add_gift_recipient(rec)
+                saved_id = created.id
+                self._editing_recipient_id = saved_id
+                self._btn_save.setText("💾 Zaktualizuj profil osoby")
+                self._status_lbl.setText(f"✓ Zapisano nowy profil „{name}”")
         else:
             created = self._db.add_gift_recipient(rec)
             saved_id = created.id

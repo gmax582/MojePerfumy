@@ -233,14 +233,14 @@ def test_qol16_3_ledger_bulk_actions_filters_csv_pl_and_prefill(tmp_path: Path) 
         assert "249,50" in csv_pl.read_text(encoding="utf-8-sig")
 
         dlg._chk_csv_comma.setChecked(False)
-        assert db.get_setting("export_csv_decimal_comma") == "0"
+        assert db.get_setting(f"export_csv_decimal_comma_p{db.active_profile_id}") == "0"
         csv_en = tmp_path / "ledger_en.csv"
         with patch.object(QFileDialog, "getSaveFileName", return_value=(str(csv_en), "CSV")):
             dlg._on_export_csv()
         assert "249.50" in csv_en.read_text(encoding="utf-8-sig")
 
         dlg._chk_csv_comma.setChecked(True)
-        assert db.get_setting("export_csv_decimal_comma") == "1"
+        assert db.get_setting(f"export_csv_decimal_comma_p{db.active_profile_id}") == "1"
     finally:
         dlg.close()
         db.close()
@@ -524,7 +524,7 @@ def test_qol16_7_batch_tracker_edit_log_search_sort_undo_and_md() -> None:
         # Usunięcie checkpointu + cofnięcie
         dlg._table.selectRow(0)
         dlg._logs_tbl.selectRow(0)
-        dlg._on_delete_log()
+        dlg._on_delete_log(confirm=False)
         assert db.list_batch_records()[0].logs == []
         dlg._on_undo()
         assert len(db.list_batch_records()[0].logs) == 1

@@ -148,7 +148,7 @@ def test_qol21_ledger_receive_package_moves_wishlist_and_adds_batch() -> None:
         dlg = LedgerDialog(db, [], wishlist_perfumes=[wl_p])
         dlg._tx_table.selectRow(0)
         with patch.object(QInputDialog, "getText", return_value=("", False)):
-            dlg._on_receive_package()
+            dlg._on_receive_package(confirm=False)
         updated_tx = next(t for t in db.list_transactions() if t.id == tx.id)
         assert updated_tx.status == "completed"
         fresh_p = db.get_perfume(int(wl_p.id))

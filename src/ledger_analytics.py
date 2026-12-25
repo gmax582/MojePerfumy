@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 from src.db_transactions_mixin import LedgerTransaction
 from src.declutter_analyzer import estimate_perfume_value_pln
-from src.models import Perfume, days_since_date, parse_volume_ml
+from src.models import Perfume, days_since_date, parse_bottle_ml_state
 
 DEFAULT_SPRAYS_PER_ML = 10.0
 DEFAULT_SPRAYS_PER_WEAR = 4.0
@@ -66,6 +66,7 @@ def compute_ledger_summary(
     # Zrealizowane zakupy netto (po odliczeniu sprzedaży tego samego perfume_id) oraz daty/batch code
     buy_total_by_pid: dict[int, float] = {}
     sell_total_by_pid: dict[int, float] = {}
+    gift_in_pids: set[int] = set()
     batch_by_pid: dict[int, tuple[str, str]] = {}
     acq_by_pid: dict[int, str] = {}
 
@@ -91,6 +92,16 @@ def compute_ledger_summary(
                         batch_by_pid[pid] = (tx.tx_date or "", tx.batch_code)
                 if tx.tx_date and (pid not in acq_by_pid or tx.tx_date < acq_by_pid[pid]):
                     acq_by_pid[pid] = tx.tx_date
+        elif tx.tx_type == "gift_in" and tx.perfume_id is not None:
+            pid = int(tx.perfume_id)
+            if realized:
+                gift_in_pids.add(pid)
+            if tx.batch_code:
+                prev_b = batch_by_pid.get(pid)
+                if prev_b is None or (tx.tx_date or "") >= prev_b[0]:
+                    batch_by_pid[pid] = (tx.tx_date or "", tx.batch_code)
+            if tx.tx_date and (pid not in acq_by_pid or tx.tx_date < acq_by_pid[pid]):
+                acq_by_pid[pid] = tx.tx_date
         elif tx.tx_type == "shipping":
             if realized:
                 shipping += amt
@@ -113,6 +124,8 @@ def compute_ledger_summary(
         pid = int(p.id)
         if pid in buy_total_by_pid:
             basis = max(0.0, buy_total_by_pid[pid] - sell_total_by_pid.get(pid, 0.0))
+        elif pid in gift_in_pids:
+            basis = 0.0
         else:
             est = estimate_perfume_value_pln(p, include_remaining_pct=False)
             basis = float(est) if (est is not None and est > 0) else 0.0
@@ -120,11 +133,8 @@ def compute_ledger_summary(
         if basis <= 0 and wears <= 0 and pid not in buy_total_by_pid:
             continue
         cpw = round(basis / wears, 2) if (basis > 0 and wears > 0) else None
-        vol_ml = parse_volume_ml(p.volume)
-        rem_ml: float | None = None
-        if vol_ml is not None and vol_ml > 0:
-            pct = 100 if p.remaining_pct is None else max(0, min(100, int(p.remaining_pct)))
-            rem_ml = round(vol_ml * (pct / 100.0), 1)
+        ml_state = parse_bottle_ml_state(p.volume, p.remaining_pct)
+        rem_ml: float | None = round(ml_state[0], 1) if ml_state is not None else None
         est_months: float | None = None
         if rem_ml is not None and rem_ml > 0 and wears >= 2:
             ref_date = first_map.get(pid) or acq_by_pid.get(pid) or ""
@@ -164,6 +174,29 @@ def compute_ledger_summary(
     )
 
 
+def resolve_sprays_per_wear(db: object, profile_id: int | None = None, *, default: int = 4) -> int:
+    """Zwraca skonfigurowaną liczbę psików na aplikację (spójnie dla SOTD, Dziennika i Kapsuł)."""
+    pid_prof = profile_id if profile_id is not None else getattr(db, "active_profile_id", None)
+    getter = getattr(db, "get_setting", None)
+    if not callable(getter):
+        return default
+    candidates: list[str] = []
+    if pid_prof is not None:
+        candidates.append(f"ledger_sprays_per_wear_p{int(pid_prof)}")
+        candidates.append(f"sotd_sprays_p{int(pid_prof)}")
+    candidates.append("ledger_sprays_per_wear")
+    candidates.append("sotd_sprays")
+    for key in candidates:
+        raw = str(getter(key, "") or "").strip()
+        if not raw:
+            continue
+        try:
+            return max(1, min(30, round(float(raw.replace(",", ".")))))
+        except ValueError:
+            continue
+    return max(1, min(30, int(default)))
+
+
 def apply_spray_deduction(db: object, perfume_id: int, sprays: int) -> tuple[bool, str]:
     """Odlicza zużyte ml z akumulacją ułamków w ``app_settings``, aby 0.4 ml na 100 ml nie utknęło na 100%."""
     import json  # noqa: PLC0415
@@ -171,21 +204,11 @@ def apply_spray_deduction(db: object, perfume_id: int, sprays: int) -> tuple[boo
     p_cur = db.get_perfume(int(perfume_id))  # type: ignore[attr-defined]
     if p_cur is None:
         return False, ""
-    raw_vol = (p_cur.volume or "").strip()
-    vol_ml = parse_volume_ml(raw_vol)
-    if vol_ml is None or vol_ml <= 0:
+    ml_state = parse_bottle_ml_state(p_cur.volume, p_cur.remaining_pct)
+    if ml_state is None or ml_state[1] <= 0:
         return False, ""
+    cur_ml, cap_ml = ml_state
     used_ml = max(1, min(30, int(sprays))) / 10.0
-    # Jeśli volume jest ułamkowe (np. "30/100ml"), startuj od bieżącego pozostałego ml
-    if "/" in raw_vol:
-        cur_ml = float(vol_ml)
-        cap_ml = parse_volume_ml(raw_vol.split("/", 1)[1]) or float(vol_ml)
-        if cap_ml <= 0:
-            cap_ml = float(vol_ml)
-    else:
-        cap_ml = float(vol_ml)
-        cur_pct = 100.0 if p_cur.remaining_pct is None else float(p_cur.remaining_pct)
-        cur_ml = (cur_pct / 100.0) * cap_ml
 
     pid_prof = getattr(db, "active_profile_id", None)
     acc_key = f"worn_ml_acc_p{int(pid_prof)}" if pid_prof is not None else "worn_ml_acc"
@@ -204,8 +227,10 @@ def apply_spray_deduction(db: object, perfume_id: int, sprays: int) -> tuple[boo
     total_acc = prev_acc + used_ml
     one_pct_ml = cap_ml / 100.0
     prev_pct_int = 100 if p_cur.remaining_pct is None else int(p_cur.remaining_pct)
+    import math  # noqa: PLC0415
+
     target_ml = max(0.0, cur_ml - total_acc)
-    new_pct = max(0, min(100, round((target_ml / cap_ml) * 100.0)))
+    new_pct = max(0, min(100, math.floor((target_ml / cap_ml) * 100.0 + 0.5 + 1e-9)))
 
     if new_pct < prev_pct_int or target_ml <= 0.0:
         acc_map.pop(k, None)

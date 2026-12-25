@@ -106,6 +106,9 @@ def _draw_labels_page(
     border_style: str = "solid",
     dark_style: bool = False,
     show_notes: bool = True,
+    notes_mode: str = "notes",
+    wrap_title: bool = False,
+    show_buyer: bool = True,
     start_offset: int = 0,
 ) -> int:
     px_per_mm_x = page_w_px / 210.0
@@ -154,10 +157,18 @@ def _draw_labels_page(
         title_font.setPixelSize(max(8, round(title_pt * 0.352778 * px_per_mm_y)))
         painter.setFont(title_font)
         painter.setPen(fg)
-        title_txt = painter.fontMetrics().elidedText(it.perfume.display_title, Qt.TextElideMode.ElideRight, int(lw - 2 * pad))
-        painter.drawText(QRectF(x + pad, y + pad, lw - 2 * pad, lh * 0.34), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title_txt)
+        if wrap_title:
+            painter.drawText(
+                QRectF(x + pad, y + pad * 0.7, lw - 2 * pad, lh * 0.38),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+                it.perfume.display_title,
+            )
+        else:
+            title_txt = painter.fontMetrics().elidedText(it.perfume.display_title, Qt.TextElideMode.ElideRight, int(lw - 2 * pad))
+            painter.drawText(QRectF(x + pad, y + pad, lw - 2 * pad, lh * 0.34), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title_txt)
 
-        meta_bits = [b for b in (it.perfume.concentration, it.volume_text or it.perfume.volume, it.batch_code, it.buyer_note) if b]
+        buyer_val = it.buyer_note if show_buyer else ""
+        meta_bits = [b for b in (it.perfume.concentration, it.volume_text or it.perfume.volume, it.batch_code, buyer_val) if b]
         meta_pt = max(5.0, min(8.5, label_h_mm * 0.17))
         meta_font = QFont("Segoe UI")
         meta_font.setPixelSize(max(7, round(meta_pt * 0.352778 * px_per_mm_y)))
@@ -165,10 +176,13 @@ def _draw_labels_page(
         painter.setPen(accent)
         meta_raw = " · ".join(meta_bits)
         meta_txt = painter.fontMetrics().elidedText(meta_raw, Qt.TextElideMode.ElideRight, int(lw - 2 * pad))
-        painter.drawText(QRectF(x + pad, y + lh * 0.40, lw - 2 * pad, lh * 0.24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, meta_txt)
+        painter.drawText(QRectF(x + pad, y + lh * 0.42, lw - 2 * pad, lh * 0.24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, meta_txt)
 
         if show_notes:
-            notes = ", ".join(it.perfume.notes.all_notes()[:4])
+            if notes_mode == "accords":
+                notes = ", ".join(a.name for a in it.perfume.accords[:4] if a.name)
+            else:
+                notes = ", ".join(it.perfume.notes.all_notes()[:4])
             if notes:
                 painter.setPen(QColor("#D1D5DB" if dark_style else "#4B5563"))
                 notes_txt = painter.fontMetrics().elidedText(notes, Qt.TextElideMode.ElideRight, int(lw - 2 * pad))
@@ -190,6 +204,9 @@ def render_labels_png(
     dpi: int = 150,
     dark_style: bool = False,
     show_notes: bool = True,
+    notes_mode: str = "notes",
+    wrap_title: bool = False,
+    show_buyer: bool = True,
     page_index: int = 0,
     start_offset: int = 0,
 ) -> QImage:
@@ -228,6 +245,9 @@ def render_labels_png(
             border_style=border_style,
             dark_style=dark_style,
             show_notes=show_notes,
+            notes_mode=notes_mode,
+            wrap_title=wrap_title,
+            show_buyer=show_buyer,
             start_offset=page_offset,
         )
     finally:
@@ -249,6 +269,9 @@ def export_labels_pages_png(
     dpi: int = 150,
     dark_style: bool = False,
     show_notes: bool = True,
+    notes_mode: str = "notes",
+    wrap_title: bool = False,
+    show_buyer: bool = True,
     start_offset: int = 0,
 ) -> list[Path]:
     """Eksportuje wszystkie strony arkuszy etykiet PNG (dla >1 strony dodaje sufiks `_s1`, `_s2`, ...)."""
@@ -284,6 +307,9 @@ def export_labels_pages_png(
             dpi=dpi,
             dark_style=dark_style,
             show_notes=show_notes,
+            notes_mode=notes_mode,
+            wrap_title=wrap_title,
+            show_buyer=show_buyer,
             page_index=i,
             start_offset=start_offset,
         )
@@ -307,6 +333,9 @@ def export_labels_pdf(
     dpi: int = 150,
     dark_style: bool = False,
     show_notes: bool = True,
+    notes_mode: str = "notes",
+    wrap_title: bool = False,
+    show_buyer: bool = True,
     start_offset: int = 0,
 ) -> Path:
     """Eksportuje gotowy do druku wielostronicowy plik PDF A4 (natywny QPdfWriter)."""
@@ -340,6 +369,9 @@ def export_labels_pdf(
                 border_style=border_style,
                 dark_style=dark_style,
                 show_notes=show_notes,
+                notes_mode=notes_mode,
+                wrap_title=wrap_title,
+                show_buyer=show_buyer,
                 start_offset=cur_offset,
             )
             cur_offset = 0

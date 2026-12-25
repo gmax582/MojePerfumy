@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from src.db_decant_studio_mixin import DecantOffer
-from src.models import Perfume
+from src.models import SAMPLE_KIND_KEYS, Perfume
 from src.name_cleaner import extract_supported_urls_from_text
 from src.text_utils import normalize_key
 
@@ -52,49 +52,55 @@ def run_collection_health_audit(
         bits = [b for b in (item.item_kind, item.volume) if b]
         return f" ({', '.join(bits)})" if bits else ""
 
+    _sample_kinds = SAMPLE_KIND_KEYS
+
     for (lt, _k), grp in seen_groups.items():
         if len(grp) > 1 and lt != "shop":
             names = ", ".join(f"{x.display_title}{_meta_tag(x)}" for x in grp[:3])
             rel_ids = tuple(int(x.id) for x in grp if x.id is not None)
-            issues.append(
-                AuditIssue(
-                    "duplicate",
-                    "high",
-                    grp[0].id,
-                    f"Potencjalny duplikat na liście {lt}: {names}",
-                    related_perfume_ids=rel_ids,
-                )
+            sample_flags = {(x.item_kind or "").strip().casefold() in _sample_kinds for x in grp}
+            is_bottle_and_sample = len(sample_flags) == 2
+            sev = "low" if is_bottle_and_sample else "high"
+            msg = (
+                f"Flakon oraz odlewka/próbka na liście {lt}: {names}"
+                if is_bottle_and_sample
+                else f"Potencjalny duplikat na liście {lt}: {names}"
             )
-    _sample_kinds = {"odlewka", "probka", "próbka", "miniatura"}
+            issues.append(AuditIssue("duplicate", sev, grp[0].id, msg, related_perfume_ids=rel_ids))
     for buckets in by_norm_key.values():
-        if buckets.get("owned") and buckets.get("wishlist"):
-            w_p = buckets["wishlist"][0]
-            o_p = buckets["owned"][0]
+        owned_items = buckets.get("owned") or []
+        wishlist_items = buckets.get("wishlist") or []
+        if owned_items and wishlist_items:
+            o_p = next(
+                (x for x in owned_items if (x.item_kind or "").strip().casefold() not in _sample_kinds),
+                owned_items[0],
+            )
             o_is_sample = (o_p.item_kind or "").strip().casefold() in _sample_kinds
-            w_is_sample = (w_p.item_kind or "").strip().casefold() in _sample_kinds
-            rel_ids = tuple(int(x.id) for x in (w_p, o_p) if x.id is not None)
-            if o_is_sample and not w_is_sample:
-                issues.append(
-                    AuditIssue(
-                        "duplicate",
-                        "low",
-                        w_p.id,
-                        f"Na Życzeniach masz flakon{ _meta_tag(w_p) }, a w Kolekcji próbkę/odlewkę{_meta_tag(o_p)}: {w_p.display_title}",
-                        autofix_kind="",
-                        related_perfume_ids=rel_ids,
+            for w_p in wishlist_items:
+                w_is_sample = (w_p.item_kind or "").strip().casefold() in _sample_kinds
+                rel_ids = tuple(int(x.id) for x in (w_p, o_p) if x.id is not None)
+                if o_is_sample and not w_is_sample:
+                    issues.append(
+                        AuditIssue(
+                            "duplicate",
+                            "low",
+                            w_p.id,
+                            f"Na Życzeniach masz flakon{ _meta_tag(w_p) }, a w Kolekcji próbkę/odlewkę{_meta_tag(o_p)}: {w_p.display_title}",
+                            autofix_kind="",
+                            related_perfume_ids=rel_ids,
+                        )
                     )
-                )
-            else:
-                issues.append(
-                    AuditIssue(
-                        "duplicate",
-                        "medium",
-                        w_p.id,
-                        f"Pozycja z Listy Życzeń{_meta_tag(w_p)} jest już w Kolekcji{_meta_tag(o_p)}: {w_p.display_title}",
-                        autofix_kind="remove_wishlist_owned_dup",
-                        related_perfume_ids=rel_ids,
+                else:
+                    issues.append(
+                        AuditIssue(
+                            "duplicate",
+                            "medium",
+                            w_p.id,
+                            f"Pozycja z Listy Życzeń{_meta_tag(w_p)} jest już w Kolekcji{_meta_tag(o_p)}: {w_p.display_title}",
+                            autofix_kind="remove_wishlist_owned_dup",
+                            related_perfume_ids=rel_ids,
+                        )
                     )
-                )
 
     for p in perfumes:
         # 2. Uszkodzona ścieżka miniatury (wymagany realny plik, nie katalog)

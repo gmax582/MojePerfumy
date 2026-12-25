@@ -171,7 +171,7 @@ class DiagnosticsDialog(QDialog):
 
         log_bar = QHBoxLayout()
         self._chk_warn_only = QCheckBox("Tylko ostrzeżenia i błędy (WARNING / ERROR)")
-        self._chk_warn_only.toggled.connect(self._reload_log_view)
+        self._chk_warn_only.toggled.connect(self._on_warn_only_toggled)
         self._level_combo = QComboBox()
         self._level_combo.addItem("Poziom: wszystkie", "")
         self._level_combo.addItem("WARNING+", "WARNING")
@@ -244,9 +244,16 @@ class DiagnosticsDialog(QDialog):
             self._btn_reset_cb.clicked.connect(self._on_reset_circuit_blocks)
             btns.addWidget(self._btn_reset_cb)
 
+        self._btn_integrity: QPushButton | None = None
         self._btn_clean_imgs: QPushButton | None = None
         self._btn_vacuum: QPushButton | None = None
         if self._db is not None:
+            btn_integrity = QPushButton("🩺 Sprawdź integralność DB")
+            btn_integrity.setAutoDefault(False)
+            btn_integrity.setToolTip("Uruchamia PRAGMA integrity_check w trybie tylko do odczytu")
+            btn_integrity.clicked.connect(self._on_check_integrity)
+            self._btn_integrity = btn_integrity
+            btns.addWidget(btn_integrity)
             btn_clean_imgs = QPushButton("🧹 Wyczyść nieużywane zdjęcia")
             btn_clean_imgs.setAutoDefault(False)
             btn_clean_imgs.setToolTip("Usuwa z data/images/ miniatury niepowiązane z żadnym perfumem")
@@ -289,6 +296,21 @@ class DiagnosticsDialog(QDialog):
         self._reload_log_view()
         self._refresh_storage_label(self._maintenance_note if self._maintenance_busy else "")
         self._refresh_circuit_label()
+
+    def _on_warn_only_toggled(self, checked: bool) -> None:
+        if hasattr(self, "_level_combo"):
+            cur_lvl = str(self._level_combo.currentData() or "")
+            if not checked and cur_lvl in ("WARNING", "ERROR"):
+                self._level_combo.blockSignals(True)
+                self._level_combo.setCurrentIndex(0)
+                self._level_combo.blockSignals(False)
+            elif checked and not cur_lvl:
+                idx = self._level_combo.findData("WARNING")
+                if idx >= 0:
+                    self._level_combo.blockSignals(True)
+                    self._level_combo.setCurrentIndex(idx)
+                    self._level_combo.blockSignals(False)
+        self._reload_log_view()
 
     def _on_level_combo_changed(self) -> None:
         lvl = str(self._level_combo.currentData() or "")
@@ -346,6 +368,19 @@ class DiagnosticsDialog(QDialog):
             reset_text="📋 Kopiuj raport",
         )
 
+    def _on_check_integrity(self) -> None:
+        if self._db is None or self._closed:
+            return
+        try:
+            rows = self._db._conn.execute("PRAGMA integrity_check(5)").fetchall()
+            res = ", ".join(str(r[0]) for r in rows if r)
+            if res.lower() == "ok":
+                self._refresh_storage_label("✓ PRAGMA integrity_check: OK")
+            else:
+                self._refresh_storage_label(f"⚠ PRAGMA integrity_check: {res}")
+        except sqlite3.Error as exc:
+            self._refresh_storage_label(f"⚠ Błąd integrity_check: {exc}")
+
     def _on_reset_circuit_blocks(self) -> None:
         if self._reset_circuit_cb is None:
             return
@@ -372,6 +407,8 @@ class DiagnosticsDialog(QDialog):
     def _set_maintenance_busy(self, busy: bool, note: str = "") -> None:
         self._maintenance_busy = busy
         self._maintenance_note = note if busy else ""
+        if self._btn_integrity is not None:
+            self._btn_integrity.setEnabled(not busy)
         if self._btn_clean_imgs is not None:
             self._btn_clean_imgs.setEnabled(not busy)
         if self._btn_vacuum is not None:
@@ -384,25 +421,19 @@ class DiagnosticsDialog(QDialog):
         images_dir = self._db.images_dir
         protected = set(self._protected_images_cb()) if self._protected_images_cb is not None else set()
         if str(db_path) != ":memory:" and images_dir.is_dir():
-            import time as _time  # noqa: PLC0415
+            from src.db_backup_mixin import _normalize_image_name, find_orphan_image_files  # noqa: PLC0415
 
             referenced = {
-                Path(p.image_local_path).name
-                for lt in ("owned", "wishlist", "shop")
-                for p in self._db.list_perfumes(lt)
-                if p.image_local_path
-            } | protected
-            now_ts = _time.time()
-            cand_cnt = 0
+                _normalize_image_name(str(row[0]))
+                for row in self._db._conn.execute("SELECT image_local_path FROM perfumes WHERE image_local_path != ''").fetchall()
+                if row[0]
+            } | {_normalize_image_name(n) for n in protected if n}
+            orphan_files = find_orphan_image_files(images_dir, referenced, min_age_seconds=3600)
+            cand_cnt = len(orphan_files)
             cand_bytes = 0
-            for fp in images_dir.iterdir():
-                if not fp.is_file() or fp.is_symlink() or fp.name in referenced:
-                    continue
+            for fp in orphan_files:
                 try:
-                    st = fp.stat()
-                    if now_ts - st.st_mtime >= 3600:
-                        cand_cnt += 1
-                        cand_bytes += st.st_size
+                    cand_bytes += fp.stat().st_size
                 except OSError:
                     continue
             if cand_cnt == 0:

@@ -6,7 +6,8 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -47,12 +49,14 @@ class YearReviewDialog(QDialog):
         *,
         on_jump_perfume: Callable[[int], None] | None = None,
         all_perfumes: Sequence[Perfume] | None = None,
+        profile_name: str = "",
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("✨ Rocznik Kolekcjonera — Perfume Wrapped")
         self.resize(740, 560)
+        self._profile_name = profile_name
         self._owned = list(owned_perfumes)
         self._all_perfumes = list(all_perfumes) if all_perfumes is not None else None
         self._notes = list(notes)
@@ -90,9 +94,14 @@ class YearReviewDialog(QDialog):
         top.addWidget(self._q_combo)
         root.addLayout(top)
 
+        self._tabs = QTabWidget()
         self._preview = QPlainTextEdit()
         self._preview.setReadOnly(True)
-        root.addWidget(self._preview, 1)
+        self._tabs.addTab(self._preview, "📝 Markdown")
+        self._png_preview_lbl = QLabel()
+        self._png_preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._tabs.addTab(self._png_preview_lbl, "🖼️ Podgląd karty PNG")
+        root.addWidget(self._tabs, 1)
 
         jump_row = QHBoxLayout()
         self._jump_combo = QComboBox()
@@ -112,6 +121,8 @@ class YearReviewDialog(QDialog):
         self._card_theme_combo.setCurrentIndex(0 if is_dark else 1)
         self._btn_copy = QPushButton("📋 Kopiuj Markdown")
         self._btn_copy.clicked.connect(self._on_copy)
+        btn_save_md = QPushButton("💾 Zapisz .md...")
+        btn_save_md.clicked.connect(self._on_save_md)
         btn_copy_png = QPushButton("🖼️ Kopiuj kartę")
         btn_copy_png.clicked.connect(self._on_copy_png)
         btn_png = QPushButton("🖼️ Zapisz kartę PNG...")
@@ -120,7 +131,9 @@ class YearReviewDialog(QDialog):
         self._status_lbl = set_plain_text_format(QLabel(""))
         self._status_lbl.setProperty("muted", True)
         btns.addWidget(self._card_theme_combo)
+        self._card_theme_combo.currentIndexChanged.connect(self._update_png_preview)
         btns.addWidget(self._btn_copy)
+        btns.addWidget(btn_save_md)
         btns.addWidget(btn_copy_png)
         btns.addWidget(btn_png)
         btns.addWidget(self._status_lbl, 1)
@@ -145,11 +158,47 @@ class YearReviewDialog(QDialog):
             all_perfumes=self._all_perfumes,
         )
         self._preview.setPlainText(format_year_review_markdown(self._report))
+        self._update_png_preview()
         self._jump_combo.clear()
         for idx, (name, cnt) in enumerate(self._report.top_worn):
             pid = self._report.top_worn_ids[idx] if idx < len(self._report.top_worn_ids) else None
             self._jump_combo.addItem(f"{idx + 1}. {name} ({cnt}×)", pid)
+        if self._report.top_discovery and self._report.top_discovery_id is not None:
+            self._jump_combo.addItem(f"★ Odkrycie: {self._report.top_discovery}", int(self._report.top_discovery_id))
         self._btn_jump.setEnabled(self._on_jump is not None and isinstance(self._jump_combo.currentData(), int))
+
+    def _update_png_preview(self) -> None:
+        if self._report is None or not hasattr(self, "_png_preview_lbl"):
+            return
+        img = render_year_review_card(
+            self._report,
+            profile_name=getattr(self, "_profile_name", ""),
+            palette=self._selected_card_palette(),
+        )
+        pm = QPixmap.fromImage(img).scaled(
+            680, 460, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        self._png_preview_lbl.setPixmap(pm)
+
+    def _on_save_md(self) -> None:
+        if self._report is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Zapisz raport Markdown",
+            f"wrapped_{self._report.period_label.replace(' ', '_')}.md",
+            "Markdown (*.md)",
+        )
+        if not path:
+            return
+        out = Path(path)
+        if out.suffix.lower() != ".md":
+            out = out.with_suffix(".md")
+        try:
+            out.write_text(self._preview.toPlainText(), encoding="utf-8")
+            self._status_lbl.setText(f"✓ Zapisano raport Markdown do {out.name}")
+        except OSError as exc:
+            self._status_lbl.setText(f"⚠ Błąd zapisu .md: {exc}")
 
     def _on_jump_top(self) -> None:
         pid = self._jump_combo.currentData()
@@ -175,7 +224,13 @@ class YearReviewDialog(QDialog):
             return
         cb = QApplication.clipboard()
         if cb is not None:
-            cb.setImage(render_year_review_card(self._report, palette=self._selected_card_palette()))
+            cb.setImage(
+                render_year_review_card(
+                    self._report,
+                    profile_name=getattr(self, "_profile_name", ""),
+                    palette=self._selected_card_palette(),
+                )
+            )
             self._status_lbl.setText("✓ Skopiowano kartę Wrapped PNG do schowka")
 
     def _on_save_png(self) -> None:

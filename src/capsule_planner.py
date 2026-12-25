@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from src.models import Perfume, parse_volume_ml
+from src.models import SAMPLE_KIND_KEYS, Perfume, days_since_date, parse_volume_ml
 from src.ranking_engine import DEFAULT_BETA, DEFAULT_MU, PerfumeRatingStats
 from src.scent_vectors import build_accord_vector, cosine_similarity, vector_norm
 from src.text_utils import pl_plural
@@ -46,6 +47,8 @@ def generate_capsule_plan(
     exclude_unknown_volume: bool = False,
     last_worn_at: dict[int, str] | None = None,
     arena_stats_by_id: dict[int, PerfumeRatingStats] | None = None,
+    rng: random.Random | None = None,
+    avoid_ids: set[int] | None = None,
 ) -> list[CapsulePick]:
     """Układa zdywersyfikowaną Tacę Miesiąca lub bagaż wyjazdowy z minimalnym dublowaniem akordów."""
     pool = [p for p in owned_perfumes if p.id is not None and p.remaining_pct != 0]
@@ -56,6 +59,7 @@ def generate_capsule_plan(
     per_pick_min_ml = max(0.5, min_needed_ml / target_n) if kind == "travel" else 0.0
     stats_map = arena_stats_by_id or {}
     worn_map = last_worn_at or {}
+    avoid = avoid_ids or set()
 
     vecs = {int(p.id): build_accord_vector(p, max_accords=6, default_pct=50.0) for p in pool if p.id is not None}
     norms = {pid: vector_norm(v) for pid, v in vecs.items()}
@@ -68,15 +72,28 @@ def generate_capsule_plan(
             sc += ((float(st.mu) - DEFAULT_MU) / DEFAULT_BETA) * 8.0
         if season and p.metrics.seasons:
             sc += (float(p.metrics.seasons.get(season, 0.0) or 0.0) / 100.0) * 28.0
+        elif not season and p.metrics.seasons:
+            from src.sotd_recommender import detect_current_season  # noqa: PLC0415
+
+            auto_se = detect_current_season()
+            sc += (float(p.metrics.seasons.get(auto_se, 0.0) or 0.0) / 100.0) * 20.0
         if prefer_decants or kind == "travel":
-            if p.item_kind in ("Odlewka", "Próbka", "Miniatura"):
+            if (p.item_kind or "").strip().casefold() in SAMPLE_KIND_KEYS:
                 sc += 16.0
             else:
                 av = _available_ml(p)
                 if av is not None and av > 50.0:
                     sc -= 8.0
-        if kind == "monthly_tray" and pid not in worn_map:
-            sc += 6.0  # delikatna zachęta do ruszenia zapomnianych zapachów
+        if kind == "monthly_tray":
+            d_since = days_since_date(worn_map.get(pid, "")) if pid in worn_map else None
+            if d_since is None:
+                sc += 6.0  # delikatna zachęta do ruszenia zapomnianych zapachów
+            elif d_since >= 30:
+                sc += min(6.0, d_since / 15.0)
+        if pid in avoid:
+            sc -= 24.0
+        if rng is not None:
+            sc += rng.uniform(0.0, 9.0)
         return sc
 
     # Role rotacyjne do pokrycia (np. dzień, wieczór, uniwersalny)

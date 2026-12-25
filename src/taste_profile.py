@@ -41,6 +41,7 @@ class TasteProfileReport:
     disliked_perfumers: list[FeatureAffinity] = field(default_factory=list)
     loved_brands: list[FeatureAffinity] = field(default_factory=list)
     disliked_brands: list[FeatureAffinity] = field(default_factory=list)
+    all_affinities: list[FeatureAffinity] = field(default_factory=list)
     score_by_key: dict[str, float] = field(default_factory=dict)  # "accord:..." / "note:..." / "brand:..." -> delta
 
 
@@ -170,6 +171,7 @@ def analyze_taste_profile(
     ln, dn = _split_top("note")
     lp, dp = _split_top("perfumer")
     lb, db = _split_top("brand")
+    all_aff = [x for arr in by_kind.values() for x in arr]
     return TasteProfileReport(
         scored_count=len(scored_items),
         baseline_score=round(baseline, 2),
@@ -181,6 +183,7 @@ def analyze_taste_profile(
         disliked_perfumers=dp,
         loved_brands=lb,
         disliked_brands=db,
+        all_affinities=all_aff,
         score_by_key=score_by_key,
     )
 

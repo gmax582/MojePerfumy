@@ -7,7 +7,14 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from src.db_schema import utc_now_iso
-from src.models import DEFAULT_SHOP_NAME, Shop, sanitize_shop_name_fallback, validate_shop_name, validate_shop_notes
+from src.models import (
+    DEFAULT_SHOP_NAME,
+    Shop,
+    sanitize_shop_name_fallback,
+    validate_shop_name,
+    validate_shop_notes,
+    validate_shop_store_url,
+)
 
 
 class ShopDatabaseMixin:
@@ -46,6 +53,7 @@ class ShopDatabaseMixin:
                 if ("free_shipping_threshold_pln" in keys and row["free_shipping_threshold_pln"] is not None)
                 else None
             ),
+            store_url=str(row["store_url"] or "") if "store_url" in keys else "",
         )
 
     def _assert_unique_shop_name(
@@ -136,11 +144,13 @@ class ShopDatabaseMixin:
         notes: str = "",
         shipping_cost_pln: float = 0.0,
         free_shipping_threshold_pln: float | None = None,
+        store_url: str = "",
         profile_id: int | None = None,
     ) -> Shop:
         pid = self._resolve_profile_id(profile_id)
         clean_name = validate_shop_name(name)
         clean_notes = validate_shop_notes(notes)
+        clean_url = validate_shop_store_url(store_url)
         ship_cost = max(0.0, float(shipping_cost_pln or 0.0))
         free_thr = (
             max(0.0, float(free_shipping_threshold_pln))
@@ -151,9 +161,18 @@ class ShopDatabaseMixin:
         with self._conn:
             self._assert_unique_shop_name(clean_name, profile_id=pid)
             cur = self._conn.execute(
-                "INSERT INTO shops (profile_id, name, notes, shipping_cost_pln, free_shipping_threshold_pln, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (pid, clean_name, clean_notes, round(ship_cost, 2), round(free_thr, 2) if free_thr is not None else None, now, now),
+                "INSERT INTO shops (profile_id, name, notes, shipping_cost_pln, free_shipping_threshold_pln, store_url, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    pid,
+                    clean_name,
+                    clean_notes,
+                    round(ship_cost, 2),
+                    round(free_thr, 2) if free_thr is not None else None,
+                    clean_url,
+                    now,
+                    now,
+                ),
             )
             new_id = int(cur.lastrowid)
         created = self.get_shop(new_id, profile_id=pid)
@@ -191,12 +210,14 @@ class ShopDatabaseMixin:
         shipping_cost_pln: float | None = None,
         free_shipping_threshold_pln: float | None = None,
         update_free_threshold: bool = False,
+        store_url: str | None = None,
         profile_id: int | None = None,
     ) -> Shop:
         pid = self._resolve_profile_id(profile_id)
         sid = int(shop_id)
         clean_name = validate_shop_name(name) if name is not None else None
         clean_notes = validate_shop_notes(notes) if notes is not None else None
+        clean_url = validate_shop_store_url(store_url) if store_url is not None else None
 
         with self._conn:
             if not self._shop_exists(sid, pid):
@@ -210,6 +231,9 @@ class ShopDatabaseMixin:
             if clean_notes is not None:
                 fields.append("notes = ?")
                 values.append(clean_notes)
+            if clean_url is not None:
+                fields.append("store_url = ?")
+                values.append(clean_url)
             if shipping_cost_pln is not None:
                 fields.append("shipping_cost_pln = ?")
                 values.append(round(max(0.0, float(shipping_cost_pln)), 2))

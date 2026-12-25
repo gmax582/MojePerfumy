@@ -40,6 +40,7 @@ class CalendarExportDialog(QDialog):
         self,
         owned_perfumes: Sequence[Perfume],
         *,
+        all_perfumes: Sequence[Perfume] | None = None,
         capsules: Sequence[FragranceCapsule] = (),
         notes: Sequence[PerfumeNoteEntry] = (),
         weather_map: Mapping[int, object] | None = None,
@@ -53,7 +54,8 @@ class CalendarExportDialog(QDialog):
         self.setWindowTitle("📅 Eksport Kalendarza (.ics — iCalendar)")
         self.resize(760, 580)
         self._owned = list(owned_perfumes)
-        self._by_id = {int(p.id): p for p in self._owned if p.id is not None}
+        lookup_src = all_perfumes if all_perfumes is not None else self._owned
+        self._by_id = {int(p.id): p for p in lookup_src if p.id is not None}
         self._capsules = list(capsules)
         self._notes = list(notes)
         self._weather_map = dict(weather_map or {})
@@ -111,7 +113,7 @@ class CalendarExportDialog(QDialog):
 
         opt_row = QHBoxLayout()
         self._chk_alarms = QCheckBox("Alarmy:")
-        self._chk_alarms.toggled.connect(self._on_prefs_changed)
+        self._chk_alarms.toggled.connect(self._on_alarms_toggled)
         self._alarm1_h = QSpinBox()
         self._alarm1_h.setRange(0, 24)
         self._alarm1_h.setValue(3)
@@ -163,12 +165,35 @@ class CalendarExportDialog(QDialog):
         self._hist_perf_combo.currentIndexChanged.connect(self._refresh_preview)
         self._chk_ht_start = QCheckBox("Start")
         self._chk_ht_start.setChecked(True)
+        self._chk_ht_open = QCheckBox("Otwarcie")
+        self._chk_ht_heart = QCheckBox("Serce")
+        self._chk_ht_dry = QCheckBox("Baza")
         self._chk_ht_proj = QCheckBox("Projekcja")
         self._chk_ht_fade = QCheckBox("Zanik")
         self._chk_ht_note = QCheckBox("Notatki")
-        for c_ht in (self._chk_ht_start, self._chk_ht_proj, self._chk_ht_fade, self._chk_ht_note):
+        for c_ht in (
+            self._chk_ht_start,
+            self._chk_ht_open,
+            self._chk_ht_heart,
+            self._chk_ht_dry,
+            self._chk_ht_proj,
+            self._chk_ht_fade,
+            self._chk_ht_note,
+        ):
             c_ht.toggled.connect(self._refresh_preview)
-        for w in (self._chk_hist_range, self._hist_from, self._hist_to, self._hist_perf_combo, self._chk_ht_start, self._chk_ht_proj, self._chk_ht_fade, self._chk_ht_note):
+        for w in (
+            self._chk_hist_range,
+            self._hist_from,
+            self._hist_to,
+            self._hist_perf_combo,
+            self._chk_ht_start,
+            self._chk_ht_open,
+            self._chk_ht_heart,
+            self._chk_ht_dry,
+            self._chk_ht_proj,
+            self._chk_ht_fade,
+            self._chk_ht_note,
+        ):
             hr.addWidget(w)
         hr.addStretch()
         self._hist_row_widget.hide()
@@ -231,6 +256,12 @@ class CalendarExportDialog(QDialog):
                     self._src_combo.setCurrentIndex(idx_src)
             if isinstance(data.get("alarms"), bool):
                 self._chk_alarms.setChecked(data["alarms"])
+            if isinstance(data.get("alarm1_h"), int) and hasattr(self, "_alarm1_h"):
+                self._alarm1_h.setValue(max(1, min(24, data["alarm1_h"])))
+            if isinstance(data.get("alarm2_h"), int) and hasattr(self, "_alarm2_h"):
+                self._alarm2_h.setValue(max(1, min(24, data["alarm2_h"])))
+            if isinstance(data.get("weekdays_only"), bool) and hasattr(self, "_chk_weekdays_only"):
+                self._chk_weekdays_only.setChecked(data["weekdays_only"])
             if isinstance(data.get("skip_empty"), bool):
                 self._chk_skip_empty.setChecked(data["skip_empty"])
             if isinstance(data.get("shuffle"), bool):
@@ -253,6 +284,9 @@ class CalendarExportDialog(QDialog):
                 "time": self._time_edit.time().toString("HH:mm"),
                 "source": list(cur_src) if isinstance(cur_src, tuple) else ["owned", None],
                 "alarms": bool(self._chk_alarms.isChecked()),
+                "alarm1_h": int(self._alarm1_h.value()) if hasattr(self, "_alarm1_h") else 3,
+                "alarm2_h": int(self._alarm2_h.value()) if hasattr(self, "_alarm2_h") else 8,
+                "weekdays_only": bool(self._chk_weekdays_only.isChecked()) if hasattr(self, "_chk_weekdays_only") else False,
                 "skip_empty": bool(self._chk_skip_empty.isChecked()),
                 "shuffle": bool(self._chk_shuffle.isChecked()),
                 "utc": bool(self._chk_utc.isChecked()),
@@ -274,6 +308,10 @@ class CalendarExportDialog(QDialog):
         self._shuffle_seed = self._rng.randint(1, 10_000_000)
         self._refresh_preview()
 
+    def _on_alarms_toggled(self, _checked: bool) -> None:
+        self._sync_mode_controls()
+        self._on_prefs_changed()
+
     def _on_source_changed(self) -> None:
         self._sync_mode_controls()
         self._on_prefs_changed()
@@ -287,13 +325,14 @@ class CalendarExportDialog(QDialog):
             self._time_edit,
             self._dur_spin,
             self._chk_alarms,
-            self._alarm1_h,
-            self._alarm2_h,
             self._chk_weekdays_only,
             self._chk_skip_empty,
             self._chk_shuffle,
         ):
             w.setEnabled(is_rot)
+        alarms_on = is_rot and self._chk_alarms.isChecked()
+        self._alarm1_h.setEnabled(alarms_on)
+        self._alarm2_h.setEnabled(alarms_on)
         if hasattr(self, "_hist_row_widget"):
             self._hist_row_widget.setVisible(not is_rot)
         if hasattr(self, "_btn_reroll"):
@@ -312,6 +351,12 @@ class CalendarExportDialog(QDialog):
             types: list[str] = []
             if not hasattr(self, "_chk_ht_start") or self._chk_ht_start.isChecked():
                 types.append("start")
+            if hasattr(self, "_chk_ht_open") and self._chk_ht_open.isChecked():
+                types.append("opening")
+            if hasattr(self, "_chk_ht_heart") and self._chk_ht_heart.isChecked():
+                types.append("heart")
+            if hasattr(self, "_chk_ht_dry") and self._chk_ht_dry.isChecked():
+                types.append("drydown")
             if hasattr(self, "_chk_ht_proj") and self._chk_ht_proj.isChecked():
                 types.append("projection")
             if hasattr(self, "_chk_ht_fade") and self._chk_ht_fade.isChecked():
@@ -325,15 +370,19 @@ class CalendarExportDialog(QDialog):
                 weather_map=self._weather_map,
                 date_from=d_from,
                 date_to=d_to,
-                entry_types=tuple(types) or ("start",),
+                entry_types=tuple(types),
                 perfume_id_filter=int(perf_flt) if isinstance(perf_flt, int) else None,
                 use_utc=use_utc,
             )
         pool = self._owned
+        roles_by_id: dict[int, str] = {}
+        cal_name = "MojePerfumy — Rotacja"
         if mode == "capsule" and cap_id is not None:
             cap = next((c for c in self._capsules if c.id == cap_id), None)
             if cap is not None:
                 pool = [self._by_id[it.perfume_id] for it in cap.items if it.perfume_id in self._by_id]
+                roles_by_id = {int(it.perfume_id): it.role_label for it in cap.items if it.role_label}
+                cal_name = f"MojePerfumy — {cap.name}"
         qd = self._start_date.date()
         qt_t = self._time_edit.time()
         if self._chk_shuffle.isChecked() and self._shuffle_seed is None:
@@ -356,6 +405,8 @@ class CalendarExportDialog(QDialog):
             shuffle_order=self._chk_shuffle.isChecked(),
             use_utc=use_utc,
             rng_seed=self._shuffle_seed if self._chk_shuffle.isChecked() else None,
+            role_labels_by_id=roles_by_id or None,
+            cal_name=cal_name,
         )
 
     def _refresh_preview(self) -> None:

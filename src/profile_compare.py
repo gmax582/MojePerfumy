@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from src.deduplicator import PerfumeMatchIndex, candidate_names_for_perfume
-from src.models import Perfume, UserProfile
+from src.models import Perfume, UserProfile, effective_perfumehub_price_per_100ml
 from src.scent_vectors import cosine_similarity as _vec_cosine_similarity
 from src.scent_vectors import vector_norm
 from src.text_utils import normalize_key
@@ -474,8 +474,8 @@ def format_gift_wishlist_text(other_profile_name: str, gifts: Iterable[GiftIdea]
             has_currency = any(sym in price_txt.casefold() for sym in ("zł", "zl", "pln", "€", "eur", "$", "usd", "£", "gbp"))
             is_num_only = bool(price_txt.replace(",", ".").replace(" ", "").replace(".", "", 1).isdigit())
             meta.append(f"{price_txt} zł" if (is_num_only and not has_currency) else price_txt)
-        elif p.metrics.perfumehub_best_per_100ml:
-            meta.append(f"~{p.metrics.perfumehub_best_per_100ml:.0f} zł/100ml")
+        elif (ph_eff := effective_perfumehub_price_per_100ml(p.metrics)) is not None:
+            meta.append(f"~{ph_eff:.0f} zł/100ml")
         if p.user_rating > 0:
             meta.append(f"ocena {p.user_rating:.1f}/10")
         elif p.metrics.fragrantica_rating:

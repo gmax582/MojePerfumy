@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -24,7 +25,7 @@ from src.collection_auditor import AuditIssue, run_collection_health_audit
 from src.database import PerfumeDatabase
 from src.models import LIST_TYPE_LABELS, Perfume
 from src.name_cleaner import extract_supported_urls_from_text
-from src.ui.widgets import set_plain_text_format
+from src.ui.widgets import set_plain_text_format, show_plain_message
 
 _SEVERITY_LABELS = {"high": "Wysoka", "medium": "Średnia", "low": "Niska"}
 _CATEGORY_LABELS = {
@@ -141,7 +142,7 @@ class HealthAuditorDialog(QDialog):
         btns.addWidget(btn_close)
         root.addLayout(btns)
 
-    def _refresh(self) -> None:
+    def _refresh(self, *, status_msg: str = "") -> None:
         perfumes = [*self._db.list_perfumes("owned"), *self._db.list_perfumes("wishlist"), *self._db.list_perfumes("shop")]
         offers = self._db.list_decant_offers(active_only=True)
         rep = run_collection_health_audit(perfumes, decant_offers=offers)
@@ -154,7 +155,7 @@ class HealthAuditorDialog(QDialog):
         if hasattr(self, "_btn_fix_all"):
             has_safe_fix = any(iss.autofix_kind and iss.autofix_kind != "remove_wishlist_owned_dup" for iss in self._issues)
             self._btn_fix_all.setEnabled(has_safe_fix)
-        self._render_table()
+        self._render_table(status_msg=status_msg)
 
     def _missing_enrich_perfume_ids(self) -> list[int]:
         seen: set[int] = set()
@@ -180,7 +181,21 @@ class HealthAuditorDialog(QDialog):
             self._detail_lbl.setText(f"🔄 Wysłano {len(targets)} pozycji do pobierania danych z sieci.")
             self.accept()
 
-    def _render_table(self) -> None:
+    @staticmethod
+    def _issue_check_key(iss: AuditIssue) -> tuple[str, int | None, str, tuple[int, ...]]:
+        return (iss.autofix_kind, iss.perfume_id, iss.category, iss.related_perfume_ids)
+
+    def _render_table(self, *, status_msg: str = "") -> None:
+        prev_checked: dict[tuple[str, int | None, str, tuple[int, ...]], bool] = getattr(self, "_checked_issue_keys", {})
+        if self._table.rowCount() > 0:
+            for r in range(self._table.rowCount()):
+                it = self._table.item(r, 0)
+                if it is None or not (it.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                    continue
+                old_iss = it.data(Qt.ItemDataRole.UserRole + 1)
+                if isinstance(old_iss, AuditIssue):
+                    prev_checked[self._issue_check_key(old_iss)] = it.checkState() == Qt.CheckState.Checked
+        self._checked_issue_keys = prev_checked
         q = self._flt_search.text().strip().casefold()
         f_sev = str(self._flt_sev.currentData() or "")
         f_cat = str(self._flt_cat.currentData() or "")
@@ -206,12 +221,16 @@ class HealthAuditorDialog(QDialog):
                 it_s.setData(Qt.ItemDataRole.UserRole + 1, iss)
                 if iss.autofix_kind:
                     it_s.setFlags(it_s.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                    # Usuwanie duplikatu z Listy Życzeń wymaga świadomego zaznaczenia użytkownika
-                    default_state = (
-                        Qt.CheckState.Unchecked
-                        if iss.autofix_kind == "remove_wishlist_owned_dup"
-                        else Qt.CheckState.Checked
-                    )
+                    ikey = self._issue_check_key(iss)
+                    if ikey in prev_checked:
+                        default_state = Qt.CheckState.Checked if prev_checked[ikey] else Qt.CheckState.Unchecked
+                    else:
+                        # Usuwanie duplikatu z Listy Życzeń wymaga świadomego zaznaczenia użytkownika
+                        default_state = (
+                            Qt.CheckState.Unchecked
+                            if iss.autofix_kind == "remove_wishlist_owned_dup"
+                            else Qt.CheckState.Checked
+                        )
                     it_s.setCheckState(default_state)
                 self._table.setItem(r, 0, it_s)
                 self._table.setItem(r, 1, QTableWidgetItem(_CATEGORY_LABELS.get(iss.category, iss.category)))
@@ -227,7 +246,7 @@ class HealthAuditorDialog(QDialog):
             self._table.blockSignals(False)
             self._table.setSortingEnabled(was_sort)
         self._update_fix_button_label()
-        self._update_detail_preview()
+        self._update_detail_preview(status_msg=status_msg)
 
     def _set_all_checked(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
@@ -243,19 +262,42 @@ class HealthAuditorDialog(QDialog):
 
     def _update_fix_button_label(self) -> None:
         cnt = 0
+        visible_keys: set[tuple[str, int | None, str, tuple[int, ...]]] = set()
         for r in range(self._table.rowCount()):
             it = self._table.item(r, 0)
-            if it is not None and (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
-                cnt += 1
-        self._btn_fix_sel.setText(f"🔧 Napraw zaznaczone ({cnt})" if cnt else "🔧 Napraw zaznaczone")
+            if it is not None and (it.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                iss_row = it.data(Qt.ItemDataRole.UserRole + 1)
+                if isinstance(iss_row, AuditIssue):
+                    visible_keys.add(self._issue_check_key(iss_row))
+                if it.checkState() == Qt.CheckState.Checked:
+                    cnt += 1
+        prev_checked: dict[tuple[str, int | None, str, tuple[int, ...]], bool] = getattr(self, "_checked_issue_keys", {})
+        all_fixable_keys = {self._issue_check_key(iss) for iss in self._issues if iss.autofix_kind}
+        hidden_checked = sum(
+            1 for k, is_on in prev_checked.items() if is_on and k in all_fixable_keys and k not in visible_keys
+        )
+        if cnt and hidden_checked:
+            self._btn_fix_sel.setText(f"🔧 Napraw zaznaczone ({cnt}, +{hidden_checked} ukrytych)")
+            self._btn_fix_sel.setToolTip(
+                f"Naprawia {cnt} widocznych zaznaczonych pozycji ({hidden_checked} innych zaznaczonych jest ukrytych przez filtr)."
+            )
+        elif cnt:
+            self._btn_fix_sel.setText(f"🔧 Napraw zaznaczone ({cnt})")
+            self._btn_fix_sel.setToolTip("")
+        elif hidden_checked:
+            self._btn_fix_sel.setText(f"🔧 Napraw zaznaczone (0, +{hidden_checked} ukrytych)")
+            self._btn_fix_sel.setToolTip(f"{hidden_checked} zaznaczonych pozycji jest ukrytych przez aktywny filtr.")
+        else:
+            self._btn_fix_sel.setText("🔧 Napraw zaznaczone")
+            self._btn_fix_sel.setToolTip("")
         self._btn_fix_sel.setEnabled(cnt > 0)
 
-    def _update_detail_preview(self) -> None:
+    def _update_detail_preview(self, *, status_msg: str = "") -> None:
         row = self._table.currentRow()
         if hasattr(self, "_btn_jump"):
             self._btn_jump.setEnabled(row >= 0 and self._on_jump is not None)
         if row < 0:
-            self._detail_lbl.setText("Zaznacz wiersz, aby podejrzeć szczegóły.")
+            self._detail_lbl.setText(status_msg or "Zaznacz wiersz, aby podejrzeć szczegóły.")
             return
         it = self._table.item(row, 0)
         iss = it.data(Qt.ItemDataRole.UserRole + 1) if it is not None else None
@@ -343,12 +385,13 @@ class HealthAuditorDialog(QDialog):
                     self._db.delete_perfume(int(p.id))
                     undo_batch.append({"kind": "delete_wl_dup", "snapshots": snaps})
                     changed += 1
+        msg = ""
         if changed:
             self.fixed_any = True
             self._undo_fixes.append(undo_batch)
             self._btn_undo.setEnabled(True)
-            self._detail_lbl.setText(f"✓ Wykonano {changed} napraw (możesz cofnąć).")
-        self._refresh()
+            msg = f"✓ Wykonano {changed} napraw (możesz cofnąć)."
+        self._refresh(status_msg=msg)
 
     def _on_autofix_checked(self) -> None:
         selected: list[AuditIssue] = []
@@ -361,9 +404,21 @@ class HealthAuditorDialog(QDialog):
         self._apply_fixes_for(selected)
 
     def _on_autofix_all(self) -> None:
-        self._apply_fixes_for(
-            [iss for iss in self._issues if iss.autofix_kind and iss.autofix_kind != "remove_wishlist_owned_dup"]
-        )
+        safe_all = [iss for iss in self._issues if iss.autofix_kind and iss.autofix_kind != "remove_wishlist_owned_dup"]
+        if not safe_all:
+            return
+        if self._flt_search.text().strip() or self._flt_sev.currentData() or self._flt_cat.currentData():
+            reply = show_plain_message(
+                self,
+                "Napraw wszystkie bezpieczne problemy",
+                f"Aktywny filtr ukrywa część listy. Naprawić wszystkie {len(safe_all)} bezpieczne problemy w całej kolekcji?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self._apply_fixes_for(safe_all)
 
     def _on_undo_last_fix(self) -> None:
         if not self._undo_fixes:
@@ -397,8 +452,7 @@ class HealthAuditorDialog(QDialog):
                     self._db.restore_deleted_snapshots(snaps)
         self._btn_undo.setEnabled(bool(self._undo_fixes))
         self.fixed_any = bool(self._undo_fixes)
-        self._detail_lbl.setText("↩ Cofnięto ostatnią paczkę napraw.")
-        self._refresh()
+        self._refresh(status_msg="↩ Cofnięto ostatnią paczkę napraw.")
 
     def _on_jump_clicked(self) -> None:
         row = self._table.currentRow()

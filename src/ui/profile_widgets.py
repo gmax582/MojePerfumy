@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -206,7 +207,7 @@ class ProfileTileCard(QFrame):
         self._pressed = False
         self.setProperty("profileTile", True)
         self.setProperty("currentProfile", is_current)
-        self.setMinimumSize(206, 228)
+        self.setMinimumSize(206, 240)
         self.setMaximumWidth(220)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -256,16 +257,21 @@ class ProfileTileCard(QFrame):
         name_lbl = plain_label(profile.name)
         name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         name_lbl.setWordWrap(True)
-        name_lbl.setMaximumWidth(196)
+        name_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         name_font = QFont("Segoe UI")
         name_font.setBold(True)
         name_font.setPixelSize(15)
         name_lbl.setFont(name_font)
-        if " " not in profile.name and name_lbl.fontMetrics().horizontalAdvance(profile.name) > 192:
-            name_lbl.setText(name_lbl.fontMetrics().elidedText(profile.name, Qt.TextElideMode.ElideRight, 192))
+        max_text_w = 176
+        if " " not in profile.name and name_lbl.fontMetrics().horizontalAdvance(profile.name) > max_text_w:
+            name_lbl.setText(name_lbl.fontMetrics().elidedText(profile.name, Qt.TextElideMode.ElideRight, max_text_w))
             name_lbl.setToolTip(plain_tooltip(profile.name))
+        name_rect = name_lbl.fontMetrics().boundingRect(
+            0, 0, max_text_w, 400, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, name_lbl.text()
+        )
+        name_lbl.setMinimumHeight(name_rect.height() + 4)
         name_lbl.setStyleSheet("font-size: 15px; font-weight: 700; background: transparent;")
-        vl.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+        vl.addWidget(name_lbl)
 
         if profile.owned_count == 0 and profile.wishlist_count == 0 and profile.shop_count == 0 and profile.shops_count == 0:
             stats_txt = "Nowa, pusta kolekcja"
@@ -336,7 +342,7 @@ class AddProfileTileCard(QFrame):
         self._pressed = False
         self.setProperty("profileTile", True)
         self.setProperty("addTile", True)
-        self.setMinimumSize(206, 228)
+        self.setMinimumSize(206, 240)
         self.setMaximumWidth(220)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)

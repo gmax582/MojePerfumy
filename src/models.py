@@ -14,6 +14,9 @@ from src.url_utils import css_color_to_hex, is_safe_http_url
 VALID_TIERS: tuple[str, ...] = ("S", "A", "B", "C", "D")
 VALID_LIST_TYPES: tuple[str, ...] = ("owned", "wishlist", "shop")
 ITEM_KINDS: tuple[str, ...] = ("", "Flakon", "Odlewka", "Próbka", "Tester", "Miniatura", "Zestaw")
+SAMPLE_KIND_KEYS: frozenset[str] = frozenset(
+    {"odlewka", "probka", "próbka", "miniatura", "miniaturka", "dekant", "decant", "fiolka", "sample"}
+)
 REMAINING_PCT_PRESETS: tuple[tuple[int, str], ...] = (
     (100, "100% — Pełny"),
     (75, "75%"),
@@ -72,6 +75,21 @@ def validate_shop_notes(notes: str | None) -> str:
         return ""
     cleaned = " ".join(notes.strip().split())
     return cleaned[:MAX_SHOP_NOTES_LEN]
+
+
+def validate_shop_store_url(url: str | None) -> str:
+    """Waliduje opcjonalny adres WWW sklepu/ogłoszenia (akceptuje wyłącznie http/https lub pusty tekst)."""
+    if not isinstance(url, str):
+        return ""
+    cleaned = url.strip()
+    if not cleaned:
+        return ""
+    if any(ord(ch) < 32 for ch in cleaned) or "\x7f" in cleaned:
+        raise ValueError("Adres URL sklepu zawiera niedozwolone znaki kontrolne.")
+    low = cleaned.lower()
+    if not low.startswith(("http://", "https://")):
+        raise ValueError("Adres sklepu musi zaczynać się od http:// lub https://.")
+    return cleaned[:500]
 
 PERFUMEHUB_METRIC_ATTRS: tuple[str, ...] = (
     "perfumehub_price_pln",
@@ -477,6 +495,7 @@ class Shop:
     item_count: int = 0
     shipping_cost_pln: float = 0.0
     free_shipping_threshold_pln: float | None = None
+    store_url: str = ""
 
 
 @dataclass
@@ -993,6 +1012,35 @@ def parse_price_pln(price_text: str) -> float | None:
         return None
 
 
+def parse_bottle_ml_state(volume_text: str, remaining_pct: int | None) -> tuple[float, float] | None:
+    """Zwraca (remaining_ml, capacity_ml), spójnie obsługując zapis ułamkowy typu '30/100ml'."""
+    raw = (volume_text or "").strip()
+    if not raw:
+        return None
+    m_partial = _VOL_PARTIAL_ML_RE.search(raw)
+    if m_partial and "/" in raw:
+        try:
+            left_ml = float(m_partial.group(1).replace(",", "."))
+            cap_ml = parse_volume_ml(raw.split("/", 1)[1]) or left_ml
+        except ValueError:
+            return None
+        if cap_ml <= 0.0:
+            cap_ml = left_ml
+        if left_ml <= 0.0 or cap_ml <= 0.0:
+            return None
+        if remaining_pct is None or int(remaining_pct) >= 100:
+            return round(left_ml, 2), round(cap_ml, 2)
+        pct = max(0, min(100, int(remaining_pct)))
+        if pct == 0:
+            return 0.0, round(cap_ml, 2)
+        return round(cap_ml * (pct / 100.0), 2), round(cap_ml, 2)
+    vol_ml = parse_volume_ml(raw)
+    if vol_ml is None or vol_ml <= 0.0:
+        return None
+    pct = 100 if remaining_pct is None else max(0, min(100, int(remaining_pct)))
+    return round(float(vol_ml) * (pct / 100.0), 2), round(float(vol_ml), 2)
+
+
 def effective_pln_price(perfume: Perfume) -> float | None:
     """Zwraca cenę w PLN z własnego pola `price` (priorytet) lub fallback z PerfumeHub.pl."""
     own = parse_price_pln(perfume.price)
@@ -1003,7 +1051,9 @@ def effective_pln_price(perfume: Perfume) -> float | None:
 
 
 def effective_perfumehub_price_per_100ml(metrics: PerformanceMetrics) -> float | None:
-    """Wspólny przelicznik ceny za 100 ml z danych PerfumeHub.pl (bezpośredni lub fallback price / volume * 100)."""
+    """Wspólny przelicznik ceny za 100 ml z danych PerfumeHub.pl (best / bezpośrednio / fallback price / volume * 100)."""
+    if metrics.perfumehub_best_per_100ml is not None and metrics.perfumehub_best_per_100ml > 0.0:
+        return float(metrics.perfumehub_best_per_100ml)
     if metrics.perfumehub_price_per_100ml is not None and metrics.perfumehub_price_per_100ml > 0.0:
         return float(metrics.perfumehub_price_per_100ml)
     ph_price = metrics.perfumehub_price_pln

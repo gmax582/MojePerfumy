@@ -21,6 +21,7 @@ class AtlasTermDossier:
     label: str
     perfumes: list[Perfume] = field(default_factory=list)
     companions: list[tuple[str, int]] = field(default_factory=list)
+    companion_refs: list[tuple[str, str, int]] = field(default_factory=list)
     avg_score: float | None = None
 
 
@@ -115,14 +116,14 @@ class ScentAtlasIndex:
             if sc is not None:
                 scores.append(float(sc))
         avg_sc = round(sum(scores) / len(scores), 2) if scores else None
-        companions = [
-            (self._labels.get(ck, ck[1]), cnt)
-            for ck, cnt in self._companions[(kind, k)].most_common(12)
-        ]
+        top_comps = self._companions[(kind, k)].most_common(12)
+        companions = [(self._labels.get(ck, ck[1]), cnt) for ck, cnt in top_comps]
+        companion_refs = [(ck[0], self._labels.get(ck, ck[1]), cnt) for ck, cnt in top_comps]
         return AtlasTermDossier(
             kind=kind,
             label=self._labels[(kind, k)],
             perfumes=list(items),
             companions=companions,
+            companion_refs=companion_refs,
             avg_score=avg_sc,
         )

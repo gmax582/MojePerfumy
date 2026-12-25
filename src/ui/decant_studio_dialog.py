@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.collection_filter import normalize_search_text, parse_search_query
 from src.database import PerfumeDatabase
 from src.db_decant_studio_mixin import DecantReservation
 from src.db_transactions_mixin import LedgerTransaction
@@ -35,9 +37,10 @@ from src.decant_studio import (
     OfferAvailability,
     compute_offer_availability,
     format_stragan_listing,
-    render_decant_pricelist_card,
+    render_decant_pricelist_pages,
 )
-from src.models import Perfume, parse_volume_ml
+from src.models import Perfume, effective_offer_price_per_100ml
+from src.ui.saved_views import profile_pref_key, read_profile_pref
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format, show_plain_message
 
@@ -96,8 +99,10 @@ class DecantStudioDialog(QDialog):
         self._palette = palette
         self._avail_items: list[OfferAvailability] = []
         self._avail_by_offer_id: dict[int, OfferAvailability] = {}
+        self._editing_offer_id: int | None = None
         self._editing_res_id: int | None = None
         self._temp_paused_offer_idx: int | None = None
+        self._undo_stack: list[tuple[str, object]] = []
         self._build_ui()
         self._refresh()
         if self._initial_perfume_id is not None:
@@ -141,6 +146,9 @@ class DecantStudioDialog(QDialog):
         self._ppm_spin.setRange(0.1, 200.0)
         self._ppm_spin.setValue(4.0)
         self._ppm_spin.setSuffix(" zł/ml")
+        self._btn_suggest_ppm = QPushButton("↳ Sugeruj zł/ml")
+        self._btn_suggest_ppm.setToolTip("Wylicza stawkę z ostatniego zakupu w Księdze lub ceny PerfumeHub (zaokr. do 0.10 zł)")
+        self._btn_suggest_ppm.clicked.connect(self._on_suggest_ppm)
         self._keep_spin = QDoubleSpinBox()
         self._keep_spin.setRange(0.0, 500.0)
         self._keep_spin.setValue(20.0)
@@ -148,14 +156,19 @@ class DecantStudioDialog(QDialog):
         self._keep_spin.setSuffix(" ml")
         self._chk_active = QCheckBox("Aktywna")
         self._chk_active.setChecked(True)
-        btn_save_off = QPushButton("＋ Dodaj / aktualizuj")
-        btn_save_off.setProperty("variant", "primary")
-        btn_save_off.clicked.connect(self._on_upsert_offer)
+        self._btn_save_offer = QPushButton("＋ Dodaj / aktualizuj")
+        self._btn_save_offer.setProperty("variant", "primary")
+        self._btn_save_offer.clicked.connect(self._on_upsert_offer)
+        self._btn_cancel_offer_edit = QPushButton("Anuluj edycję")
+        self._btn_cancel_offer_edit.clicked.connect(self._reset_offer_form)
+        self._btn_cancel_offer_edit.hide()
         row.addWidget(self._perf_combo, 1)
         row.addWidget(self._ppm_spin)
+        row.addWidget(self._btn_suggest_ppm)
         row.addWidget(self._keep_spin)
         row.addWidget(self._chk_active)
-        row.addWidget(btn_save_off)
+        row.addWidget(self._btn_cancel_offer_edit)
+        row.addWidget(self._btn_save_offer)
         ol.addLayout(row)
 
         self._offer_note_edit = QLineEdit()
@@ -176,22 +189,33 @@ class DecantStudioDialog(QDialog):
         self._offers_tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._offers_tbl.verticalHeader().setVisible(False)
         self._offers_tbl.itemDoubleClicked.connect(lambda _it: self._on_load_offer_to_form())
+        self._offers_tbl.itemSelectionChanged.connect(self._sync_action_buttons)
         self._offers_tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._offers_tbl.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         self._offers_tbl.setSortingEnabled(True)
         ol.addWidget(self._offers_tbl, 1)
+        self._offers_empty_lbl = set_plain_text_format(QLabel(""))
+        self._offers_empty_lbl.setProperty("muted", True)
+        self._offers_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._offers_empty_lbl.hide()
+        ol.addWidget(self._offers_empty_lbl)
 
         off_acts = QHBoxLayout()
-        btn_edit_off = QPushButton("✏️ Edytuj ofertę")
-        btn_edit_off.clicked.connect(self._on_load_offer_to_form)
+        self._btn_edit_offer = QPushButton("✏️ Edytuj ofertę")
+        self._btn_edit_offer.clicked.connect(self._on_load_offer_to_form)
         self._btn_toggle_offer = QPushButton("⏯ Wstrzymaj / Wznów")
         self._btn_toggle_offer.clicked.connect(self._on_toggle_offer_active)
-        btn_del_off = QPushButton("🗑 Usuń wybraną ofertę")
-        btn_del_off.setProperty("variant", "danger")
-        btn_del_off.clicked.connect(self._on_delete_offer)
-        off_acts.addWidget(btn_edit_off)
+        self._btn_del_offer = QPushButton("🗑 Usuń wybraną ofertę")
+        self._btn_del_offer.setProperty("variant", "danger")
+        self._btn_del_offer.clicked.connect(self._on_delete_offer)
+        self._btn_undo_off = QPushButton("↩ Cofnij")
+        self._btn_undo_off.setToolTip("Cofa ostatnie usunięcie oferty lub rezerwacji (Ctrl+Z)")
+        self._btn_undo_off.clicked.connect(self._on_undo)
+        self._btn_undo_off.hide()
+        off_acts.addWidget(self._btn_edit_offer)
         off_acts.addWidget(self._btn_toggle_offer)
-        off_acts.addWidget(btn_del_off)
+        off_acts.addWidget(self._btn_del_offer)
+        off_acts.addWidget(self._btn_undo_off)
         off_acts.addStretch()
         ol.addLayout(off_acts)
         self._tabs.addTab(t_off, "🧴 Oferty rozlewki")
@@ -249,51 +273,62 @@ class DecantStudioDialog(QDialog):
         r_row2.addWidget(self._chk_hide_closed)
         rl.addLayout(r_row2)
 
-        self._res_tbl = QTableWidget(0, 6)
-        self._res_tbl.setHorizontalHeaderLabels(["Kupujący", "Perfum", "ml", "Razem (ze szkłem)", "Status", "Notatka"])
+        self._res_tbl = QTableWidget(0, 8)
+        self._res_tbl.setHorizontalHeaderLabels(["Kupujący", "Perfum", "ml", "Płyn", "Szkło", "Razem", "Status", "Notatka"])
         self._res_tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._res_tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._res_tbl.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._res_tbl.verticalHeader().setVisible(False)
         self._res_tbl.itemDoubleClicked.connect(lambda _it: self._on_edit_reservation())
+        self._res_tbl.itemSelectionChanged.connect(self._sync_action_buttons)
         self._res_tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self._res_tbl.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._res_tbl.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
         self._res_tbl.setSortingEnabled(True)
         rl.addWidget(self._res_tbl, 1)
+        self._res_empty_lbl = set_plain_text_format(QLabel(""))
+        self._res_empty_lbl.setProperty("muted", True)
+        self._res_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._res_empty_lbl.hide()
+        rl.addWidget(self._res_empty_lbl)
 
         r_acts = QHBoxLayout()
         self._chk_book_ledger = QCheckBox("Zaksięguj sprzedaż w Księdze")
         self._chk_book_ledger.setChecked(True)
-        btn_edit_res = QPushButton("✏️ Edytuj")
-        btn_edit_res.clicked.connect(self._on_edit_reservation)
-        btn_paid = QPushButton("💰 Opłacone")
-        btn_paid.setToolTip("Oznacza wszystkie zaznaczone rezerwacje jako Opłacone")
-        btn_paid.clicked.connect(lambda: self._set_res_status("paid"))
-        btn_ship = QPushButton("📦 Wysłane")
-        btn_ship.setToolTip("Oznacza wszystkie zaznaczone rezerwacje jako Wysłane (odejmuje ml i księguje)")
-        btn_ship.clicked.connect(self._on_mark_shipped)
-        btn_buyer_summary = QPushButton("🧾 Podsumowanie PM")
-        btn_buyer_summary.setToolTip("Grupuje aktywne/opłacone rezerwacje wybranego kupującego z kosztem wysyłki i kopiuje wiadomość")
-        btn_buyer_summary.clicked.connect(self._on_copy_buyer_summary)
-        btn_unship = QPushButton("↩ Cofnij wysyłkę")
-        btn_unship.clicked.connect(self._on_revert_shipped)
-        btn_cancel = QPushButton("✕ Anuluj rez.")
-        btn_cancel.clicked.connect(lambda: self._set_res_status("cancelled"))
-        btn_rm_res = QPushButton("🗑 Usuń")
-        btn_rm_res.setProperty("variant", "danger")
-        btn_rm_res.clicked.connect(self._on_delete_reservation)
+        self._btn_edit_res = QPushButton("✏️ Edytuj")
+        self._btn_edit_res.clicked.connect(self._on_edit_reservation)
+        self._btn_paid_res = QPushButton("💰 Opłacone")
+        self._btn_paid_res.setToolTip("Oznacza wszystkie zaznaczone rezerwacje jako Opłacone")
+        self._btn_paid_res.clicked.connect(lambda: self._set_res_status("paid"))
+        self._btn_ship_res = QPushButton("📦 Wysłane")
+        self._btn_ship_res.setToolTip("Oznacza wszystkie zaznaczone rezerwacje jako Wysłane (odejmuje ml i księguje)")
+        self._btn_ship_res.clicked.connect(self._on_mark_shipped)
+        self._btn_buyer_summary = QPushButton("🧾 Podsumowanie PM")
+        self._btn_buyer_summary.setToolTip("Grupuje aktywne/opłacone rezerwacje wybranego kupującego z kosztem wysyłki i kopiuje wiadomość")
+        self._btn_buyer_summary.clicked.connect(self._on_copy_buyer_summary)
+        self._btn_unship_res = QPushButton("↩ Cofnij wysyłkę")
+        self._btn_unship_res.clicked.connect(self._on_revert_shipped)
+        self._btn_cancel_res = QPushButton("✕ Anuluj rez.")
+        self._btn_cancel_res.clicked.connect(lambda: self._set_res_status("cancelled"))
+        self._btn_rm_res = QPushButton("🗑 Usuń")
+        self._btn_rm_res.setProperty("variant", "danger")
+        self._btn_rm_res.clicked.connect(self._on_delete_reservation)
+        self._btn_undo_res = QPushButton("↩ Cofnij")
+        self._btn_undo_res.setToolTip("Cofa ostatnie usunięcie oferty lub rezerwacji (Ctrl+Z)")
+        self._btn_undo_res.clicked.connect(self._on_undo)
+        self._btn_undo_res.hide()
         btn_labels = QPushButton("🏷 Etykiety...")
         btn_labels.setToolTip("Otwórz Generator Etykiet A4 dla rezerwacji")
         btn_labels.setVisible(self._on_open_labels is not None)
         btn_labels.clicked.connect(self._on_open_labels_clicked)
         r_acts.addWidget(self._chk_book_ledger)
-        r_acts.addWidget(btn_edit_res)
-        r_acts.addWidget(btn_paid)
-        r_acts.addWidget(btn_ship)
-        r_acts.addWidget(btn_buyer_summary)
-        r_acts.addWidget(btn_unship)
-        r_acts.addWidget(btn_cancel)
-        r_acts.addWidget(btn_rm_res)
+        r_acts.addWidget(self._btn_edit_res)
+        r_acts.addWidget(self._btn_paid_res)
+        r_acts.addWidget(self._btn_ship_res)
+        r_acts.addWidget(self._btn_buyer_summary)
+        r_acts.addWidget(self._btn_unship_res)
+        r_acts.addWidget(self._btn_cancel_res)
+        r_acts.addWidget(self._btn_rm_res)
+        r_acts.addWidget(self._btn_undo_res)
         r_acts.addWidget(btn_labels)
         rl.addLayout(r_acts)
         self._tabs.addTab(t_res, "📋 Rezerwacje kupujących")
@@ -323,20 +358,32 @@ class DecantStudioDialog(QDialog):
         self._fmt_combo.addItem("Zwykły tekst", "text")
         self._fmt_combo.addItem("BBCode (forum)", "bbcode")
         self._fmt_combo.addItem("CSV", "csv")
-        self._fmt_combo.currentIndexChanged.connect(self._refresh_export_preview)
+        self._fmt_combo.currentIndexChanged.connect(self._on_listing_pref_changed)
+        self._chk_include_glass = QCheckBox("Dolicz koszt szkła")
+        self._chk_include_glass.setChecked(False)
+        self._chk_include_glass.toggled.connect(self._on_listing_pref_changed)
+        self._chk_include_low_ml = QCheckBox("Pokaż resztki (< min ml)")
+        self._chk_include_low_ml.setChecked(True)
+        self._chk_include_low_ml.toggled.connect(self._on_listing_pref_changed)
+        self._listing_skipped_lbl = set_plain_text_format(QLabel(""))
+        self._listing_skipped_lbl.setProperty("muted", True)
         self._btn_copy_listing = QPushButton("📋 Kopiuj ogłoszenie")
         self._btn_copy_listing.clicked.connect(self._on_copy_listing)
         btn_png = QPushButton("🖼️ Zapisz cennik PNG...")
         btn_png.clicked.connect(self._on_save_png)
         erow.addWidget(self._fmt_combo)
+        erow.addWidget(self._chk_include_glass)
+        erow.addWidget(self._chk_include_low_ml)
         erow.addWidget(self._btn_copy_listing)
         erow.addWidget(btn_png)
         erow.addStretch()
+        erow.addWidget(self._listing_skipped_lbl)
         el.addLayout(erow)
         self._listing_preview = QPlainTextEdit()
         self._listing_preview.setReadOnly(True)
         el.addWidget(self._listing_preview, 1)
         self._tabs.addTab(t_exp, "📤 Ogłoszenie i Cennik PNG")
+        self._load_listing_prefs()
 
         root.addWidget(self._tabs, 1)
         b_row = QHBoxLayout()
@@ -347,10 +394,120 @@ class DecantStudioDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         b_row.addWidget(btn_close)
         root.addLayout(b_row)
+        QShortcut(
+            QKeySequence("Ctrl+Z"),
+            self,
+            activated=self._on_undo_shortcut,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
+        )
+
+    def _listing_prefs_key(self) -> str:
+        pid = getattr(self._db, "active_profile_id", None)
+        return profile_pref_key("decant_listing_prefs", pid)
+
+    def _load_listing_prefs(self) -> None:
+        import json  # noqa: PLC0415
+
+        getter = getattr(self._db, "get_setting", None)
+        if getter is None:
+            return
+        pid = getattr(self._db, "active_profile_id", None)
+        raw = read_profile_pref(getter, "decant_listing_prefs", pid, "")
+        loaded = False
+        if raw:
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    loaded = True
+                    for widget, key in (
+                        (self._listing_header_edit, "header"),
+                        (self._listing_ship_edit, "shipping_note"),
+                        (self._listing_sizes_edit, "sizes_ml"),
+                    ):
+                        if isinstance(data.get(key), str):
+                            widget.blockSignals(True)
+                            widget.setText(data[key])
+                            widget.blockSignals(False)
+                    if isinstance(data.get("fmt"), str):
+                        pos = self._fmt_combo.findData(data["fmt"])
+                        if pos >= 0:
+                            self._fmt_combo.blockSignals(True)
+                            self._fmt_combo.setCurrentIndex(pos)
+                            self._fmt_combo.blockSignals(False)
+                    if isinstance(data.get("include_glass"), bool):
+                        self._chk_include_glass.blockSignals(True)
+                        self._chk_include_glass.setChecked(data["include_glass"])
+                        self._chk_include_glass.blockSignals(False)
+                    if isinstance(data.get("include_low_ml"), bool):
+                        self._chk_include_low_ml.blockSignals(True)
+                        self._chk_include_low_ml.setChecked(data["include_low_ml"])
+                        self._chk_include_low_ml.blockSignals(False)
+            except (ValueError, TypeError):
+                pass
+        if not loaded or not self._listing_ship_edit.text().strip():
+            def_ship = read_profile_pref(getter, "decant_default_shipping_pln", pid, "")
+            if def_ship.replace(".", "", 1).isdigit() and float(def_ship) > 0:
+                self._listing_ship_edit.blockSignals(True)
+                self._listing_ship_edit.setText(f"Wysyłka: {float(def_ship):g} zł | Szkło/atomizer: 3–4 zł")
+                self._listing_ship_edit.blockSignals(False)
+
+    def _save_listing_prefs(self) -> None:
+        import json  # noqa: PLC0415
+
+        setter = getattr(self._db, "set_setting", None)
+        if setter is None:
+            return
+        payload = {
+            "header": self._listing_header_edit.text(),
+            "shipping_note": self._listing_ship_edit.text(),
+            "sizes_ml": self._listing_sizes_edit.text(),
+            "fmt": str(self._fmt_combo.currentData() or "markdown"),
+            "include_glass": self._chk_include_glass.isChecked(),
+            "include_low_ml": self._chk_include_low_ml.isChecked(),
+        }
+        setter(self._listing_prefs_key(), json.dumps(payload, ensure_ascii=False))
+
+    def _on_listing_pref_changed(self) -> None:
+        self._save_listing_prefs()
+        self._refresh_export_preview()
+
+    def _on_suggest_ppm(self) -> None:
+        pid = self._perf_combo.currentData()
+        if not isinstance(pid, int):
+            return
+        perf = self._owned_by_id.get(pid)
+        suggested: float | None = None
+        source = ""
+        if hasattr(self._db, "list_transactions"):
+            for tx in self._db.list_transactions(perfume_id=pid, tx_type="buy"):
+                if tx.amount_pln > 0 and tx.volume_ml and tx.volume_ml > 0:
+                    suggested = float(tx.amount_pln) / float(tx.volume_ml)
+                    source = "ostatni zakup w Księdze"
+                    break
+        if suggested is None and perf is not None:
+            p100 = effective_offer_price_per_100ml(perf)
+            if p100 is not None and p100 > 0:
+                suggested = p100 / 100.0
+                source = "PerfumeHub / cena własna"
+        if suggested is not None and suggested > 0:
+            rounded = max(0.1, round(suggested * 10.0) / 10.0)
+            self._ppm_spin.setValue(rounded)
+            self._status_lbl.setText(f"↳ Zasugerowano {rounded:.2f} zł/ml ({source})")
+        else:
+            self._status_lbl.setText("⚠ Brak ceny zakupu w Księdze i ceny PerfumeHub dla tego flakonu.")
 
     def _sync_default_glass_cost(self, vol: float) -> None:
         if self._editing_res_id is None and round(vol) in DEFAULT_GLASS_COSTS:
             self._glass_spin.setValue(DEFAULT_GLASS_COSTS[round(vol)])
+
+    def _reset_offer_form(self) -> None:
+        self._editing_offer_id = None
+        self._ppm_spin.setValue(4.0)
+        self._keep_spin.setValue(20.0)
+        self._chk_active.setChecked(True)
+        self._offer_note_edit.clear()
+        self._btn_save_offer.setText("＋ Dodaj / aktualizuj")
+        self._btn_cancel_offer_edit.hide()
 
     def _on_upsert_offer(self) -> None:
         pid = self._perf_combo.currentData()
@@ -367,7 +524,7 @@ class DecantStudioDialog(QDialog):
             active=self._chk_active.isChecked(),
             note=self._offer_note_edit.text().strip(),
         )
-        self._offer_note_edit.clear()
+        self._reset_offer_form()
         self._status_lbl.setText("✓ Zapisano ofertę rozlewki")
         self._refresh()
 
@@ -380,6 +537,7 @@ class DecantStudioDialog(QDialog):
         av = self._avail_by_offer_id.get(int(oid)) if isinstance(oid, int) else None
         if av is None:
             return
+        self._editing_offer_id = int(av.offer.id) if av.offer.id is not None else None
         idx = self._perf_combo.findData(int(av.offer.perfume_id))
         if idx >= 0:
             self._perf_combo.setCurrentIndex(idx)
@@ -387,7 +545,9 @@ class DecantStudioDialog(QDialog):
         self._keep_spin.setValue(float(av.offer.keep_ml))
         self._chk_active.setChecked(bool(av.offer.active))
         self._offer_note_edit.setText(av.offer.note)
-        self._status_lbl.setText(f"Edycja oferty: {av.perfume.display_title}")
+        self._btn_save_offer.setText("💾 Zapisz ofertę")
+        self._btn_cancel_offer_edit.show()
+        self._status_lbl.setText(f"✎ Edytujesz ofertę: {av.perfume.display_title}")
 
     def _on_delete_offer(self, *, confirm: bool = True) -> None:
         row = self._offers_tbl.currentRow()
@@ -419,6 +579,10 @@ class DecantStudioDialog(QDialog):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
+        av_backup = self._avail_by_offer_id.get(oid)
+        if av_backup is not None:
+            self._undo_stack.append(("offer", (av_backup.offer, list(linked_res))))
+            self._sync_undo_buttons()
         for sres in shipped_res:
             self._revert_shipped_effects(sres, target_status="cancelled")
         if self._editing_res_id is not None:
@@ -426,6 +590,64 @@ class DecantStudioDialog(QDialog):
             if editing_res is None or editing_res.offer_id == oid:
                 self._reset_res_form()
         self._db.delete_decant_offer(oid)
+        self._refresh()
+
+    def _sync_undo_buttons(self) -> None:
+        has_u = bool(self._undo_stack)
+        txt = f"↩ Cofnij ({len(self._undo_stack)})" if len(self._undo_stack) > 1 else "↩ Cofnij"
+        for b in (getattr(self, "_btn_undo_off", None), getattr(self, "_btn_undo_res", None)):
+            if b is not None:
+                b.setText(txt)
+                b.setVisible(has_u)
+
+    def _on_undo_shortcut(self) -> None:
+        if isinstance(self.focusWidget(), (QLineEdit, QDoubleSpinBox, QPlainTextEdit)):
+            return
+        self._on_undo()
+
+    def _on_undo(self) -> None:
+        if not self._undo_stack:
+            return
+        kind, payload = self._undo_stack.pop()
+        if kind == "offer" and isinstance(payload, tuple):
+            off, res_list = payload
+            restored = self._db.upsert_decant_offer(
+                int(off.perfume_id),
+                price_per_ml=float(off.price_per_ml),
+                keep_ml=float(off.keep_ml),
+                active=bool(off.active),
+                note=str(off.note or ""),
+            )
+            if restored.id is not None:
+                for rr in reversed(res_list):
+                    self._db.add_decant_reservation(
+                        int(restored.id),
+                        rr.buyer_name,
+                        float(rr.volume_ml),
+                        glass_cost_pln=float(rr.glass_cost_pln),
+                        total_pln=float(rr.total_pln),
+                        status="paid" if rr.status == "shipped" else rr.status,
+                        note=rr.note,
+                    )
+            self._status_lbl.setText(f"↩ Przywrócono ofertę ({len(res_list)} rezerwacji)")
+        elif kind == "res" and isinstance(payload, list):
+            restored_cnt = 0
+            for rr in payload:
+                try:
+                    self._db.add_decant_reservation(
+                        int(rr.offer_id),
+                        rr.buyer_name,
+                        float(rr.volume_ml),
+                        glass_cost_pln=float(rr.glass_cost_pln),
+                        total_pln=float(rr.total_pln),
+                        status="paid" if rr.status == "shipped" else rr.status,
+                        note=rr.note,
+                    )
+                    restored_cnt += 1
+                except ValueError:
+                    pass
+            self._status_lbl.setText(f"↩ Przywrócono {restored_cnt} rezerwacji")
+        self._sync_undo_buttons()
         self._refresh()
 
     def _on_toggle_offer_active(self) -> None:
@@ -451,7 +673,10 @@ class DecantStudioDialog(QDialog):
 
     def _on_open_labels_clicked(self) -> None:
         if self._on_open_labels is not None:
-            self._on_open_labels()
+            try:
+                self._on_open_labels(start_from_reservations=True)  # type: ignore[call-arg]
+            except TypeError:
+                self._on_open_labels()
 
     def _clear_temp_paused_offer(self) -> None:
         if self._temp_paused_offer_idx is not None and 0 <= self._temp_paused_offer_idx < self._res_offer_combo.count():
@@ -505,12 +730,20 @@ class DecantStudioDialog(QDialog):
                     if reply != QMessageBox.StandardButton.Yes:
                         self._status_lbl.setText(f"Anulowano edycję: dostępne tylko {eff_avail:g} ml.")
                         return
+            preserve_total = (
+                existing is not None
+                and existing.status == "shipped"
+                and int(existing.offer_id) == oid
+                and abs(float(existing.volume_ml) - vol) < 1e-6
+                and abs(float(existing.glass_cost_pln) - glass) < 1e-6
+            )
             res = self._db.update_decant_reservation(
                 self._editing_res_id,
                 offer_id=oid,
                 buyer_name=buyer,
                 volume_ml=vol,
                 glass_cost_pln=glass,
+                total_pln=float(existing.total_pln) if preserve_total and existing is not None else None,
                 note=note,
             )
             if res is not None and existing is not None and existing.status == "shipped":
@@ -529,9 +762,17 @@ class DecantStudioDialog(QDialog):
                 linked_txs = self._db.find_transactions_by_note_token(f"[rez#{self._editing_res_id}]", tx_type="sell")
                 if linked_txs and new_off is not None:
                     p_new = self._owned_by_id.get(new_off.perfume_id)
+                    tag_token = f"[rez#{self._editing_res_id}]"
                     for ltx in linked_txs:
                         if ltx.id is None:
                             continue
+                        old_tn = (ltx.tracking_note or "").strip()
+                        if tag_token in old_tn and f"Rozlewka dla: {res.buyer_name}" in old_tn:
+                            new_tn = old_tn
+                        elif old_tn and tag_token in old_tn:
+                            new_tn = f"{old_tn} · {res.buyer_name}"
+                        else:
+                            new_tn = f"Rozlewka dla: {res.buyer_name} {tag_token}"
                         self._db.update_transaction(
                             int(ltx.id),
                             LedgerTransaction(
@@ -544,7 +785,7 @@ class DecantStudioDialog(QDialog):
                                 volume_ml=float(res.volume_ml),
                                 tx_date=ltx.tx_date,
                                 batch_code=ltx.batch_code,
-                                tracking_note=f"Rozlewka dla: {res.buyer_name} [rez#{self._editing_res_id}]",
+                                tracking_note=new_tn,
                             ),
                         )
             if res is not None:
@@ -667,18 +908,32 @@ class DecantStudioDialog(QDialog):
             self._status_lbl.setText(f"✓ Zmieniono status dla {changed} rezerwacji → {_RES_STATUS_LABELS.get(status, status)}")
         self._refresh()
 
-    def _adjust_bottle_ml(self, perfume_id: int, delta_ml: float) -> None:
+    def _adjust_bottle_ml(self, perfume_id: int, delta_ml: float) -> str:
         if perfume_id not in self._owned_by_id:
-            return
+            return ""
+        from src.models import parse_bottle_ml_state  # noqa: PLC0415
+
         p = self._owned_by_id[perfume_id]
-        full_vol = parse_volume_ml(p.volume) or 0.0
-        if full_vol > 0:
-            cur_pct = 100 if p.remaining_pct is None else int(p.remaining_pct)
-            cur_ml = full_vol * (cur_pct / 100.0)
-            new_pct = max(0, min(100, round(((cur_ml + delta_ml) / full_vol) * 100.0)))
+        ml_state = parse_bottle_ml_state(p.volume, p.remaining_pct)
+        if ml_state is None or ml_state[1] <= 0:
+            return f"⚠ brak pojemności dla „{p.display_title}” — nie odjęto ml"
+        cur_ml, cap_ml = ml_state
+        pid_prof = getattr(self._db, "active_profile_id", None)
+        acc_key = f"decant_ml_acc_p{int(pid_prof)}_{perfume_id}" if pid_prof is not None else f"decant_ml_acc_{perfume_id}"
+        try:
+            acc = float(self._db.get_setting(acc_key, "0") or 0.0)
+        except ValueError:
+            acc = 0.0
+        target_ml = max(0.0, min(cap_ml, cur_ml + delta_ml + acc))
+        exact_pct = (target_ml / cap_ml) * 100.0
+        new_pct = max(0, min(100, round(exact_pct)))
+        rem_ml = target_ml - (new_pct / 100.0) * cap_ml
+        self._db.set_setting(acc_key, f"{rem_ml:.4f}")
+        if new_pct != p.remaining_pct:
             p.remaining_pct = new_pct
             if self._on_rem_changed is not None:
                 self._on_rem_changed(perfume_id, new_pct)
+        return ""
 
     def _on_mark_shipped(self) -> None:
         rids = self._selected_res_ids()
@@ -687,15 +942,22 @@ class DecantStudioDialog(QDialog):
         all_res = {int(r.id): r for r in self._db.list_decant_reservations() if r.id is not None}
         offers_by_id = {int(o.id): o for o in self._db.list_decant_offers() if o.id is not None}
         shipped_cnt = 0
+        skipped_cancelled = 0
         total_ml = 0.0
+        warnings: list[str] = []
         for rid in rids:
             res = all_res.get(rid)
             if res is None or res.status == "shipped":
                 continue
+            if res.status == "cancelled":
+                skipped_cancelled += 1
+                continue
             self._db.update_decant_reservation_status(rid, "shipped")
             offer = offers_by_id.get(int(res.offer_id))
             if offer is not None:
-                self._adjust_bottle_ml(offer.perfume_id, -float(res.volume_ml))
+                warn_ml = self._adjust_bottle_ml(offer.perfume_id, -float(res.volume_ml))
+                if warn_ml:
+                    warnings.append(warn_ml)
                 if self._chk_book_ledger.isChecked():
                     p = self._owned_by_id.get(offer.perfume_id)
                     self._db.add_transaction(
@@ -711,8 +973,14 @@ class DecantStudioDialog(QDialog):
                     )
             shipped_cnt += 1
             total_ml += float(res.volume_ml)
+        parts: list[str] = []
         if shipped_cnt:
-            self._status_lbl.setText(f"✓ Wysłano {shipped_cnt} odlewek (łącznie {total_ml:g} ml)")
+            parts.append(f"✓ Wysłano {shipped_cnt} odlewek (łącznie {total_ml:g} ml)")
+        if skipped_cancelled:
+            parts.append(f"pominięto anulowane: {skipped_cancelled}")
+        parts.extend(warnings)
+        if parts:
+            self._status_lbl.setText(" · ".join(parts))
         self._refresh()
 
     def _on_copy_buyer_summary(self) -> None:
@@ -731,7 +999,9 @@ class DecantStudioDialog(QDialog):
         if not buyer_rows:
             self._status_lbl.setText(f"Brak aktywnych/opłaconych rezerwacji dla {sel.buyer_name}.")
             return
-        saved_ship = self._db.get_setting("decant_default_shipping_pln", "17.0").strip()
+        pid_prof = getattr(self._db, "active_profile_id", None)
+        ship_key = profile_pref_key("decant_default_shipping_pln", pid_prof)
+        saved_ship = read_profile_pref(self._db.get_setting, "decant_default_shipping_pln", pid_prof, "17.0").strip()
         try:
             def_ship = float(saved_ship.replace(",", "."))
         except ValueError:
@@ -747,7 +1017,7 @@ class DecantStudioDialog(QDialog):
         )
         if not ok:
             return
-        self._db.set_setting("decant_default_shipping_pln", f"{ship_pln:.2f}")
+        self._db.set_setting(ship_key, f"{ship_pln:.2f}")
         offers_by_id = {int(o.id): o for o in self._db.list_decant_offers() if o.id is not None}
         lines = [f"Cześć {sel.buyer_name}! Podsumowanie Twojej rozlewki:"]
         subtotal = 0.0
@@ -784,7 +1054,7 @@ class DecantStudioDialog(QDialog):
             f"↩ Zmieniono status na „{status_lbl}” ({res.buyer_name}), przywrócono {res.volume_ml:g} ml{tx_part}"
         )
 
-    def _on_revert_shipped(self) -> None:
+    def _on_revert_shipped(self, *, confirm: bool = True) -> None:
         rids = self._selected_res_ids()
         if not rids:
             return
@@ -792,6 +1062,18 @@ class DecantStudioDialog(QDialog):
         targets = [all_res[rid] for rid in rids if rid in all_res and all_res[rid].status == "shipped"]
         if not targets:
             return
+        if confirm:
+            total_ml = sum(float(r.volume_ml) for r in targets)
+            reply = show_plain_message(
+                self,
+                "Cofnij wysyłkę",
+                f"Cofnąć status „Wysłane” dla {len(targets)} rezerwacji (przywróci {total_ml:g} ml do flakonów i usunie wpisy [rez#...] z Księgi)?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         reverted = 0
         for res in targets:
             self._revert_shipped_effects(res, target_status="paid")
@@ -837,6 +1119,10 @@ class DecantStudioDialog(QDialog):
             if reply != QMessageBox.StandardButton.Yes:
                 return
         offers_by_id = {int(o.id): o for o in self._db.list_decant_offers() if o.id is not None}
+        deleted_backup = [r for r in targets if r.id is not None]
+        if deleted_backup:
+            self._undo_stack.append(("res", deleted_backup))
+            self._sync_undo_buttons()
         for res in targets:
             if res.id is None:
                 continue
@@ -850,7 +1136,30 @@ class DecantStudioDialog(QDialog):
                 self._reset_res_form()
         self._refresh()
 
+    def _sync_action_buttons(self) -> None:
+        has_off_sel = self._offers_tbl.currentRow() >= 0 and self._offers_tbl.rowCount() > 0
+        for b in (getattr(self, "_btn_edit_offer", None), getattr(self, "_btn_toggle_offer", None), getattr(self, "_btn_del_offer", None)):
+            if b is not None:
+                b.setEnabled(has_off_sel)
+        rids = self._selected_res_ids()
+        has_res_sel = bool(rids)
+        for b in (
+            getattr(self, "_btn_edit_res", None),
+            getattr(self, "_btn_paid_res", None),
+            getattr(self, "_btn_ship_res", None),
+            getattr(self, "_btn_buyer_summary", None),
+            getattr(self, "_btn_unship_res", None),
+            getattr(self, "_btn_cancel_res", None),
+            getattr(self, "_btn_rm_res", None),
+        ):
+            if b is not None:
+                b.setEnabled(has_res_sel)
+
     def _refresh(self) -> None:
+        prev_offer_id = None
+        if self._offers_tbl.currentRow() >= 0 and (it0 := self._offers_tbl.item(self._offers_tbl.currentRow(), 0)) is not None:
+            prev_offer_id = it0.data(Qt.ItemDataRole.UserRole)
+        prev_res_ids = set(self._selected_res_ids())
         offers = self._db.list_decant_offers()
         reservations = self._db.list_decant_reservations()
         self._avail_items = []
@@ -883,11 +1192,17 @@ class DecantStudioDialog(QDialog):
             if p_idx >= 0:
                 self._res_offer_combo.setCurrentIndex(p_idx)
 
-        off_q = self._offers_search.text().strip().casefold() if hasattr(self, "_offers_search") else ""
+        raw_off_q = self._offers_search.text().strip() if hasattr(self, "_offers_search") else ""
+        o_inc, o_exc = parse_search_query(raw_off_q) if raw_off_q else ([], [])
         shown_offers = [
             av
             for av in self._avail_items
-            if not off_q or off_q in f"{av.perfume.display_title} {av.offer.note}".casefold()
+            if (not o_inc and not o_exc)
+            or (
+                (hay := normalize_search_text(f"{av.perfume.display_title} {av.offer.note}")) is not None
+                and all(t in hay for t in o_inc)
+                and not any(t in hay for t in o_exc)
+            )
         ]
         prev_off_sort = self._offers_tbl.isSortingEnabled()
         self._offers_tbl.setSortingEnabled(False)
@@ -906,8 +1221,24 @@ class DecantStudioDialog(QDialog):
                 self._offers_tbl.setItem(r, 5, QTableWidgetItem(extra))
         finally:
             self._offers_tbl.setSortingEnabled(prev_off_sort)
+        if prev_offer_id is not None:
+            for r in range(self._offers_tbl.rowCount()):
+                if (it_p := self._offers_tbl.item(r, 0)) is not None and it_p.data(Qt.ItemDataRole.UserRole) == prev_offer_id:
+                    self._offers_tbl.selectRow(r)
+                    break
+        if hasattr(self, "_offers_empty_lbl"):
+            if not shown_offers:
+                self._offers_empty_lbl.setText(
+                    "Brak ofert rozlewek — dodaj pierwszą powyżej."
+                    if not self._avail_items
+                    else "Brak ofert pasujących do wyszukiwania."
+                )
+                self._offers_empty_lbl.show()
+            else:
+                self._offers_empty_lbl.hide()
 
-        q = self._res_search.text().strip().casefold()
+        raw_q = self._res_search.text().strip()
+        r_inc, r_exc = parse_search_query(raw_q) if raw_q else ([], [])
         hide_closed = self._chk_hide_closed.isChecked()
         st_flt = str(self._res_status_flt.currentData() or "all") if hasattr(self, "_res_status_flt") else "all"
         shown_res = []
@@ -919,9 +1250,13 @@ class DecantStudioDialog(QDialog):
             if st_flt in _RES_STATUS_LABELS and res.status != st_flt:
                 continue
             p_name = offer_names.get(res.offer_id, f"#{res.offer_id}")
-            if q and q not in f"{res.buyer_name} {p_name} {res.note}".casefold():
-                continue
+            if r_inc or r_exc:
+                hay = normalize_search_text(f"{res.buyer_name} {p_name} {res.note}")
+                if any(t not in hay for t in r_inc) or any(t in hay for t in r_exc):
+                    continue
             shown_res.append(res)
+        if hide_closed and st_flt in ("shipped", "cancelled"):
+            self._status_lbl.setText("ℹ Pole „Ukryj wysłane i anulowane” wyklucza aktualnie wybrany filtr statusu.")
         total_pln = sum(float(r.total_pln) for r in shown_res if r.status != "cancelled")
         self._tabs.setTabText(1, f"📋 Rezerwacje ({len(shown_res)} · {total_pln:.0f} zł)" if shown_res else "📋 Rezerwacje kupujących")
 
@@ -934,24 +1269,53 @@ class DecantStudioDialog(QDialog):
                 if res.id is not None:
                     it_b.setData(Qt.ItemDataRole.UserRole, int(res.id))
                 it_b.setData(Qt.ItemDataRole.UserRole + 1, res)
+                glass_v = float(res.glass_cost_pln or 0.0)
+                liquid_v = max(0.0, float(res.total_pln) - glass_v)
                 self._res_tbl.setItem(r, 0, it_b)
                 self._res_tbl.setItem(r, 1, QTableWidgetItem(offer_names.get(res.offer_id, f"#{res.offer_id}")))
                 self._res_tbl.setItem(r, 2, _NumericSortItem(f"{res.volume_ml:g} ml", float(res.volume_ml)))
-                self._res_tbl.setItem(r, 3, _NumericSortItem(f"{res.total_pln:.2f} zł", float(res.total_pln)))
-                self._res_tbl.setItem(r, 4, QTableWidgetItem(_RES_STATUS_LABELS.get(res.status, res.status)))
-                self._res_tbl.setItem(r, 5, QTableWidgetItem(res.note or "—"))
+                self._res_tbl.setItem(r, 3, _NumericSortItem(f"{liquid_v:.2f} zł", liquid_v))
+                self._res_tbl.setItem(r, 4, _NumericSortItem(f"{glass_v:.2f} zł", glass_v))
+                self._res_tbl.setItem(r, 5, _NumericSortItem(f"{res.total_pln:.2f} zł", float(res.total_pln)))
+                self._res_tbl.setItem(r, 6, QTableWidgetItem(_RES_STATUS_LABELS.get(res.status, res.status)))
+                self._res_tbl.setItem(r, 7, QTableWidgetItem(res.note or "—"))
         finally:
             self._res_tbl.setSortingEnabled(prev_res_sort)
+        if prev_res_ids:
+            from PySide6.QtCore import QItemSelectionModel  # noqa: PLC0415
 
+            sm = self._res_tbl.selectionModel()
+            mdl = self._res_tbl.model()
+            if sm is not None and mdl is not None:
+                for r in range(self._res_tbl.rowCount()):
+                    if (it_r := self._res_tbl.item(r, 0)) is not None and it_r.data(Qt.ItemDataRole.UserRole) in prev_res_ids:
+                        sm.select(mdl.index(r, 0), QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        if hasattr(self, "_res_empty_lbl"):
+            if not shown_res:
+                self._res_empty_lbl.setText(
+                    "Brak rezerwacji — dodaj pierwszą powyżej."
+                    if not reservations
+                    else "Brak rezerwacji pasujących do aktywnych filtrów."
+                )
+                self._res_empty_lbl.show()
+            else:
+                self._res_empty_lbl.hide()
+        self._sync_action_buttons()
         self._refresh_export_preview()
 
-    def _parsed_listing_sizes(self) -> tuple[int, ...]:
+    def _parsed_listing_sizes(self) -> tuple[float, ...]:
         raw = self._listing_sizes_edit.text() if hasattr(self, "_listing_sizes_edit") else "5, 10"
-        vals: list[int] = []
+        vals: list[float] = []
         for tok in raw.replace(";", ",").split(","):
-            tok = tok.strip().lower().replace("ml", "").strip()
-            if tok.isdigit() and int(tok) > 0:
-                vals.append(int(tok))
+            tok_c = tok.strip().lower().replace("ml", "").replace(",", ".").strip()
+            if not tok_c:
+                continue
+            try:
+                v = float(tok_c)
+            except ValueError:
+                continue
+            if v > 0:
+                vals.append(int(v) if v.is_integer() else round(v, 1))
         return tuple(dict.fromkeys(vals)) or (5, 10)
 
     def _refresh_export_preview(self) -> None:
@@ -959,11 +1323,28 @@ class DecantStudioDialog(QDialog):
         hdr = self._listing_header_edit.text().strip() if hasattr(self, "_listing_header_edit") else "Rozlewka / Stragan — dostępne dekanty"
         ship = self._listing_ship_edit.text().strip() if hasattr(self, "_listing_ship_edit") else "Wysyłka: InPost 17 zł | Szkło/atomizer: 3–4 zł"
         sizes = self._parsed_listing_sizes()
+        inc_glass = self._chk_include_glass.isChecked() if hasattr(self, "_chk_include_glass") else False
+        inc_low = self._chk_include_low_ml.isChecked() if hasattr(self, "_chk_include_low_ml") else True
+        min_sz = min(sizes)
+        active_all = [it for it in self._avail_items if it.offer.active]
+        shown = [it for it in active_all if (it.available_ml > 0 if inc_low else it.available_ml >= min_sz)]
+        skipped = max(0, len(active_all) - len(shown))
+        if hasattr(self, "_listing_skipped_lbl"):
+            self._listing_skipped_lbl.setText(f"Pominięto ofert: {skipped}" if skipped else "")
         self._listing_preview.setPlainText(
-            format_stragan_listing(self._avail_items, fmt=fmt, header=hdr, shipping_note=ship, sizes_ml=sizes)
+            format_stragan_listing(
+                self._avail_items,
+                fmt=fmt,
+                header=hdr,
+                shipping_note=ship,
+                sizes_ml=sizes,
+                include_glass=inc_glass,
+                include_low_ml=inc_low,
+            )
         )
 
     def _on_copy_listing(self) -> None:
+        self._save_listing_prefs()
         txt = self._listing_preview.toPlainText().strip()
         if txt:
             copy_text_with_button_feedback(
@@ -974,6 +1355,7 @@ class DecantStudioDialog(QDialog):
             )
 
     def _on_save_png(self) -> None:
+        self._save_listing_prefs()
         path, _ = QFileDialog.getSaveFileName(self, "Zapisz cennik rozlewek PNG", "cennik_rozlewek.png", "PNG (*.png)")
         if not path:
             return
@@ -981,14 +1363,43 @@ class DecantStudioDialog(QDialog):
         if out_path.suffix.lower() != ".png":
             out_path = out_path.with_suffix(".png")
         hdr = self._listing_header_edit.text().strip() if hasattr(self, "_listing_header_edit") else "Cennik Rozlewek"
-        sizes_txt = " / ".join(str(s) for s in self._parsed_listing_sizes())
-        img = render_decant_pricelist_card(
+        sizes = self._parsed_listing_sizes()
+        sizes_txt = " / ".join(str(s) for s in sizes)
+        pages = render_decant_pricelist_pages(
             self._avail_items,
             title=hdr or "Cennik Rozlewek",
             subtitle=f"Dostępne pojemności: {sizes_txt} ml",
+            sizes_ml=sizes,
+            include_glass=self._chk_include_glass.isChecked() if hasattr(self, "_chk_include_glass") else False,
+            include_low_ml=self._chk_include_low_ml.isChecked() if hasattr(self, "_chk_include_low_ml") else True,
             palette=self._palette,
         )
-        if img.save(str(out_path), "PNG"):
-            self._status_lbl.setText(f"✓ Zapisano cennik PNG do {out_path.name}")
+        existing_targets = [
+            (out_path if len(pages) == 1 else out_path.with_name(f"{out_path.stem}_s{idx}{out_path.suffix}"))
+            for idx in range(1, len(pages) + 1)
+        ]
+        existing_extra = [t for t in existing_targets[1:] if t.exists()]
+        if existing_extra:
+            names = ", ".join(t.name for t in existing_extra[:4])
+            reply = show_plain_message(
+                self,
+                "Nadpisać dodatkowe strony PNG?",
+                f"Następujące pliki stron już istnieją:\n{names}\n\nCzy je nadpisać?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        saved_paths: list[Path] = []
+        for target, img in zip(existing_targets, pages, strict=False):
+            if img.save(str(target), "PNG"):
+                saved_paths.append(target)
+        if saved_paths:
+            self._status_lbl.setText(
+                f"✓ Zapisano {len(saved_paths)} str. cennika PNG ({saved_paths[0].name})"
+                if len(saved_paths) > 1
+                else f"✓ Zapisano cennik PNG do {saved_paths[0].name}"
+            )
         else:
             self._status_lbl.setText(f"⚠ Nie udało się zapisać do {out_path.name}")

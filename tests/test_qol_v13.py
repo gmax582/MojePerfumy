@@ -220,7 +220,7 @@ def test_qol13_4_decant_studio_edit_active_ledger_and_pricelist() -> None:
         txs = db.list_transactions(tx_type="sell")
         assert len(txs) == 1 and txs[0].amount_pln == pytest.approx(res.total_pln)
         dlg._res_tbl.selectRow(0)
-        dlg._on_revert_shipped()
+        dlg._on_revert_shipped(confirm=False)
         assert p.remaining_pct == 100
         assert db.list_decant_reservations()[0].status == "paid"
     finally:
@@ -289,7 +289,7 @@ def test_qol13_6_batch_tracker_edit_dates_and_log_history() -> None:
         assert dlg._logs_tbl.rowCount() == 1
         assert dlg._log_lon_spin.value() == 0.0
         dlg._logs_tbl.selectRow(0)
-        dlg._on_delete_log()
+        dlg._on_delete_log(confirm=False)
         assert dlg._logs_tbl.rowCount() == 0
         dlg._on_delete(confirm=False)
         assert len(db.list_batch_records()) == 0

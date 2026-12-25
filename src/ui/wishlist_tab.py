@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -32,22 +33,34 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.collection_filter import filter_perfumes
+from src.collection_filter import filter_perfumes, normalize_search_text, parse_search_query
 from src.deduplicator import DeduplicationReport, PerfumeMatchIndex, deduplicate_store_list
 from src.enrichment import open_external_url
 from src.exporter import save_export
-from src.models import ITEM_KINDS, VALID_TIERS, CleanedPerfumeEntry, Perfume, Shop, UserProfile
+from src.models import (
+    ITEM_KINDS,
+    VALID_TIERS,
+    CleanedPerfumeEntry,
+    Perfume,
+    Shop,
+    UserProfile,
+    effective_offer_price_per_100ml,
+    effective_pln_price,
+)
 from src.name_cleaner import clean_perfume_line
+from src.pricing import is_perfumehub_deal
 from src.ui.batch_action_bar import BatchActionBar
 from src.ui.detail_panel import PerfumeDetailPanel
 from src.ui.filter_options import (
     GENDER_FILTER_OPTIONS,
     SEASON_FILTER_OPTIONS,
     TIME_OF_DAY_FILTER_OPTIONS,
+    format_perfumes_for_clipboard,
     populate_combo_options,
     sort_perfumes_by_key,
     sync_dynamic_combo_items,
 )
+from src.ui.saved_views import format_saved_view_tooltip, move_saved_view
 from src.ui.shop_dialogs import SaveToShopTargetDialog
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import (
@@ -55,6 +68,7 @@ from src.ui.widgets import (
     FlowLayout,
     build_fetch_menu,
     clear_layout_widgets,
+    copy_text_with_button_feedback,
     escape_qt_mnemonic,
     plain_tooltip,
     set_plain_text_format,
@@ -109,6 +123,7 @@ class WishlistAndDedupeTab(QWidget):
         get_match_index_cb: Callable[[str], PerfumeMatchIndex] | None = None,
         get_shops_cb: Callable[[], list[Shop]] | None = None,
         get_active_shop_id_cb: Callable[[], int | None] | None = None,
+        get_all_shop_cb: Callable[[], list[Perfume]] | None = None,
         haystack_cache: dict[int, str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -118,13 +133,20 @@ class WishlistAndDedupeTab(QWidget):
         self._get_match_index = get_match_index_cb
         self._get_shops = get_shops_cb
         self._get_active_shop_id = get_active_shop_id_cb
+        self._get_all_shop = get_all_shop_cb
         self._haystack_cache: dict[int, str] = haystack_cache if haystack_cache is not None else {}
         self._palette = palette
         self._report = DeduplicationReport()
+        self._dedupe_undo_stack: list[tuple[str, DeduplicationReport, set[str]]] = []
+        self._dedupe_has_manual_edits = False
+        self._dedupe_added_keys: set[str] = set()
+        self._dedupe_syncing_controls = False
         self._all_wishlist: list[Perfume] = []
         self._wl_saved_views: list[dict[str, str]] = []
         self._wl_chip_entries: list[tuple[QPushButton, dict[str, str]]] = []
         self._updating_kept_table = False
+        self._taste_scores_cache_key: tuple[int, ...] | None = None
+        self._taste_scores_cache: dict[int, float] = {}
 
         self._wl_search_timer = QTimer(self)
         self._wl_search_timer.setSingleShot(True)
@@ -218,12 +240,16 @@ class WishlistAndDedupeTab(QWidget):
         mode_row.addWidget(self._mode_combo, 1)
         lf.addLayout(mode_row)
 
+        self._chk_rm_owned = QCheckBox("Usuwaj duplikaty z mojej Kolekcji")
+        self._chk_rm_owned.setChecked(True)
+        self._chk_rm_owned.toggled.connect(self._rerun_dedupe_if_has_input)
         self._chk_rm_wishlist = QCheckBox("Usuń też perfumy już zapisane na mojej Liście Życzeń")
         self._chk_rm_wishlist.setChecked(True)
         self._chk_rm_wishlist.toggled.connect(self._rerun_dedupe_if_has_input)
         self._chk_rm_internal = QCheckBox("Usuń powtórzenia wewnątrz samej listy sklepowej (np. 2ml i 100ml)")
         self._chk_rm_internal.setChecked(True)
         self._chk_rm_internal.toggled.connect(self._rerun_dedupe_if_has_input)
+        lf.addWidget(self._chk_rm_owned)
         lf.addWidget(self._chk_rm_wishlist)
         lf.addWidget(self._chk_rm_internal)
 
@@ -257,8 +283,10 @@ class WishlistAndDedupeTab(QWidget):
         kt.addWidget(self._kept_search)
         kl.addLayout(kt)
 
-        self._kept_table = QTableWidget(0, 5)
-        self._kept_table.setHorizontalHeaderLabels(["Czysta nazwa", "Pojemność", "Cena", "zł/100ml", "Oryginał ze sklepu"])
+        self._kept_table = QTableWidget(0, 7)
+        self._kept_table.setHorizontalHeaderLabels(
+            ["Czysta nazwa", "Pojemność", "Forma", "Cena", "zł/100ml", "Oryginał ze sklepu", "W sklepach"]
+        )
         self._kept_table.setAlternatingRowColors(True)
         self._kept_table.verticalHeader().setVisible(False)
         kh = self._kept_table.horizontalHeader()
@@ -266,15 +294,32 @@ class WishlistAndDedupeTab(QWidget):
         kh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         kh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         kh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        kh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        kh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        kh.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        kh.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        if self._get_all_shop is None:
+            self._kept_table.setColumnHidden(6, True)
         self._kept_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._kept_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._kept_table.setSortingEnabled(False)
+        kh.setSortIndicatorShown(True)
+        kh.sectionClicked.connect(self._on_kept_header_clicked)
         self._kept_table.itemChanged.connect(self._on_kept_item_changed)
+        self._kept_table.itemSelectionChanged.connect(self._update_clean_buttons)
+        from src.ui.bulk_import_tab import _ItemKindDelegate  # noqa: PLC0415
+
+        self._kept_table.setItemDelegateForColumn(2, _ItemKindDelegate(self._kept_table))
         QShortcut(
             QKeySequence("Delete"),
             self._kept_table,
             activated=self._remove_selected_kept_rows,
             context=Qt.ShortcutContext.WidgetShortcut,
+        )
+        QShortcut(
+            QKeySequence("Ctrl+Z"),
+            dedupe_page,
+            activated=self._on_dedupe_undo_shortcut,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
         )
         kl.addWidget(self._kept_table, 1)
 
@@ -287,9 +332,14 @@ class WishlistAndDedupeTab(QWidget):
         self._btn_remove_kept = QPushButton("🗑 Usuń zaznaczone")
         self._btn_remove_kept.setToolTip("Usuwa zaznaczone wiersze z czystej listy roboczej [Delete]")
         self._btn_remove_kept.clicked.connect(self._remove_selected_kept_rows)
+        self._btn_dedupe_undo = QPushButton("↩ Cofnij")
+        self._btn_dedupe_undo.setToolTip("Przywraca poprzedni stan czystej listy roboczej [Ctrl+Z]")
+        self._btn_dedupe_undo.clicked.connect(self._undo_dedupe_change)
+        self._btn_dedupe_undo.hide()
         kept_actions_1.addWidget(self._btn_copy_clean)
         kept_actions_1.addWidget(self._btn_export_clean)
         kept_actions_1.addWidget(self._btn_remove_kept)
+        kept_actions_1.addWidget(self._btn_dedupe_undo)
         kept_actions_1.addStretch()
         kl.addLayout(kept_actions_1)
 
@@ -441,12 +491,21 @@ class WishlistAndDedupeTab(QWidget):
         self._wl_sort_combo.addItem("Inteligentnie (Fragr. + Parfumo + trwałość)", "smart")
         self._wl_sort_combo.addItem("Wg rankingu Areny Testów", "arena")
         self._wl_sort_combo.addItem("Wg mojej oceny (malejąco)", "user_rating")
+        self._wl_sort_combo.addItem("Wg mojej oceny (rosnąco)", "user_rating_asc")
         self._wl_sort_combo.addItem("Wg Tieru (S→D)", "tier")
         self._wl_sort_combo.addItem("Wg oceny Fragrantica", "fragrantica")
+        self._wl_sort_combo.addItem("Wg liczby głosów Fragrantica", "fragrantica_votes")
         self._wl_sort_combo.addItem("Wg oceny Parfumo", "parfumo")
+        self._wl_sort_combo.addItem("Wg relacji jakość/cena (Parfumo)", "parfumo_value")
         self._wl_sort_combo.addItem("Wg trwałości (Parfumo / Fragr.)", "longevity")
+        self._wl_sort_combo.addItem("Wg projekcji (sillage)", "sillage")
+        self._wl_sort_combo.addItem("Wg ceny całkowitej (rosnąco)", "price_asc")
+        self._wl_sort_combo.addItem("Wg ceny całkowitej (malejąco)", "price_desc")
         self._wl_sort_combo.addItem("Wg ceny za 100 ml (rosnąco)", "price_100_asc")
         self._wl_sort_combo.addItem("Wg ceny za 100 ml (malejąco)", "price_100_desc")
+        self._wl_sort_combo.addItem("Wg roku premiery (najnowsze)", "release_year")
+        self._wl_sort_combo.addItem("Wg daty dodania (najnowsze)", "created_at")
+        self._wl_sort_combo.addItem("Wg dopasowania do gustu (Kolekcja)", "taste_match")
         self._wl_sort_combo.addItem("Alfabetycznie A→Z", "alpha")
         self._wl_sort_combo.currentIndexChanged.connect(self._on_wl_sort_selected)
         self._wl_view_sort_key: str = ""
@@ -498,6 +557,7 @@ class WishlistAndDedupeTab(QWidget):
         self._wl_kind_filter.currentIndexChanged.connect(lambda: self._apply_wishlist_filter(emit_if_same_id=False))
         self._wl_status_filter = QComboBox()
         self._wl_status_filter.addItem("Status: wszystkie", "")
+        self._wl_status_filter.addItem("🔥 Okazje tańsze niż PerfumeHub", "deals_ph")
         self._wl_status_filter.addItem("Brak linku / niepobrane", "missing")
         self._wl_status_filter.addItem("Z moimi notatkami", "with_notes")
         self._wl_status_filter.addItem("⭐ Bez oceny", "unrated")
@@ -512,6 +572,46 @@ class WishlistAndDedupeTab(QWidget):
         self._wl_tag_filter = QComboBox()
         self._wl_tag_filter.addItem("Tag: wszystkie", "")
         self._wl_tag_filter.currentIndexChanged.connect(lambda: self._apply_wishlist_filter(emit_if_same_id=False))
+        self._wl_max_p100_spin = QDoubleSpinBox()
+        self._wl_max_p100_spin.setRange(0.0, 10_000.0)
+        self._wl_max_p100_spin.setSingleStep(50.0)
+        self._wl_max_p100_spin.setDecimals(0)
+        self._wl_max_p100_spin.setPrefix("≤ ")
+        self._wl_max_p100_spin.setSuffix(" zł/100ml")
+        self._wl_max_p100_spin.setSpecialValueText("zł/100ml: bez limitu")
+        self._wl_max_p100_spin.setToolTip("Pokazuje wyłącznie pozycje z wyliczoną ceną ≤ podanego limitu za 100 ml")
+        self._wl_max_p100_spin.valueChanged.connect(lambda: self._apply_wishlist_filter(emit_if_same_id=False))
+
+        self._wl_max_price_spin = QDoubleSpinBox()
+        self._wl_max_price_spin.setRange(0.0, 20_000.0)
+        self._wl_max_price_spin.setSingleStep(50.0)
+        self._wl_max_price_spin.setDecimals(0)
+        self._wl_max_price_spin.setPrefix("≤ ")
+        self._wl_max_price_spin.setSuffix(" zł")
+        self._wl_max_price_spin.setSpecialValueText("Cena: bez limitu")
+        self._wl_max_price_spin.setToolTip("Pokazuje wyłącznie pozycje z ceną całkowitą ≤ podanej kwoty (zł)")
+        self._wl_max_price_spin.valueChanged.connect(lambda: self._apply_wishlist_filter(emit_if_same_id=False))
+
+        self._btn_wl_copy_filtered = QPushButton("📋 Kopiuj widoczne ▾")
+        self._btn_wl_copy_filtered.setToolTip("Kopiuje aktualnie widoczne (przefiltrowane) pozycje Listy Życzeń")
+        self._btn_wl_copy_filtered.setStyleSheet("padding: 5px 10px; font-size: 12px;")
+        wl_copy_menu = QMenu(self._btn_wl_copy_filtered)
+        wl_copy_menu.addAction("Czyste nazwy", lambda: self._copy_filtered_wishlist("plain"))
+        wl_copy_menu.addAction("Nazwy + poj. + cena", lambda: self._copy_filtered_wishlist("details"))
+        wl_copy_menu.addAction("Z linkami Fragrantica", lambda: self._copy_filtered_wishlist("links"))
+        self._btn_wl_copy_filtered.setMenu(wl_copy_menu)
+
+        self._btn_wl_select_visible = QPushButton("☑ Zaznacz widoczne")
+        self._btn_wl_select_visible.setToolTip("Zaznacza wszystkie aktualnie widoczne pozycje")
+        self._btn_wl_select_visible.setStyleSheet("padding: 5px 10px; font-size: 12px;")
+        self._btn_wl_select_visible.hide()
+
+        self._btn_wl_refresh_filter = QPushButton("↻ Odśwież filtr")
+        self._btn_wl_refresh_filter.setProperty("variant", "chip")
+        self._btn_wl_refresh_filter.setToolTip("Przelicza aktywny filtr po ostatniej edycji pozycji")
+        self._btn_wl_refresh_filter.clicked.connect(lambda: self._apply_wishlist_filter(emit_if_same_id=False))
+        self._btn_wl_refresh_filter.hide()
+
         self._btn_wl_clear_filters = QPushButton("✕ Wyczyść")
         self._btn_wl_clear_filters.setStyleSheet("padding: 5px 10px; font-size: 12px;")
         self._btn_wl_clear_filters.clicked.connect(self.clear_wishlist_filters)
@@ -523,6 +623,11 @@ class WishlistAndDedupeTab(QWidget):
         wl_adv_row.addWidget(self._wl_kind_filter)
         wl_adv_row.addWidget(self._wl_status_filter)
         wl_adv_row.addWidget(self._wl_tag_filter)
+        wl_adv_row.addWidget(self._wl_max_p100_spin)
+        wl_adv_row.addWidget(self._wl_max_price_spin)
+        wl_adv_row.addWidget(self._btn_wl_copy_filtered)
+        wl_adv_row.addWidget(self._btn_wl_select_visible)
+        wl_adv_row.addWidget(self._btn_wl_refresh_filter)
         wl_adv_row.addWidget(self._btn_wl_clear_filters)
         wll.addWidget(wl_adv_host)
 
@@ -549,7 +654,8 @@ class WishlistAndDedupeTab(QWidget):
         self.wishlist_list.perfumeSelected.connect(self._on_wl_selected)
         self.wishlist_list.perfumeDoubleClicked.connect(self._on_wl_double_clicked)
         self.wishlist_list.contextMenuRequested.connect(self.wishlistContextMenuRequested.emit)
-        self.wishlist_list.selectionCountChanged.connect(self.batch_bar.set_selection_count)
+        self.wishlist_list.selectionCountChanged.connect(self._on_wl_selection_count_changed)
+        self._btn_wl_select_visible.clicked.connect(self.wishlist_list.selectAll)
         self.batch_bar.clearSelectionRequested.connect(self.wishlist_list.clear_multi_selection)
 
         self.wishlist_detail = PerfumeDetailPanel(palette=self._palette)
@@ -605,6 +711,26 @@ class WishlistAndDedupeTab(QWidget):
             self._removed_source_combo.blockSignals(True)
             self._removed_source_combo.setCurrentIndex(0)
             self._removed_source_combo.blockSignals(False)
+        self._dedupe_syncing_controls = True
+        try:
+            self._mode_combo.setCurrentIndex(0)
+            self._chk_rm_owned.setChecked(True)
+            self._chk_rm_wishlist.setChecked(True)
+            self._chk_rm_internal.setChecked(True)
+            self._chk_enrich_wl.setChecked(True)
+        finally:
+            self._dedupe_syncing_controls = False
+        self._kept_sort_p100_asc = True
+        self._kept_table.horizontalHeader().setSortIndicator(4, Qt.SortOrder.AscendingOrder)
+        self._kept_table.horizontalHeader().setSortIndicatorShown(False)
+        self._subtabs.setCurrentIndex(0)
+        self._dedupe_undo_stack.clear()
+        self._dedupe_has_manual_edits = False
+        self._dedupe_added_keys.clear()
+        if hasattr(self, "_btn_dedupe_undo"):
+            self._btn_dedupe_undo.hide()
+        self._taste_scores_cache_key = None
+        self._taste_scores_cache = {}
         self._all_wishlist = []
         self._report = DeduplicationReport()
         self.clear_wishlist_filters()
@@ -632,6 +758,22 @@ class WishlistAndDedupeTab(QWidget):
         self._wl_quick_add.setFocus()
         self._wl_quick_add.selectAll()
 
+    def _on_wl_selection_count_changed(self, count: int) -> None:
+        tags = [t for p in self.wishlist_list.selected_perfumes() for t in (p.user_tags or [])]
+        self.batch_bar.set_selected_tags(tags)
+        self.batch_bar.set_selection_count(count)
+
+    def _copy_filtered_wishlist(self, mode: str) -> None:
+        items = list(getattr(self, "_wl_last_shown", self._all_wishlist))
+        if not items:
+            return
+        copy_text_with_button_feedback(
+            self._btn_wl_copy_filtered,
+            format_perfumes_for_clipboard(items, mode),
+            feedback_text="✓ Skopiowano",
+            reset_text="📋 Kopiuj widoczne ▾",
+        )
+
     def _wl_has_active_filters(self) -> bool:
         return any(
             (
@@ -643,6 +785,8 @@ class WishlistAndDedupeTab(QWidget):
                 str(self._wl_kind_filter.currentData() or ""),
                 str(self._wl_status_filter.currentData() or ""),
                 str(self._wl_tag_filter.currentData() or ""),
+                hasattr(self, "_wl_max_p100_spin") and self._wl_max_p100_spin.value() > 0,
+                hasattr(self, "_wl_max_price_spin") and self._wl_max_price_spin.value() > 0,
             )
         )
 
@@ -663,23 +807,32 @@ class WishlistAndDedupeTab(QWidget):
             combo.blockSignals(True)
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
+        if hasattr(self, "_wl_max_p100_spin"):
+            self._wl_max_p100_spin.blockSignals(True)
+            self._wl_max_p100_spin.setValue(0.0)
+            self._wl_max_p100_spin.blockSignals(False)
+        if hasattr(self, "_wl_max_price_spin"):
+            self._wl_max_price_spin.blockSignals(True)
+            self._wl_max_price_spin.setValue(0.0)
+            self._wl_max_price_spin.blockSignals(False)
         self._wl_view_sort_key = ""
         self._wl_sort_combo.blockSignals(True)
         self._wl_sort_combo.setCurrentIndex(0)
         self._wl_sort_combo.blockSignals(False)
         self._apply_wishlist_filter(emit_if_same_id=False)
 
-    def _sync_wl_dynamic_filter_options(self) -> None:
+    def _sync_wl_dynamic_filter_options(self) -> bool:
         kinds = [k for k in ITEM_KINDS if k] + [p.item_kind for p in self._all_wishlist if p.item_kind]
-        sync_dynamic_combo_items(self._wl_kind_filter, kinds, all_label="Forma: wszystkie")
+        reset_k = sync_dynamic_combo_items(self._wl_kind_filter, kinds, all_label="Forma: wszystkie")
         all_tags = [t for p in self._all_wishlist for t in (p.user_tags or [])]
-        sync_dynamic_combo_items(
+        reset_t = sync_dynamic_combo_items(
             self._wl_tag_filter,
             all_tags,
             all_label="Tag: wszystkie",
             item_prefix="🏷 ",
             sort_values=True,
         )
+        return bool(reset_k or reset_t)
 
     def select_wishlist_perfume(self, perfume_id: int) -> bool:
         self._subtabs.setCurrentIndex(1)
@@ -723,26 +876,30 @@ class WishlistAndDedupeTab(QWidget):
         kind_f = str(self._wl_kind_filter.currentData() or "")
         status_f = str(self._wl_status_filter.currentData() or "")
         tag_f = str(self._wl_tag_filter.currentData() or "")
+        max_p100 = float(self._wl_max_p100_spin.value()) if hasattr(self, "_wl_max_p100_spin") else 0.0
+        max_price = float(self._wl_max_price_spin.value()) if hasattr(self, "_wl_max_price_spin") else 0.0
         active_count = sum(1 for v in (q, tier_f, season_f, time_f, gender_f, kind_f, status_f, tag_f) if v)
+        if max_p100 > 0:
+            active_count += 1
+        if max_price > 0:
+            active_count += 1
         is_filtered = active_count > 0
-
-        if not is_filtered and (self._wl_was_filtered or self._wl_view_sort_key):
-            self._wl_view_sort_key = ""
-            self._wl_sort_combo.blockSignals(True)
-            self._wl_sort_combo.setCurrentIndex(0)
-            self._wl_sort_combo.blockSignals(False)
         self._wl_was_filtered = is_filtered
 
         if is_filtered:
             self._btn_wl_clear_filters.setText(f"✕ Wyczyść ({active_count})")
-        self._btn_wl_clear_filters.setVisible(is_filtered)
+        elif self._wl_view_sort_key:
+            self._btn_wl_clear_filters.setText("↺ Reset sort.")
+        self._btn_wl_clear_filters.setVisible(is_filtered or bool(self._wl_view_sort_key))
+        if hasattr(self, "_btn_wl_refresh_filter"):
+            self._btn_wl_refresh_filter.hide()
 
         if keep_selected_id is None:
             cur = self.wishlist_list.current_perfume()
             keep_selected_id = cur.id if cur else None
 
         arena_map = getattr(self, "_arena_stats_by_id", {})
-        base_status = status_f if status_f not in ("in_arena", "not_in_arena") else ""
+        base_status = status_f if status_f not in ("in_arena", "not_in_arena", "deals_ph") else ""
         shown = (
             filter_perfumes(
                 self._all_wishlist,
@@ -759,7 +916,9 @@ class WishlistAndDedupeTab(QWidget):
             if (q or tier_f or season_f or time_f or gender_f or kind_f or base_status or tag_f)
             else list(self._all_wishlist)
         )
-        if status_f == "in_arena":
+        if status_f == "deals_ph":
+            shown = [p for p in shown if is_perfumehub_deal(p)]
+        elif status_f == "in_arena":
             shown = [
                 p for p in shown
                 if p.id is not None and (st := arena_map.get(int(p.id))) is not None and getattr(st, "sessions_count", 0) > 0
@@ -769,19 +928,51 @@ class WishlistAndDedupeTab(QWidget):
                 p for p in shown
                 if p.id is None or (st := arena_map.get(int(p.id))) is None or getattr(st, "sessions_count", 0) == 0
             ]
-        if is_filtered and self._wl_view_sort_key:
-            if self._wl_view_sort_key == "arena":
-                shown = sorted(
-                    shown,
-                    key=lambda p: (
-                        (st := arena_map.get(int(p.id)) if p.id is not None else None) is None
-                        or getattr(st, "sessions_count", 0) <= 0,
-                        -(float(getattr(st, "display_score", 0.0)) if st is not None else 0.0),
-                        p.rank_position,
-                    ),
-                )
-            else:
-                shown = sort_perfumes_by_key(shown, self._wl_view_sort_key)
+        if max_p100 > 0:
+            shown = [
+                p
+                for p in shown
+                if (eff := effective_offer_price_per_100ml(p)) is not None and eff <= max_p100 + 1e-6
+            ]
+        if max_price > 0:
+            shown = [
+                p
+                for p in shown
+                if (pr := effective_pln_price(p)) is not None and pr <= max_price + 1e-6
+            ]
+        if self._wl_view_sort_key == "taste_match":
+            import math  # noqa: PLC0415
+
+            from src.profile_compare import (  # noqa: PLC0415
+                build_collection_accord_vector,
+                build_collection_note_vector,
+                score_candidate_recommendation,
+            )
+
+            owned = self._get_owned()
+            owned_sig = tuple((p.id or 0, hash(tuple((a.name, a.weight) for a in p.accords))) for p in owned)
+            shown_sig = tuple((p.id or 0, p.user_rating, p.rank_position) for p in shown)
+            cache_key = (hash(owned_sig), hash(shown_sig))
+            if self._taste_scores_cache_key != cache_key:
+                my_acc, _ = build_collection_accord_vector(owned, weighted_by_preference=True)
+                my_notes, _ = build_collection_note_vector(owned, weighted_by_preference=True)
+                my_acc_norm = math.sqrt(sum(v * v for v in my_acc.values())) if my_acc else 0.0
+                max_acc = max(my_acc.values()) if my_acc else 1.0
+                max_note = max(my_notes.values()) if my_notes else 1.0
+                scores_map: dict[int, float] = {}
+                for p in shown:
+                    if p.id is not None:
+                        scores_map[int(p.id)] = score_candidate_recommendation(
+                            p, my_acc, my_notes, my_acc_norm=my_acc_norm, max_my_acc=max_acc, max_my_note=max_note
+                        )[0]
+                self._taste_scores_cache = scores_map
+                self._taste_scores_cache_key = cache_key
+            shown = sort_perfumes_by_key(shown, "taste_match", taste_scores_by_id=self._taste_scores_cache)
+        elif self._wl_view_sort_key:
+            shown = sort_perfumes_by_key(shown, self._wl_view_sort_key, arena_stats_by_id=arena_map)
+        self._wl_last_shown = list(shown)
+        if hasattr(self, "_btn_wl_select_visible"):
+            self._btn_wl_select_visible.setVisible(is_filtered and len(shown) >= 2)
         if is_filtered:
             self.wishlist_list.set_empty_state(
                 "Brak pozycji pasujących do filtrów",
@@ -793,10 +984,11 @@ class WishlistAndDedupeTab(QWidget):
                 "Dodaj zapach powyżej albo odfiltruj ofertę sklepu w sąsiedniej zakładce.",
             )
 
-        self.wishlist_list.set_reorder_enabled(not is_filtered)
-        self._btn_wl_up.setEnabled(not is_filtered)
-        self._btn_wl_down.setEnabled(not is_filtered)
-        self._btn_wl_top.setEnabled(not is_filtered)
+        can_reorder = not is_filtered and not bool(self._wl_view_sort_key)
+        self.wishlist_list.set_reorder_enabled(can_reorder)
+        self._btn_wl_up.setEnabled(can_reorder)
+        self._btn_wl_down.setEnabled(can_reorder)
+        self._btn_wl_top.setEnabled(can_reorder)
         self._wl_sort_combo.setEnabled(True)
         self._wl_sort_combo.setToolTip(
             "Tymczasowo sortuje przefiltrowany widok bez zmiany zapisanej kolejności"
@@ -808,6 +1000,10 @@ class WishlistAndDedupeTab(QWidget):
             sort_note = " · sortowanie widoku" if self._wl_view_sort_key else ""
             self._wl_hint.setText(
                 f"🔎 Filtr Listy Życzeń ({len(shown)}/{len(self._all_wishlist)}{sort_note}). Wyczyść filtry, aby zmieniać kolejność."
+            )
+        elif self._wl_view_sort_key:
+            self._wl_hint.setText(
+                "↕ Aktywne tymczasowe sortowanie widoku — przeciąganie jest wstrzymane. Kliknij „↺ Reset sort.”, aby przywrócić kolejność."
             )
         else:
             self._wl_hint.setText(
@@ -841,12 +1037,14 @@ class WishlistAndDedupeTab(QWidget):
             "kind": str(self._wl_kind_filter.currentData() or ""),
             "status": str(self._wl_status_filter.currentData() or ""),
             "tag": str(self._wl_tag_filter.currentData() or ""),
+            "max_p100": f"{self._wl_max_p100_spin.value():.0f}" if (hasattr(self, "_wl_max_p100_spin") and self._wl_max_p100_spin.value() > 0) else "",
+            "max_price": f"{self._wl_max_price_spin.value():.0f}" if (hasattr(self, "_wl_max_price_spin") and self._wl_max_price_spin.value() > 0) else "",
             "sort_key": self._wl_view_sort_key,
         }
 
     def _is_wl_preset_active(self, cfg: dict[str, str]) -> bool:
         cur = self._wl_current_filter_config()
-        keys = ("query", "tier", "season", "time_of_day", "gender", "kind", "status", "tag")
+        keys = ("query", "tier", "season", "time_of_day", "gender", "kind", "status", "tag", "max_p100", "max_price")
         if any(str(cur.get(k) or "") != str(cfg.get(k) or "") for k in keys):
             return False
         if not any(cur.get(k) for k in keys):
@@ -888,7 +1086,7 @@ class WishlistAndDedupeTab(QWidget):
             btn = QPushButton(f"🔖 {escape_qt_mnemonic(name)}")
             btn.setProperty("variant", "chip")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setToolTip("Kliknij, aby zastosować zapisany widok Listy Życzeń (PPM: edycja / nadpisanie / usunięcie)")
+            btn.setToolTip(format_saved_view_tooltip(view))
             btn.clicked.connect(lambda _=False, v=view: self._apply_wl_preset_dict(v))
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             btn.customContextMenuRequested.connect(
@@ -926,6 +1124,16 @@ class WishlistAndDedupeTab(QWidget):
             combo.blockSignals(True)
             self._set_combo_data(combo, str(cfg.get(key) or ""))
             combo.blockSignals(False)
+        raw_p100 = str(cfg.get("max_p100") or "").strip()
+        raw_pr = str(cfg.get("max_price") or "").strip()
+        if hasattr(self, "_wl_max_p100_spin"):
+            self._wl_max_p100_spin.blockSignals(True)
+            self._wl_max_p100_spin.setValue(float(raw_p100) if raw_p100.replace(".", "", 1).isdigit() else 0.0)
+            self._wl_max_p100_spin.blockSignals(False)
+        if hasattr(self, "_wl_max_price_spin"):
+            self._wl_max_price_spin.blockSignals(True)
+            self._wl_max_price_spin.setValue(float(raw_pr) if raw_pr.replace(".", "", 1).isdigit() else 0.0)
+            self._wl_max_price_spin.blockSignals(False)
         sort_key = str(cfg.get("sort_key") or "")
         self._wl_view_sort_key = sort_key
         self._wl_sort_combo.blockSignals(True)
@@ -937,6 +1145,10 @@ class WishlistAndDedupeTab(QWidget):
         menu = QMenu(btn)
         act_rename = menu.addAction("✎ Zmień nazwę...")
         act_overwrite = menu.addAction("💾 Nadpisz bieżącymi filtrami")
+        act_left = menu.addAction("← Przesuń w lewo")
+        act_left.setEnabled(index > 0)
+        act_right = menu.addAction("→ Przesuń w prawo")
+        act_right.setEnabled(index < len(self._wl_saved_views) - 1)
         menu.addSeparator()
         act_del = menu.addAction(f"🗑 Usuń widok „{escape_qt_mnemonic(view_name)}”")
         chosen = menu.exec(btn.mapToGlobal(pos))
@@ -944,6 +1156,14 @@ class WishlistAndDedupeTab(QWidget):
             self._rename_wl_view(index)
         elif chosen == act_overwrite:
             self._overwrite_wl_view(index)
+        elif chosen == act_left:
+            self._wl_saved_views = move_saved_view(self._wl_saved_views, index, -1)
+            self._rebuild_wl_smart_chips()
+            self.smartViewsChanged.emit(list(self._wl_saved_views))
+        elif chosen == act_right:
+            self._wl_saved_views = move_saved_view(self._wl_saved_views, index, 1)
+            self._rebuild_wl_smart_chips()
+            self.smartViewsChanged.emit(list(self._wl_saved_views))
         elif chosen == act_del:
             self._remove_wl_view(index)
 
@@ -961,7 +1181,7 @@ class WishlistAndDedupeTab(QWidget):
         clean_name = name.strip()[:28]
         if not ok or not clean_name:
             return
-        if any(v.get("name") == clean_name for v in self._wl_saved_views):
+        if any(str(v.get("name") or "").casefold() == clean_name.casefold() for v in self._wl_saved_views):
             reply = show_plain_message(
                 self,
                 "Nadpisać istniejący widok?",
@@ -973,7 +1193,20 @@ class WishlistAndDedupeTab(QWidget):
             if reply != QMessageBox.StandardButton.Yes:
                 return
         cfg["name"] = clean_name
-        self._wl_saved_views = [v for v in self._wl_saved_views if v.get("name") != clean_name]
+        replacing_existing = any(str(v.get("name") or "").casefold() == clean_name.casefold() for v in self._wl_saved_views)
+        if not replacing_existing and len(self._wl_saved_views) >= 16:
+            oldest_name = str(self._wl_saved_views[0].get("name") or "najstarszy")
+            reply = show_plain_message(
+                self,
+                "Limit 16 zapisanych widoków",
+                f"Osiągnięto limit 16 widoków. Zapisanie „{clean_name}” usunie najstarszy widok „{oldest_name}”. Kontynuować?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self._wl_saved_views = [v for v in self._wl_saved_views if str(v.get("name") or "").casefold() != clean_name.casefold()]
         self._wl_saved_views.append(cfg)
         self._wl_saved_views = self._wl_saved_views[-16:]
         self._rebuild_wl_smart_chips()
@@ -987,7 +1220,10 @@ class WishlistAndDedupeTab(QWidget):
         clean_name = new_name.strip()[:28]
         if not ok or not clean_name or clean_name == old_name:
             return
-        if any(i != index and v.get("name") == clean_name for i, v in enumerate(self._wl_saved_views)):
+        if any(
+            i != index and str(v.get("name") or "").casefold() == clean_name.casefold()
+            for i, v in enumerate(self._wl_saved_views)
+        ):
             reply = show_plain_message(
                 self,
                 "Nadpisać istniejący widok?",
@@ -998,7 +1234,9 @@ class WishlistAndDedupeTab(QWidget):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        self._wl_saved_views = [v for i, v in enumerate(self._wl_saved_views) if i == index or v.get("name") != clean_name]
+        self._wl_saved_views = [
+            v for i, v in enumerate(self._wl_saved_views) if i == index or str(v.get("name") or "").casefold() != clean_name.casefold()
+        ]
         for v in self._wl_saved_views:
             if v.get("name") == old_name:
                 v["name"] = clean_name
@@ -1034,7 +1272,7 @@ class WishlistAndDedupeTab(QWidget):
 
     def _on_wl_sort_selected(self, idx: int) -> None:
         key = str(self._wl_sort_combo.currentData() or "")
-        if self._wl_has_active_filters():
+        if self._wl_has_active_filters() or self._wl_view_sort_key:
             self._wl_view_sort_key = key
             self._apply_wishlist_filter(emit_if_same_id=False)
             return
@@ -1110,8 +1348,12 @@ class WishlistAndDedupeTab(QWidget):
                 break
         if perfume.id is not None:
             self._haystack_cache.pop(perfume.id, None)
-        self._sync_wl_dynamic_filter_options()
+        combo_reset = self._sync_wl_dynamic_filter_options()
         self.wishlist_list.update_perfume_item(perfume)
+        if combo_reset:
+            self._apply_wishlist_filter(keep_selected_id=perfume.id, emit_if_same_id=False)
+        elif not external_only and self._wl_has_active_filters() and hasattr(self, "_btn_wl_refresh_filter"):
+            self._btn_wl_refresh_filter.show()
         if update_detail and self.wishlist_detail.current_perfume_id() == perfume.id:
             if external_only:
                 self.wishlist_detail.refresh_external_fields(perfume, sync_parfumo_inputs=sync_parfumo)
@@ -1137,8 +1379,12 @@ class WishlistAndDedupeTab(QWidget):
                 self._all_wishlist[idx] = by_id[int(item.id)]
         for pid in by_id:
             self._haystack_cache.pop(pid, None)
-        self._sync_wl_dynamic_filter_options()
+        combo_reset = self._sync_wl_dynamic_filter_options()
         self.wishlist_list.update_perfume_items(by_id.values())
+        if combo_reset:
+            self._apply_wishlist_filter(emit_if_same_id=False)
+        elif not external_only and self._wl_has_active_filters() and hasattr(self, "_btn_wl_refresh_filter"):
+            self._btn_wl_refresh_filter.show()
         cur_id = self.wishlist_detail.current_perfume_id()
         if update_detail and cur_id is not None and int(cur_id) in by_id:
             cur_p = by_id[int(cur_id)]
@@ -1158,15 +1404,50 @@ class WishlistAndDedupeTab(QWidget):
         self._store_input.setPlainText(SAMPLE_STORE_LIST)
         self.run_deduplication()
 
+    def _push_dedupe_undo(self) -> None:
+        import copy  # noqa: PLC0415
+
+        self._dedupe_undo_stack.append(
+            (self._store_input.toPlainText(), copy.deepcopy(self._report), set(self._dedupe_added_keys))
+        )
+        if len(self._dedupe_undo_stack) > 15:
+            self._dedupe_undo_stack = self._dedupe_undo_stack[-15:]
+        if hasattr(self, "_btn_dedupe_undo"):
+            self._btn_dedupe_undo.show()
+
+    def _on_dedupe_undo_shortcut(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            return
+        self._undo_dedupe_change()
+
+    def _undo_dedupe_change(self) -> None:
+        if not self._dedupe_undo_stack:
+            return
+        txt, rep, added = self._dedupe_undo_stack.pop()
+        self._store_input.setPlainText(txt)
+        self._report = rep
+        self._dedupe_added_keys = added
+        if hasattr(self, "_btn_dedupe_undo"):
+            self._btn_dedupe_undo.setVisible(bool(self._dedupe_undo_stack))
+        self._render_report()
+        self.toastRequested.emit("↩ Przywrócono poprzedni stan czystej listy")
+
     def _clear_store_input(self) -> None:
+        if self._store_input.toPlainText().strip() or self._report.kept or self._report.removed:
+            self._push_dedupe_undo()
         self._store_input.clear()
         self._report = DeduplicationReport()
+        self._dedupe_has_manual_edits = False
+        self._dedupe_added_keys.clear()
         self._render_report()
 
     def run_deduplication(self) -> None:
         raw = self._store_input.toPlainText()
         if not raw.strip():
             self._report = DeduplicationReport()
+            self._dedupe_has_manual_edits = False
+            self._dedupe_added_keys.clear()
             self._render_report()
             return
 
@@ -1179,20 +1460,37 @@ class WishlistAndDedupeTab(QWidget):
         try:
             self._report = deduplicate_store_list(
                 raw,
-                owned,
+                owned if (not hasattr(self, "_chk_rm_owned") or self._chk_rm_owned.isChecked()) else (),
                 wishlist_perfumes=wishlist,
                 remove_wishlist_duplicates=self._chk_rm_wishlist.isChecked(),
                 remove_internal_duplicates=self._chk_rm_internal.isChecked(),
                 mode=mode,
             )
+            self._dedupe_has_manual_edits = False
+            self._dedupe_added_keys.clear()
             self._render_report()
         finally:
             if has_app:
                 QApplication.restoreOverrideCursor()
 
     def _rerun_dedupe_if_has_input(self) -> None:
-        if self._store_input.toPlainText().strip():
-            self.run_deduplication()
+        if getattr(self, "_dedupe_syncing_controls", False):
+            return
+        if not self._store_input.toPlainText().strip():
+            return
+        if self._dedupe_has_manual_edits and self._report.kept:
+            reply = show_plain_message(
+                self,
+                "Nadpisać ręczne poprawki?",
+                "Zmiana opcji filtrowania uruchomi analizę od nowa i zastąpi ręczne poprawki na czystej liście (możesz je cofnąć przyciskiem „↩ Cofnij”).\n\nKontynuować?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            self._push_dedupe_undo()
+        self.run_deduplication()
 
     def _paste_store_input(self) -> None:
         cb = QApplication.clipboard()
@@ -1213,15 +1511,47 @@ class WishlistAndDedupeTab(QWidget):
         if not path:
             return
         try:
-            content = Path(path).read_text(encoding="utf-8", errors="replace")
+            fsize = Path(path).stat().st_size
+            if fsize > 2 * 1024 * 1024:
+                show_plain_message(
+                    self,
+                    "Plik jest zbyt duży",
+                    f"Wybrany plik ma {fsize // (1024 * 1024)} MB (limit dla importu tekstowego: 2 MB).",
+                    icon=QMessageBox.Icon.Warning,
+                )
+                return
+            raw_bytes = Path(path).read_bytes()
+            try:
+                content = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                try:
+                    content = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    content = raw_bytes.decode("cp1250", errors="replace")
         except OSError as exc:
             show_plain_message(self, "Błąd odczytu pliku", str(exc), icon=QMessageBox.Icon.Warning)
             return
         self._store_input.setPlainText(content)
         self.run_deduplication()
 
+    def _on_kept_header_clicked(self, col: int) -> None:
+        if col != 4 or not self._report.kept:
+            return
+        asc = getattr(self, "_kept_sort_p100_asc", True)
+        self._kept_sort_p100_asc = not asc
+        self._report.kept.sort(
+            key=lambda e: (
+                (rate := self._compute_entry_price_per_100ml(e)) is None,
+                rate if (asc and rate is not None) else (-(rate or 0.0) if rate is not None else 0.0),
+            )
+        )
+        self._kept_table.horizontalHeader().setSortIndicator(
+            4, Qt.SortOrder.AscendingOrder if asc else Qt.SortOrder.DescendingOrder
+        )
+        self._render_report()
+
     def _on_kept_item_changed(self, item: QTableWidgetItem) -> None:
-        """Na bieżąco zapisuje ręczne poprawki nazw, pojemności i cen z _kept_table do self._report.kept."""
+        """Na bieżąco zapisuje ręczne poprawki nazw, pojemności, formy i cen z _kept_table do self._report.kept."""
         if self._updating_kept_table:
             return
         row = item.row()
@@ -1231,15 +1561,31 @@ class WishlistAndDedupeTab(QWidget):
         entry = self._report.kept[row]
         if col == 0:
             name = item.text().strip()
+            if not name:
+                self._updating_kept_table = True
+                try:
+                    item.setText(entry.clean_name)
+                finally:
+                    self._updating_kept_table = False
+                self.toastRequested.emit("⚠ Nazwa nie może być pusta — przywrócono poprzednią wartość.")
+                return
+            if name != entry.clean_name:
+                self._dedupe_has_manual_edits = True
             entry.clean_name = name
             entry.search_query = name
         elif col == 1:
             vol = item.text().strip()
             entry.extracted_volume = "" if vol == "—" else vol
+            self._dedupe_has_manual_edits = True
             self._refresh_kept_row_p100(row)
         elif col == 2:
+            kind = item.text().strip()
+            entry.extracted_kind = "" if kind == "—" else kind
+            self._dedupe_has_manual_edits = True
+        elif col == 3:
             pr = item.text().strip()
             entry.extracted_price = "" if pr == "—" else pr
+            self._dedupe_has_manual_edits = True
             self._refresh_kept_row_p100(row)
 
     @staticmethod
@@ -1261,9 +1607,10 @@ class WishlistAndDedupeTab(QWidget):
         self._updating_kept_table = True
         try:
             it = QTableWidgetItem(txt)
+            it.setData(Qt.ItemDataRole.UserRole, float(p100) if p100 is not None else float("inf"))
             it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self._kept_table.setItem(row, 3, it)
+            self._kept_table.setItem(row, 4, it)
         finally:
             self._updating_kept_table = prev_block
 
@@ -1285,10 +1632,56 @@ class WishlistAndDedupeTab(QWidget):
                 out.append(entry)
         return out
 
+    def _dedupe_entry_key(self, entry: CleanedPerfumeEntry) -> str:
+        return f"{normalize_search_text(entry.clean_name)}|{entry.source_line_no}"
+
+    def _filter_dedupe_duplicates(self, entries: list[CleanedPerfumeEntry], target_list: str) -> list[CleanedPerfumeEntry]:
+        existing = self._get_owned() if target_list == "owned" else self._get_wishlist()
+        idx = self._get_match_index(target_list) if self._get_match_index is not None else PerfumeMatchIndex(existing)
+        already_sent = [e for e in entries if self._dedupe_entry_key(e) in self._dedupe_added_keys]
+        if already_sent:
+            reply = show_plain_message(
+                self,
+                "Część pozycji już wysłano",
+                f"{len(already_sent)} z wybranych pozycji zostało już dodane w tej sesji.\nCzy wysłać je ponownie?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                entries = [e for e in entries if self._dedupe_entry_key(e) not in self._dedupe_added_keys]
+        if not entries:
+            return []
+        dups = [e.clean_name for e in entries if idx.find_match(e.clean_name, mode="smart") is not None]
+        if dups:
+            where = "w Kolekcji" if target_list == "owned" else "na Liście Życzeń"
+            reply = show_plain_message(
+                self,
+                "Wykryto istniejące pozycje",
+                f"{len(dups)} pozycji już znajduje się {where} (np. {', '.join(dups[:3])}).\n\n"
+                "• Tak — pomiń istniejące i dodaj pozostałe\n"
+                "• Nie — dodaj wszystkie mimo to\n"
+                "• Anuluj — wróć bez zmian",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                default_button=QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                return []
+            if reply == QMessageBox.StandardButton.Yes:
+                entries = [e for e in entries if idx.find_match(e.clean_name, mode="smart") is None]
+        return entries
+
     def _add_kept_to_owned(self) -> None:
-        entries = self._selected_or_all_kept()
+        raw_entries = self._selected_or_all_kept()
+        if not raw_entries:
+            return
+        entries = self._filter_dedupe_duplicates(raw_entries, "owned")
         if not entries:
             return
+        for e in entries:
+            self._dedupe_added_keys.add(self._dedupe_entry_key(e))
+        self._render_report()
         self.addEntriesToOwned.emit(entries, self._chk_enrich_wl.isChecked())
         win = self.window()
         if hasattr(win, "show_toast"):
@@ -1307,22 +1700,52 @@ class WishlistAndDedupeTab(QWidget):
         kept = self._report.kept
         removed = self._report.removed
 
+        shop_items_all = list(self._get_all_shop()) if self._get_all_shop is not None else []
+        shop_match_idx = PerfumeMatchIndex(shop_items_all) if shop_items_all else None
+        shop_by_best: dict[str, tuple[float, str]] = {}
+        for sp in shop_items_all:
+            key = normalize_search_text(sp.display_title)
+            if not key:
+                continue
+            eff = effective_offer_price_per_100ml(sp)
+            rate = float(eff) if eff is not None else 1e9
+            prev = shop_by_best.get(key)
+            if prev is None or rate < prev[0]:
+                lbl = sp.shop_name or "Sklep"
+                if eff is not None:
+                    lbl = f"{lbl} ({eff:.0f} zł/100)"
+                shop_by_best[key] = (rate, lbl)
+
         self._updating_kept_table = True
         self._kept_table.setUpdatesEnabled(False)
         try:
             self._kept_table.setRowCount(len(kept))
             for row, entry in enumerate(kept):
-                self._kept_table.setItem(row, 0, QTableWidgetItem(entry.clean_name))
+                name_it = QTableWidgetItem(entry.clean_name)
+                if self._dedupe_entry_key(entry) in self._dedupe_added_keys:
+                    name_it.setForeground(QColor(self._palette.success))
+                    name_it.setToolTip("✓ Wysłano już w tej sesji")
+                self._kept_table.setItem(row, 0, name_it)
                 self._kept_table.setItem(row, 1, QTableWidgetItem(entry.extracted_volume))
-                self._kept_table.setItem(row, 2, QTableWidgetItem(entry.extracted_price))
+                self._kept_table.setItem(row, 2, QTableWidgetItem(entry.extracted_kind or ""))
+                self._kept_table.setItem(row, 3, QTableWidgetItem(entry.extracted_price))
                 p100 = self._compute_entry_price_per_100ml(entry)
                 i_p100 = QTableWidgetItem(f"{p100:.0f} zł" if p100 is not None else "—")
+                i_p100.setData(Qt.ItemDataRole.UserRole, float(p100) if p100 is not None else float("inf"))
                 i_p100.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 i_p100.setFlags(i_p100.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self._kept_table.setItem(row, 3, i_p100)
+                self._kept_table.setItem(row, 4, i_p100)
                 i_raw = QTableWidgetItem(entry.raw_line)
                 i_raw.setFlags(i_raw.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self._kept_table.setItem(row, 4, i_raw)
+                self._kept_table.setItem(row, 5, i_raw)
+                shop_hit = shop_by_best.get(normalize_search_text(entry.clean_name))
+                if shop_hit is None and shop_match_idx is not None:
+                    m_hit = shop_match_idx.find_match(entry.clean_name, mode="smart")
+                    if m_hit is not None:
+                        shop_hit = shop_by_best.get(normalize_search_text(m_hit[0]))
+                i_shop = QTableWidgetItem(shop_hit[1] if shop_hit else "—")
+                i_shop.setFlags(i_shop.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self._kept_table.setItem(row, 6, i_shop)
         finally:
             self._updating_kept_table = False
             self._kept_table.setUpdatesEnabled(True)
@@ -1360,39 +1783,47 @@ class WishlistAndDedupeTab(QWidget):
     def _apply_removed_table_filter(self) -> None:
         if not hasattr(self, "_removed_search") or not hasattr(self, "_removed_source_combo"):
             return
-        q = self._removed_search.text().strip().casefold()
+        inc_t, exc_t = parse_search_query(self._removed_search.text().strip())
         src = str(self._removed_source_combo.currentData() or "")
         for row, match in enumerate(self._report.removed):
             src_ok = (not src) or (match.match_source == src)
-            hay = f"{match.entry.clean_name} {match.matched_against} {match.reason}".casefold()
-            q_ok = (not q) or (q in hay)
+            hay = normalize_search_text(f"{match.entry.clean_name} {match.matched_against} {match.reason}")
+            q_ok = (not inc_t and not exc_t) or (all(t in hay for t in inc_t) and not any(t in hay for t in exc_t))
             self._removed_table.setRowHidden(row, not (src_ok and q_ok))
 
     def _remove_selected_kept_rows(self) -> None:
         sm = self._kept_table.selectionModel()
-        rows = sorted({idx.row() for idx in sm.selectedRows()}, reverse=True) if sm is not None else []
+        rows = sorted(
+            {idx.row() for idx in sm.selectedRows() if not self._kept_table.isRowHidden(idx.row())},
+            reverse=True,
+        ) if sm is not None else []
         if not rows:
             cur = self._kept_table.currentRow()
-            if cur >= 0:
+            if cur >= 0 and not self._kept_table.isRowHidden(cur):
                 rows = [cur]
+        if not rows:
+            return
+        self._push_dedupe_undo()
         removed = 0
         for row in rows:
             if 0 <= row < len(self._report.kept):
                 self._report.kept.pop(row)
                 removed += 1
         if removed:
+            self._dedupe_has_manual_edits = True
             self._render_report()
-            self.toastRequested.emit(f"🗑 Usunięto {removed} pozycji z czystej listy")
+            self.toastRequested.emit(f"🗑 Usunięto {removed} pozycji z czystej listy (Ctrl+Z cofa)")
 
     def _apply_kept_table_filter(self) -> None:
         from src.models import parse_price_pln  # noqa: PLC0415
 
-        q = self._kept_search.text().strip().casefold() if hasattr(self, "_kept_search") else ""
+        raw_q = self._kept_search.text().strip() if hasattr(self, "_kept_search") else ""
+        inc_t, exc_t = parse_search_query(raw_q) if raw_q else ([], [])
         visible_cnt = 0
         total_pln = 0.0
         for row, entry in enumerate(self._report.kept):
-            hay = f"{entry.clean_name} {entry.extracted_volume} {entry.extracted_price} {entry.raw_line}".casefold()
-            hide = bool(q and q not in hay)
+            hay = normalize_search_text(f"{entry.clean_name} {entry.extracted_volume} {entry.extracted_kind} {entry.extracted_price} {entry.raw_line}")
+            hide = bool((inc_t or exc_t) and (any(t not in hay for t in inc_t) or any(t in hay for t in exc_t)))
             self._kept_table.setRowHidden(row, hide)
             if not hide:
                 visible_cnt += 1
@@ -1400,19 +1831,28 @@ class WishlistAndDedupeTab(QWidget):
                 if pr is not None:
                     total_pln += pr
         price_part = f" · ~{total_pln:.0f} zł" if total_pln > 0 else ""
-        cnt_part = f"{visible_cnt}/{len(self._report.kept)}" if q else str(len(self._report.kept))
+        cnt_part = f"{visible_cnt}/{len(self._report.kept)}" if raw_q else str(len(self._report.kept))
         self._kept_hdr.setText(f"2. Czysta lista — NIE masz tych perfum ({cnt_part}{price_part})")
+        self._update_clean_buttons()
 
     def _update_clean_buttons(self) -> None:
-        has_kept = len(self._report.kept) > 0
-        self._btn_copy_clean.setEnabled(has_kept)
-        self._btn_export_clean.setEnabled(has_kept)
+        visible_rows = [r for r in range(len(self._report.kept)) if not self._kept_table.isRowHidden(r)]
+        sm = self._kept_table.selectionModel()
+        sel_rows = [idx.row() for idx in sm.selectedRows() if not self._kept_table.isRowHidden(idx.row())] if sm else []
+        eff_cnt = len(sel_rows) if sel_rows else len(visible_rows)
+        has_eff = eff_cnt > 0
+        self._btn_copy_clean.setEnabled(has_eff)
+        self._btn_export_clean.setEnabled(has_eff)
         if hasattr(self, "_btn_remove_kept"):
-            self._btn_remove_kept.setEnabled(has_kept)
-        self._btn_save_shop.setEnabled(has_kept)
+            self._btn_remove_kept.setEnabled(bool(sel_rows) or (0 <= self._kept_table.currentRow() < len(self._report.kept)))
+        self._btn_save_shop.setEnabled(has_eff)
         if hasattr(self, "_btn_add_owned"):
-            self._btn_add_owned.setEnabled(has_kept)
-        self._btn_add_wl.setEnabled(has_kept)
+            lbl_o = f"🏆 Dodaj zazn. ({eff_cnt})" if sel_rows else f"🏆 Dodaj do Kolekcji ({eff_cnt})"
+            self._btn_add_owned.setText(lbl_o if has_eff else "🏆 Dodaj do Kolekcji")
+            self._btn_add_owned.setEnabled(has_eff)
+        lbl_w = f"⭐ Dodaj zazn. ({eff_cnt})" if sel_rows else f"⭐ Dodaj do Życzeń ({eff_cnt})"
+        self._btn_add_wl.setText(lbl_w if has_eff else "⭐ Dodaj do Listy Życzeń")
+        self._btn_add_wl.setEnabled(has_eff)
         self._btn_restore.setEnabled(len(self._report.removed) > 0)
 
     def _restore_selected_removed(self) -> None:
@@ -1429,14 +1869,18 @@ class WishlistAndDedupeTab(QWidget):
         ]
         if not restored_entries:
             return
+        self._dedupe_has_manual_edits = True
         self._report.kept.extend(reversed(restored_entries))
         self._report.kept.sort(key=lambda e: (e.source_line_no <= 0, e.source_line_no))
+        self._kept_table.horizontalHeader().setSortIndicatorShown(False)
         self._render_report()
         self.toastRequested.emit(f"↩ Przywrócono {len(restored_entries)} pozycji na czystą listę")
 
     def _current_kept_entries(self) -> list[CleanedPerfumeEntry]:
         out: list[CleanedPerfumeEntry] = []
         for row, entry in enumerate(self._report.kept):
+            if self._kept_table.isRowHidden(row):
+                continue
             cell = self._kept_table.item(row, 0)
             name = cell.text().strip() if cell else entry.clean_name
             if name:
@@ -1446,7 +1890,7 @@ class WishlistAndDedupeTab(QWidget):
         return out
 
     def _copy_kept_names(self) -> None:
-        entries = self._current_kept_entries()
+        entries = self._selected_or_all_kept()
         if not entries:
             return
         cb = QApplication.clipboard()
@@ -1457,7 +1901,7 @@ class WishlistAndDedupeTab(QWidget):
         self.toastRequested.emit(f"✓ Skopiowano {len(entries)} oczyszczonych nazw do schowka")
 
     def _export_kept_list(self) -> None:
-        entries = self._current_kept_entries()
+        entries = self._selected_or_all_kept()
         if not entries:
             return
         path, selected_filter = QFileDialog.getSaveFileName(
@@ -1498,7 +1942,7 @@ class WishlistAndDedupeTab(QWidget):
                 )
                 if reply != QMessageBox.StandardButton.Yes:
                     return
-        tmpl = "names" if ext in ("txt", "json") else "full"
+        tmpl = "names" if ext == "txt" else "full"
         try:
             save_export(temp_perfumes, path, ext, template=tmpl)
             self.toastRequested.emit(f"✓ Wyeksportowano {len(entries)} pozycji do {Path(path).name}")
@@ -1511,23 +1955,28 @@ class WishlistAndDedupeTab(QWidget):
             )
 
     def _add_kept_to_wishlist(self) -> None:
-        entries = self._current_kept_entries()
+        raw_entries = self._selected_or_all_kept()
+        if not raw_entries:
+            return
+        entries = self._filter_dedupe_duplicates(raw_entries, "wishlist")
         if not entries:
             return
+        for e in entries:
+            self._dedupe_added_keys.add(self._dedupe_entry_key(e))
+        self._render_report()
         self.addEntriesToWishlist.emit(entries, self._chk_enrich_wl.isChecked())
         win = self.window()
         if hasattr(win, "show_toast"):
             win.show_toast(
-                f"✓ Wysłano {len(entries)} pozycji na Listę Życzeń.",
+                f"✓ Wysłano {len(entries)} pozycji na Listę Życzeń (lista robocza zachowana).",
                 duration_ms=7000,
-                action_label="🧹 Wyczyść listę roboczą",
-                on_action=self.clear_dedupe_after_save,
+                action_label="→ Przejdź do Życzeń",
+                on_action=self.show_wishlist_subtab,
             )
         else:
             self.toastRequested.emit(
                 f"✓ Wysłano {len(entries)} pozycji na Listę Życzeń (lista robocza zachowana — możesz użyć „Wyczyść”)."
             )
-        self._subtabs.setCurrentIndex(1)
 
     def clear_dedupe_after_save(self) -> None:
         """Czyści wejście i raport deduplikacji po pomyślnym zapisie oferty do sklepu."""
@@ -1536,7 +1985,7 @@ class WishlistAndDedupeTab(QWidget):
         self._render_report()
 
     def _save_kept_to_shop(self) -> None:
-        entries = self._current_kept_entries()
+        entries = self._selected_or_all_kept()
         if not entries:
             return
         target_shop_id: int | None = None

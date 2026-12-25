@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 _MAX_PERFUME_RESULTS = 100
 _DEFAULT_HINT = (
-    "↑↓ Nawigacja · Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔/🛒 · Ctrl+D = Zamienniki · Ctrl+C = Kopiuj · > = komendy · @mam/@wl/@sklep"
+    "↑↓ Nawigacja · Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔/🛒 · Ctrl+O = Link · Ctrl+D = Zamienniki · Ctrl+C = Kopiuj · > = komendy · @mam/@wl/@sklep"
 )
 _FEATURED_CMD_KEYS = frozenset(
     {
@@ -127,28 +127,9 @@ class QuickJumpDialog(QDialog):
             label = f"🧴 {p.display_title}{tier_txt}{meta_txt}  —  {scope}"
             title_norm = normalize_search_text(p.display_title)
             primary_hay = normalize_search_text(f"{p.display_title} {p.brand} {scope} {' '.join(p.user_tags)}")
-            full_hay = normalize_search_text(
-                " ".join(
-                    [
-                        primary_hay,
-                        p.official_name,
-                        p.raw_input,
-                        p.perfumer,
-                        p.family,
-                        p.subfamily,
-                        p.release_year,
-                        p.gender,
-                        p.concentration,
-                        p.volume,
-                        p.item_kind,
-                        p.price,
-                        f"tier {p.tier}" if p.tier else "",
-                        " ".join(a.name for a in p.accords),
-                        " ".join(p.notes.all_notes()),
-                        p.user_notes,
-                    ]
-                )
-            )
+            from src.collection_filter import build_search_haystack  # noqa: PLC0415
+
+            full_hay = build_search_haystack(p)
             self._perfume_entries.append((p, label, title_norm, primary_hay, full_hay))
 
         root = QVBoxLayout(self)
@@ -189,17 +170,17 @@ class QuickJumpDialog(QDialog):
                 lt = getattr(data[1], "list_type", "owned")
                 if lt == "owned":
                     self._hint_lbl.setText(
-                        "Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔ Arena · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj nazwę"
+                        "Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔ Arena · Ctrl+O = Link · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj"
                     )
                     return
                 if lt == "wishlist":
                     self._hint_lbl.setText(
-                        "Enter = Otwórz · Alt+Enter = ⚔ Arena · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj nazwę"
+                        "Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔ Arena · Ctrl+O = Link · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj"
                     )
                     return
                 if lt == "shop":
                     self._hint_lbl.setText(
-                        "Enter = Otwórz · Alt+Enter = 🛒 Koszyk · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj nazwę"
+                        "Enter = Otwórz · Alt+Enter = 🛒 Koszyk · Ctrl+O = Link · Ctrl+D = 🔍 Zamienniki · Ctrl+C = Kopiuj"
                     )
                     return
         self._hint_lbl.setText(_DEFAULT_HINT)
@@ -219,13 +200,13 @@ class QuickJumpDialog(QDialog):
                     data = cur.data(Qt.ItemDataRole.UserRole)
                     if isinstance(data, tuple) and len(data) == 2 and data[0] == "perfume":
                         target_p = data[1]
-                        if getattr(target_p, "list_type", "owned") == "owned":
+                        if getattr(target_p, "list_type", "owned") in ("owned", "wishlist"):
                             self.selected_action = ("wear_today", target_p)
                             self.accept()
                             return True
-                        self._hint_lbl.setText("ℹ Szybkie logowanie noszenia działa tylko dla zapachów z Mojej Kolekcji.")
+                        self._hint_lbl.setText("ℹ Szybkie logowanie noszenia działa dla Kolekcji i Listy Życzeń.")
                         return True
-                    self._hint_lbl.setText("ℹ Wybierz perfum z Mojej Kolekcji, aby zalogować noszenie.")
+                    self._hint_lbl.setText("ℹ Wybierz perfum z Kolekcji lub Listy Życzeń, aby zalogować noszenie.")
                     return True
             if (
                 event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
@@ -265,6 +246,24 @@ class QuickJumpDialog(QDialog):
                         self._hint_lbl.setText(f"📋 Skopiowano do schowka: {target_p.display_title}")
                         return True
             if (
+                event.key() == Qt.Key.Key_O
+                and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            ):
+                cur = self.list_widget.currentItem()
+                if cur is not None:
+                    data = cur.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(data, tuple) and len(data) == 2 and data[0] == "perfume":
+                        target_p = data[1]
+                        link = getattr(target_p, "primary_link", "") or ""
+                        if link:
+                            from src.enrichment import open_external_url  # noqa: PLC0415
+
+                            open_external_url(link)
+                            self._hint_lbl.setText(f"↗ Otwarto link dla: {target_p.display_title}")
+                            return True
+                        self._hint_lbl.setText("ℹ Ten zapach nie ma jeszcze przypisanego linku zewnętrznego.")
+                        return True
+            if (
                 event.key() == Qt.Key.Key_D
                 and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             ):
@@ -290,21 +289,25 @@ class QuickJumpDialog(QDialog):
         raw_s = (raw_query or "").strip()
         cmd_only = raw_s.startswith(">")
         cleaned = raw_s[1:].strip() if cmd_only else raw_s
-        scope_filter = ""
+        scope_filters: set[str] = set()
+        shop_filters: list[str] = []
         cleaned_tokens: list[str] = []
         for tok in cleaned.split():
             low_tok = tok.casefold()
             if not cmd_only and low_tok in ("@mam", "@kolekcja", "@owned"):
-                scope_filter = "owned"
+                scope_filters.add("owned")
             elif not cmd_only and low_tok in ("@wl", "@zyczenia", "@życzenia", "@wishlist"):
-                scope_filter = "wishlist"
+                scope_filters.add("wishlist")
             elif not cmd_only and low_tok in ("@sklep", "@sklepy", "@shop"):
-                scope_filter = "shop"
+                scope_filters.add("shop")
+            elif not cmd_only and low_tok.startswith("@") and len(low_tok) > 1:
+                scope_filters.add("shop")
+                shop_filters.append(normalize_search_text(tok[1:]))
             else:
                 cleaned_tokens.append(tok)
-        raw_tokens = [t for t in normalize_search_text(" ".join(cleaned_tokens)).split() if t]
-        inc_tokens = [t for t in raw_tokens if not t.startswith("-")]
-        exc_tokens = [t[1:] for t in raw_tokens if t.startswith("-") and len(t) > 1]
+        from src.collection_filter import parse_search_query  # noqa: PLC0415
+
+        inc_tokens, exc_tokens = parse_search_query(" ".join(cleaned_tokens))
         exc_patterns = _compile_exclude_patterns(exc_tokens)
 
         self.list_widget.clear()
@@ -316,7 +319,7 @@ class QuickJumpDialog(QDialog):
 
         matched_cmds = (
             [(ck, lbl) for ck, lbl, hay in self._cmd_entries if _match_tokens(hay)]
-            if not scope_filter
+            if not scope_filters
             else []
         )
 
@@ -324,8 +327,12 @@ class QuickJumpDialog(QDialog):
         if not cmd_only:
             full_q = " ".join(inc_tokens)
             for p, label, title_norm, primary_hay, full_hay in self._perfume_entries:
-                if scope_filter and p.list_type != scope_filter:
+                if scope_filters and p.list_type not in scope_filters:
                     continue
+                if shop_filters and p.list_type == "shop":
+                    sn = normalize_search_text(p.shop_name or "")
+                    if not any(sf in sn for sf in shop_filters):
+                        continue
                 if not _match_tokens(full_hay):
                     continue
                 rec_pos = self._recent_rank.get(int(p.id), 9999) if p.id is not None else 9999
@@ -358,7 +365,7 @@ class QuickJumpDialog(QDialog):
         if cmd_only:
             _add_cmds(matched_cmds)
             overflow = 0
-        elif scope_filter:
+        elif scope_filters:
             overflow = _add_perfumes()
         elif not inc_tokens and not exc_tokens:
             shown_recent_cmd_keys: set[str] = set()

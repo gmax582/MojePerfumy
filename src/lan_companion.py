@@ -70,7 +70,18 @@ button.pri{{background:#e5b55c;color:#111;border:none;font-weight:700}}
   <input id="q" placeholder="Szukaj (np. dior irys -oud)..." oninput="render(true)" style="flex:1;min-width:150px">
   <select id="lf" onchange="render(true)"><option value="owned">Kolekcja</option><option value="">Wszystkie</option><option value="wishlist">Życzenia</option><option value="shop">Sklepy</option></select>
   <select id="tf" onchange="render(true)"><option value="">Tier</option><option value="S">S</option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option></select>
+  <select id="sf" onchange="render(true)"><option value="">Sezon</option><option value="winter">Zima</option><option value="spring">Wiosna</option><option value="summer">Lato</option><option value="autumn">Jesień</option></select>
+  <select id="kf" onchange="render(true)"><option value="">Forma</option><option value="Flakon">Flakon</option><option value="Odlewka">Odlewka</option><option value="Próbka">Próbka</option></select>
+  <label class="meta" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="he" onchange="render(true)">Ukryj 0%</label>
   <select id="so" onchange="render(true)"><option value="">Sortuj</option><option value="rt">Ocena ↓</option><option value="ph">zł/100ml ↑</option><option value="n">A–Z</option></select>
+</div>
+<div class="card" style="padding:8px 10px;margin-top:6px">
+  <div class="row" style="margin-top:0;align-items:center">
+    <span class="meta">Kalkulator zł/100ml:</span>
+    <input id="calc_pr" type="number" step="0.5" placeholder="Cena zł" style="width:92px" oninput="calcP100()">
+    <input id="calc_ml" type="number" step="0.5" placeholder="ml" style="width:72px" oninput="calcP100()">
+    <span id="calc_out" class="meta">—</span>
+  </div>
 </div>
 <div id="cnt" class="meta" style="margin-bottom:6px"></div>
 <div id="list"></div>
@@ -87,17 +98,25 @@ async function load(showFeedback=false){{
   ITEMS=await r.json();render(true);
   if(showFeedback)document.getElementById('msg').textContent=`✓ Odświeżono listę (${{ITEMS.length}} pozycji)`;
 }}
+function calcP100(){{
+  const pr=parseFloat(document.getElementById('calc_pr').value),ml=parseFloat(document.getElementById('calc_ml').value);
+  document.getElementById('calc_out').textContent=(pr>0&&ml>0)?((pr/ml*100).toFixed(0)+' zł / 100 ml'):'—';
+}}
 function render(resetLimit=true){{
   if(resetLimit)currentLimit=PAGE_SIZE;
   const rawTokens=norm(document.getElementById('q').value.trim()).split(/\\s+/).filter(Boolean);
   const inc=rawTokens.filter(t=>!t.startsWith('-'));
   const exc=rawTokens.filter(t=>t.startsWith('-')&&t.length>1).map(t=>t.slice(1));
   const lf=document.getElementById('lf').value,tf=document.getElementById('tf').value,so=document.getElementById('so').value;
+  const sf=document.getElementById('sf').value,kf=document.getElementById('kf').value,he=document.getElementById('he').checked;
   const rows=ITEMS.filter(x=>{{
     if(lf&&(x.list_type||'owned')!==lf)return false;
     if(tf&&(x.tier||'')!==tf)return false;
+    if(kf&&(x.item_kind||'').toLowerCase()!==kf.toLowerCase())return false;
+    if(he&&x.remaining_pct===0)return false;
+    if(sf&&!((x.seasons&&x.seasons[sf]>=60)))return false;
     if(!inc.length&&!exc.length)return true;
-    const hay=norm([x.name,x.brand||'',x.tier||'',x.volume||'',x.shop_name||'',x.user_notes||'',(x.accords||[]).join(' '),(x.notes||[]).join(' ')].join(' '));
+    const hay=norm([x.name,x.brand||'',x.tier||'',x.volume||'',x.item_kind||'',x.shop_name||'',x.user_notes||'',(x.accords||[]).join(' '),(x.notes||[]).join(' '),(x.top||[]).join(' '),(x.mid||[]).join(' '),(x.bas||[]).join(' ')].join(' '));
     return inc.every(t=>hay.includes(t))&&exc.every(t=>!hay.includes(t));
   }});
   if(so==='rt')rows.sort((a,b)=>(b.user_rating??-1)-(a.user_rating??-1));
@@ -118,10 +137,12 @@ function render(resetLimit=true){{
       <button onclick="logWearWithNote(${{x.id}},'fade','Zanik')">💨 Zanik</button>
       <button onclick="logNote(${{x.id}})">📝 Notatka</button>
     </div>`:'';
+    const hasPyr=(x.top&&x.top.length)||(x.mid&&x.mid.length)||(x.bas&&x.bas.length)||(x.gen&&x.gen.length);
+    const pyrHtml=hasPyr?`<details class="meta" style="margin-top:4px"><summary>Piramida nut</summary>${{x.top&&x.top.length?`<div>Głowa: ${{esc(x.top.join(', '))}}</div>`:''}}${{x.mid&&x.mid.length?`<div>Serce: ${{esc(x.mid.join(', '))}}</div>`:''}}${{x.bas&&x.bas.length?`<div>Baza: ${{esc(x.bas.join(', '))}}</div>`:''}}${{x.gen&&x.gen.length?`<div>Ogólne: ${{esc(x.gen.join(', '))}}</div>`:''}}</details>`:(x.notes&&x.notes.length?`<div class="meta">Nuty: ${{esc(x.notes.join(', '))}}</div>`:'');
     return `<div class="card">
-    <b>${{esc(x.name)}}</b> <span class="meta">${{esc(x.tier||'')}} ${{esc(x.volume||'')}}${{x.remaining_pct!==null&&x.remaining_pct!==undefined?' · '+x.remaining_pct+'%':''}}${{scope}}${{rt}}${{fr}}${{ph}}${{pr}}</span>
+    <b>${{esc(x.name)}}</b> <span class="meta">${{esc(x.tier||'')}} ${{esc(x.item_kind||'')}} ${{esc(x.volume||'')}}${{x.remaining_pct!==null&&x.remaining_pct!==undefined?' · '+x.remaining_pct+'%':''}}${{scope}}${{rt}}${{fr}}${{ph}}${{pr}}</span>
     ${{x.accords&&x.accords.length?`<div class="meta">${{esc(x.accords.join(', '))}}</div>`:''}}
-    ${{x.notes&&x.notes.length?`<div class="meta">Nuty: ${{esc(x.notes.join(', '))}}</div>`:''}}
+    ${{pyrHtml}}
     ${{x.user_notes?`<div class="meta">${{esc(x.user_notes)}}</div>`:''}}
     ${{acts}}
   </div>`;
@@ -202,6 +223,7 @@ class _CompanionHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "forbidden"})
             return
         if parsed.path in ("/", "/index.html"):
+            self.server.companion.record_request(f"GET {parsed.path}")  # type: ignore[attr-defined]
             body = _companion_page_html(self.server.companion.token).encode("utf-8")  # type: ignore[attr-defined]
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -212,6 +234,7 @@ class _CompanionHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if parsed.path == "/api/items":
+            self.server.companion.record_request("GET /api/items")  # type: ignore[attr-defined]
             items = self.server.companion.snapshot_items()  # type: ignore[attr-defined]
             self._send_json(200, items)
             return
@@ -257,6 +280,7 @@ class _CompanionHandler(BaseHTTPRequestHandler):
             if not comp.has_owned_item(pid):
                 self._send_json(404, {"error": "nieznany zapach w kolekcji"})
                 return
+            comp.record_request(f"POST /api/wear #{pid}")
             comp.wearLogged.emit(pid, etype, content)
             self._send_json(200, {"ok": True})
             return
@@ -268,6 +292,7 @@ class _CompanionHandler(BaseHTTPRequestHandler):
             if comp.has_wishlist_name(name):
                 self._send_json(409, {"error": "już na liście życzeń"})
                 return
+            comp.record_request("POST /api/wishlist")
             comp.record_wishlist_name(name)
             comp.wishlistAddRequested.emit(name)
             self._send_json(200, {"ok": True})
@@ -289,9 +314,19 @@ class LanCompanionServer(QObject):
         self._snapshot: list[dict[str, object]] = []
         self._owned_ids: set[int] = set()
         self._wishlist_names: set[str] = set()
+        self.request_count: int = 0
+        self.last_event_text: str = ""
         self.token: str = ""
         self.port: int = 0
         self.bind_host: str = "127.0.0.1"
+
+    def record_request(self, label: str) -> None:
+        from datetime import UTC, datetime  # noqa: PLC0415
+
+        ts = datetime.now(tz=UTC).astimezone().strftime("%H:%M:%S")
+        with self._lock:
+            self.request_count += 1
+            self.last_event_text = f"{ts} ({label})"
 
     @property
     def is_running(self) -> bool:
@@ -304,7 +339,7 @@ class LanCompanionServer(QObject):
         shown_ip = _local_lan_ip() if self.bind_host == "0.0.0.0" else self.bind_host
         return f"http://{shown_ip}:{self.port}/?token={self.token}"
 
-    def set_items_snapshot(self, perfumes: list[Perfume]) -> None:
+    def set_items_snapshot(self, perfumes: list[Perfume], *, include_private: bool = True) -> None:
         from src.models import effective_perfumehub_price_per_100ml  # noqa: PLC0415
 
         snap = []
@@ -312,7 +347,7 @@ class LanCompanionServer(QObject):
             if p.id is None:
                 continue
             ph_best = effective_perfumehub_price_per_100ml(p.metrics)
-            raw_un = (p.user_notes or "").strip()
+            raw_un = (p.user_notes or "").strip() if include_private else ""
             snap.append(
                 {
                     "id": int(p.id),
@@ -320,16 +355,24 @@ class LanCompanionServer(QObject):
                     "shop_name": p.shop_name,
                     "name": p.display_title,
                     "brand": p.brand,
-                    "tier": p.tier,
+                    "tier": p.tier if include_private else "",
                     "volume": p.volume,
-                    "remaining_pct": p.remaining_pct,
-                    "user_rating": round(float(p.user_rating), 1) if (p.user_rating or 0.0) > 0 else None,
+                    "remaining_pct": p.remaining_pct if include_private else None,
+                    "user_rating": (
+                        round(float(p.user_rating), 1) if (include_private and (p.user_rating or 0.0) > 0) else None
+                    ),
                     "fragrantica_rating": round(float(p.metrics.fragrantica_rating), 2) if p.metrics.fragrantica_rating else None,
-                    "price": p.price,
+                    "price": p.price if include_private else "",
                     "ph_per_100ml": round(float(ph_best), 0) if ph_best else None,
+                    "item_kind": p.item_kind or "",
+                    "seasons": dict(p.metrics.seasons) if p.metrics.seasons else {},
                     "accords": [a.name for a in p.accords[:4]],
                     "notes": p.notes.all_notes()[:8],
-                    "user_notes": (raw_un[:240].rstrip() + "…") if len(raw_un) > 240 else raw_un,
+                    "top": list(p.notes.top),
+                    "mid": list(p.notes.middle),
+                    "bas": list(p.notes.base),
+                    "gen": list(getattr(p.notes, "general", []) or []),
+                    "user_notes": (raw_un[:600].rstrip() + "…") if len(raw_un) > 600 else raw_un,
                 }
             )
         owned_ids = {int(p.id) for p in perfumes if p.id is not None and p.list_type == "owned"}
@@ -358,11 +401,11 @@ class LanCompanionServer(QObject):
         with self._lock:
             return list(self._snapshot)
 
-    def start(self, *, port: int = 0, allow_lan: bool = False) -> bool:
+    def start(self, *, port: int = 0, allow_lan: bool = False, fixed_token: str = "") -> bool:
         if self._server is not None:
             return True
         host = "0.0.0.0" if allow_lan else "127.0.0.1"
-        self.token = secrets.token_urlsafe(16)
+        self.token = fixed_token.strip() if fixed_token.strip() else secrets.token_urlsafe(16)
         self.bind_host = host
         try:
             srv = _CompanionHTTPServer((host, int(port)), self)

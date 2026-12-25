@@ -137,6 +137,7 @@ class UndoController:
                             (old_lt, bucket_sid, now, int(pid), pid_prof),
                         )
                     old_buckets.add((cur_lt, cur_sid if cur_lt == "shop" else None))
+                    affected_lists.add(cur_lt)
                 affected_lists.add(old_lt)
                 restored_by_bucket.setdefault((old_lt, bucket_sid), []).append((old_rank, int(pid)))
                 restored_count += 1

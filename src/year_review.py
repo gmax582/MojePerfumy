@@ -30,9 +30,15 @@ class YearReviewReport:
     top_worn: list[tuple[str, int]] = field(default_factory=list)
     top_accords: list[tuple[str, int]] = field(default_factory=list)
     top_discovery: str = ""
+    top_discovery_id: int | None = None
     spent_pln: float = 0.0
+    shipping_pln: float = 0.0
     recovered_pln: float = 0.0
     top_worn_ids: list[int] = field(default_factory=list)
+
+    @property
+    def net_pln(self) -> float:
+        return round(self.spent_pln + self.shipping_pln - self.recovered_pln, 2)
 
 
 _MONTH_NAMES_PL: tuple[str, ...] = (
@@ -142,19 +148,24 @@ def build_year_review(
     ]
     tier_rank = {"S": 0, "A": 1, "B": 2, "C": 3, "D": 4, "": 5}
     top_disc = ""
+    top_disc_id: int | None = None
     if added:
         best_p = min(added, key=lambda p: (tier_rank.get(p.tier, 5), -p.user_rating, p.rank_position))
         top_disc = best_p.display_title
+        top_disc_id = int(best_p.id) if best_p.id is not None else None
 
     spent = 0.0
+    shipping = 0.0
     recovered = 0.0
     for tx in transactions:
         if tx.status not in ("completed", "delivered"):
             continue
         if _in_period(tx.tx_date, year, quarter, month=month, all_time=all_time) is None:
             continue
-        if tx.tx_type in ("buy", "shipping"):
+        if tx.tx_type == "buy":
             spent += float(tx.amount_pln or 0.0)
+        elif tx.tx_type == "shipping":
+            shipping += float(tx.amount_pln or 0.0)
         elif tx.tx_type == "sell":
             recovered += float(tx.amount_pln or 0.0)
 
@@ -172,7 +183,9 @@ def build_year_review(
         top_worn=top_worn,
         top_accords=[(accord_labels.get(k, k), cnt) for k, cnt in accord_counter.most_common(5)],
         top_discovery=top_disc,
+        top_discovery_id=top_disc_id,
         spent_pln=round(spent, 2),
+        shipping_pln=round(shipping, 2),
         recovered_pln=round(recovered, 2),
         top_worn_ids=top_worn_ids,
     )
@@ -188,8 +201,11 @@ def format_year_review_markdown(rep: YearReviewReport) -> str:
     ]
     if rep.top_discovery:
         lines.append(f"- Odkrycie okresu: **{rep.top_discovery}**")
-    if rep.spent_pln > 0 or rep.recovered_pln > 0:
-        lines.append(f"- Finanse: wydatki **{rep.spent_pln:.2f} zł**, odzysk **{rep.recovered_pln:.2f} zł**")
+    if rep.spent_pln > 0 or rep.shipping_pln > 0 or rep.recovered_pln > 0:
+        ship_part = f", wysyłki **{rep.shipping_pln:.2f} zł**" if rep.shipping_pln > 0 else ""
+        lines.append(
+            f"- Finanse: zakupy **{rep.spent_pln:.2f} zł**{ship_part}, odzysk **{rep.recovered_pln:.2f} zł**, netto **{rep.net_pln:.2f} zł**"
+        )
     if rep.top_worn:
         lines.append("\n### Top najczęściej noszone")
         lines.extend(f"{i}. **{name}** — {cnt}×" for i, (name, cnt) in enumerate(rep.top_worn, start=1))
@@ -199,7 +215,12 @@ def format_year_review_markdown(rep: YearReviewReport) -> str:
     return "\n".join(lines)
 
 
-def render_year_review_card(rep: YearReviewReport, *, palette: ThemePalette = DARK_PALETTE) -> QImage:
+def render_year_review_card(
+    rep: YearReviewReport,
+    *,
+    profile_name: str = "",
+    palette: ThemePalette = DARK_PALETTE,
+) -> QImage:
     w, h = 720, 520
     img = QImage(w, h, QImage.Format.Format_ARGB32)
     img.fill(QColor(palette.bg))
@@ -210,7 +231,8 @@ def render_year_review_card(rep: YearReviewReport, *, palette: ThemePalette = DA
         p.drawRoundedRect(QRect(12, 12, w - 24, h - 24), 16, 16)
         p.setFont(QFont("Segoe UI", 22, QFont.Weight.Bold))
         p.setPen(QColor(palette.accent))
-        hdr = p.fontMetrics().elidedText(f"✨ Perfume Wrapped — {rep.period_label}", Qt.TextElideMode.ElideRight, w - 72)
+        prof_suf = f" · {profile_name}" if profile_name else ""
+        hdr = p.fontMetrics().elidedText(f"✨ Perfume Wrapped — {rep.period_label}{prof_suf}", Qt.TextElideMode.ElideRight, w - 72)
         p.drawText(QRect(36, 28, w - 72, 42), Qt.AlignmentFlag.AlignLeft, hdr)
         p.setFont(QFont("Segoe UI", 11))
         p.setPen(QColor(palette.text))
@@ -220,9 +242,10 @@ def render_year_review_card(rep: YearReviewReport, *, palette: ThemePalette = DA
         )
         p.drawText(QRect(36, 82, w - 72, 26), Qt.AlignmentFlag.AlignLeft, p.fontMetrics().elidedText(stats_line, Qt.TextElideMode.ElideRight, w - 72))
         y = 118
-        if rep.spent_pln > 0 or rep.recovered_pln > 0:
+        if rep.spent_pln > 0 or rep.shipping_pln > 0 or rep.recovered_pln > 0:
             p.setPen(QColor(palette.text_muted))
-            fin_line = f"Finanse (zrealizowane): wydatki {rep.spent_pln:.2f} zł  ·  odzysk {rep.recovered_pln:.2f} zł"
+            ship_part = f" + wys. {rep.shipping_pln:.2f} zł" if rep.shipping_pln > 0 else ""
+            fin_line = f"Finanse: zakupy {rep.spent_pln:.2f} zł{ship_part} · odzysk {rep.recovered_pln:.2f} zł · netto {rep.net_pln:.2f} zł"
             p.drawText(
                 QRect(36, y, w - 72, 24),
                 Qt.AlignmentFlag.AlignLeft,
@@ -231,19 +254,20 @@ def render_year_review_card(rep: YearReviewReport, *, palette: ThemePalette = DA
             y += 30
         else:
             y += 12
-        p.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
-        p.setPen(QColor(palette.accent))
-        p.drawText(QRect(36, y, w - 72, 28), Qt.AlignmentFlag.AlignLeft, "Top najczęściej noszone:")
-        y += 32
-        p.setFont(QFont("Segoe UI", 12))
-        p.setPen(QColor(palette.text))
-        for i, (name, cnt) in enumerate(rep.top_worn[:5], start=1):
-            line = p.fontMetrics().elidedText(f"{i}. {name} ({cnt}×)", Qt.TextElideMode.ElideRight, w - 88)
-            p.drawText(QRect(44, y, w - 88, 28), Qt.AlignmentFlag.AlignLeft, line)
-            y += 30
+        if rep.top_worn:
+            p.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
+            p.setPen(QColor(palette.accent))
+            p.drawText(QRect(36, y, w - 72, 28), Qt.AlignmentFlag.AlignLeft, "Top najczęściej noszone:")
+            y += 32
+            p.setFont(QFont("Segoe UI", 12))
+            p.setPen(QColor(palette.text))
+            for i, (name, cnt) in enumerate(rep.top_worn[:5], start=1):
+                line = p.fontMetrics().elidedText(f"{i}. {name} ({cnt}×)", Qt.TextElideMode.ElideRight, w - 88)
+                p.drawText(QRect(44, y, w - 88, 28), Qt.AlignmentFlag.AlignLeft, line)
+                y += 30
         if rep.top_accords:
             y += 8
-            acc_txt = "Akordy: " + ", ".join(f"{name} ({cnt}×)" for name, cnt in rep.top_accords[:4])
+            acc_txt = "Akordy: " + ", ".join(f"{name} ({cnt}×)" for name, cnt in rep.top_accords[:5])
             p.setFont(QFont("Segoe UI", 11))
             p.setPen(QColor(palette.blue))
             p.drawText(QRect(36, y, w - 72, 26), Qt.AlignmentFlag.AlignLeft, p.fontMetrics().elidedText(acc_txt, Qt.TextElideMode.ElideRight, w - 72))
@@ -255,7 +279,8 @@ def render_year_review_card(rep: YearReviewReport, *, palette: ThemePalette = DA
             p.drawText(QRect(36, min(y + 6, 428), w - 72, 28), Qt.AlignmentFlag.AlignLeft, disc)
         p.setFont(QFont("Segoe UI", 11))
         p.setPen(QColor(palette.text_muted))
-        p.drawText(QRect(36, 468, w - 72, 26), Qt.AlignmentFlag.AlignLeft, "MojePerfumy — Rocznik Kolekcjonera")
+        footer = f"MojePerfumy — {profile_name}" if profile_name else "MojePerfumy — Rocznik Kolekcjonera"
+        p.drawText(QRect(36, 468, w - 72, 26), Qt.AlignmentFlag.AlignLeft, footer)
     finally:
         p.end()
     return img

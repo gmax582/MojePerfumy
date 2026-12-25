@@ -253,7 +253,7 @@ def test_v22_5_cart_optimizer_replace_shipping_and_ledger_receive() -> None:
                 if it is not None and it.data(Qt.ItemDataRole.UserRole) == tx_buy.id:
                     ldlg._tx_table.selectRow(r)
                     break
-            ldlg._on_receive_package()
+            ldlg._on_receive_package(confirm=False)
             assert any(o.id == p_wl.id for o in ldlg._owned)
             assert ldlg._perfumes_by_id[int(p_wl.id)].list_type == "owned"
             assert ldlg.collection_changed is True
@@ -310,8 +310,8 @@ def test_v22_7_detail_panel_multiword_shift_and_alert_visibility() -> None:
         panel.termFilterClicked.connect(terms.append)
         panel._on_meta_brand_clicked(_make_shift_click())
         panel._on_specs_perfumer_clicked(_make_shift_click())
-        assert terms[0] == "-Parfums -de -Marly"
-        assert terms[1] == "-Julien -Rasquinet"
+        assert terms[0] == '-"Parfums de Marly"'
+        assert terms[1] == '-"Julien Rasquinet"'
 
         panel._spec_dirty = True
         panel.discard_pending_edits()

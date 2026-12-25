@@ -212,6 +212,7 @@ SCHEMA_DDL: tuple[str, ...] = (
         notes TEXT NOT NULL DEFAULT '',
         shipping_cost_pln REAL NOT NULL DEFAULT 0.0,
         free_shipping_threshold_pln REAL DEFAULT NULL,
+        store_url TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT ''
     )
@@ -654,6 +655,10 @@ def migrate_connection_schema(
         with conn:
             conn.execute("ALTER TABLE shops ADD COLUMN free_shipping_threshold_pln REAL DEFAULT NULL")
         _log.info("Dodano kolumnę free_shipping_threshold_pln do tabeli shops.")
+    if "store_url" not in shop_cols:
+        with conn:
+            conn.execute("ALTER TABLE shops ADD COLUMN store_url TEXT NOT NULL DEFAULT ''")
+        _log.info("Dodano kolumnę store_url do tabeli shops.")
 
     # Przypisz osierocone pozycje sklepowe przed założeniem indeksów / sprawdzeniem FK
     migrated_shops: list[tuple[int, int]] = []

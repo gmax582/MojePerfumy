@@ -7,10 +7,12 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -259,6 +261,38 @@ class DetailPanelSectionsMixin:
             self._similar_hdr.hide()
             self._similar_holder.hide()
 
+    def _apply_ph_variant_to_user_fields(self, label: str, price_pln: float) -> None:
+        if self._perfume is None:
+            return
+        prev_fields: dict[str, object] = {}
+        if label and self._perfume.volume != label.strip():
+            prev_fields["volume"] = self._perfume.volume
+            self._volume_edit.setText(label.strip())
+        if price_pln > 0:
+            new_price = f"{price_pln:.2f}".rstrip("0").rstrip(".") + " zł"
+            if self._perfume.price != new_price:
+                prev_fields["price"] = self._perfume.price
+                self._price_edit.setText(new_price)
+        if prev_fields:
+            self._save_timer.stop()
+            self._flush_user_edits()
+            if hasattr(self, "userFieldUndoSnapshot"):
+                self.userFieldUndoSnapshot.emit(self._perfume, prev_fields, "Ustawiono pojemność i cenę z wariantu PerfumeHub")
+
+    def _show_ph_variant_menu(self, btn: QPushButton, pos, label: str, price_pln: float, url: str) -> None:
+        menu = QMenu(btn)
+        act_apply = menu.addAction("↳ Ustaw jako moją pojemność i cenę")
+        act_open = menu.addAction("↗ Otwórz w przeglądarce") if url.startswith(("http://", "https://")) else None
+        chosen = menu.exec(btn.mapToGlobal(pos))
+        if chosen == act_apply:
+            self._apply_ph_variant_to_user_fields(label, price_pln)
+        elif act_open is not None and chosen == act_open:
+            open_external_url(url)
+
+    def _expand_cross_shop_offers(self, perfume: Perfume) -> None:
+        self._show_all_cross_shop_offers = True
+        self._render_cross_shop_offers(perfume)
+
     def _render_similar_chips(self, names: list[str], *, limit: int | None = 8) -> None:
         clear_layout_widgets(self._similar_flow)
         owned_names: set[str] = set()
@@ -309,7 +343,11 @@ class DetailPanelSectionsMixin:
         skip_db_history: bool = False,
     ) -> None:
         p_pal = self._palette
-        if not (preserve_url_input and self._ph_url_edit.hasFocus()):
+        cur_url_txt = self._ph_url_edit.text().strip()
+        keep_dirty_url = preserve_url_input and (
+            self._ph_url_edit.hasFocus() or (cur_url_txt and cur_url_txt != (perfume.perfumehub_url or "").strip())
+        )
+        if not keep_dirty_url:
             self._ph_err_lbl.hide()
             self._btn_ph_clear.setVisible(bool(perfume.perfumehub_url))
             self._ph_url_edit.setText(perfume.perfumehub_url)
@@ -371,10 +409,22 @@ class DetailPanelSectionsMixin:
                 vbtn.setStyleSheet("padding: 2px 8px; font-size: 10.5px;")
                 if v_url.startswith(("http://", "https://")):
                     vbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-                    vbtn.setToolTip(f"Otwórz ofertę w przeglądarce: {v_url}")
-                    vbtn.clicked.connect(lambda _=False, u=v_url: open_external_url(u))
+                    vbtn.setToolTip(f"Otwórz ofertę w przeglądarce: {v_url}\n(Shift+klik lub PPM: ustaw jako moją poj./cenę)")
+                    vbtn.clicked.connect(
+                        lambda _=False, u=v_url, l_txt=lbl, pr_v=pr_val: (
+                            self._apply_ph_variant_to_user_fields(l_txt, pr_v)
+                            if (QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+                            else open_external_url(u)
+                        )
+                    )
                 else:
-                    vbtn.setEnabled(False)
+                    vbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    vbtn.setToolTip("Kliknij, aby ustawić pojemność i cenę z tego wariantu")
+                    vbtn.clicked.connect(lambda _=False, l_txt=lbl, pr_v=pr_val: self._apply_ph_variant_to_user_fields(l_txt, pr_v))
+                vbtn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                vbtn.customContextMenuRequested.connect(
+                    lambda pos, b=vbtn, l_txt=lbl, pr_v=pr_val, u=v_url: self._show_ph_variant_menu(b, pos, l_txt, pr_v, u)
+                )
                 self._price_variants_flow.addWidget(vbtn)
             self._price_variants_holder.show()
         elif view.variants_text:
@@ -463,7 +513,9 @@ class DetailPanelSectionsMixin:
             rate = (pr / vl) * 100.0 if (pr is not None and vl is not None and vl > 0) else 1e9
             sortable_offers.append((rate, sp))
         sortable_offers.sort(key=lambda pair: pair[0])
-        for idx, (_rate, sp) in enumerate(sortable_offers[:5]):
+        show_all_offers = bool(getattr(self, "_show_all_cross_shop_offers", False))
+        shown_offers = sortable_offers if show_all_offers else sortable_offers[:5]
+        for idx, (_rate, sp) in enumerate(shown_offers):
             btn = QPushButton(escape_qt_mnemonic(f"🏪 {sp.shop_name or 'Sklep'}"))
             btn.setProperty("variant", "ghost")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -474,11 +526,13 @@ class DetailPanelSectionsMixin:
             )
             btn.clicked.connect(lambda _=False, sid=int(sp.id): self.shopOfferClicked.emit(sid))
             self._shop_offers_flow.addWidget(btn)
-        if len(sortable_offers) > 5:
-            more_lbl = QLabel(f"+{len(sortable_offers) - 5} więcej ofert")
-            more_lbl.setProperty("muted", True)
-            more_lbl.setStyleSheet("font-size: 10.5px; padding: 2px 4px; background: transparent;")
-            self._shop_offers_flow.addWidget(more_lbl)
+        if not show_all_offers and len(sortable_offers) > 5:
+            btn_more = QPushButton(f"＋ Pokaż wszystkie ({len(sortable_offers)})")
+            btn_more.setProperty("variant", "ghost")
+            btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_more.setStyleSheet("font-size: 10.5px; padding: 2px 6px; background: transparent;")
+            btn_more.clicked.connect(lambda _=False, pf=perfume: self._expand_cross_shop_offers(pf))
+            self._shop_offers_flow.addWidget(btn_more)
         self._shop_offers_holder.setVisible(bool(sortable_offers))
 
     def _render_collection_overlap(self, perfume: Perfume) -> None:

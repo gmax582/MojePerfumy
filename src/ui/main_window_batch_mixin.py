@@ -69,17 +69,22 @@ class MainWindowBatchMixin:
         list_type: str,
         *,
         tier: str | None = None,
+        user_rating: float | None = None,
         item_kind: str | None = None,
         volume: str | None = None,
         price: str | None = None,
         add_tag: str | None = None,
         remove_tag: str | None = None,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
     ) -> None:
         self._flush_detail_for(list_type)
         selected = self._selected_perfumes_for(list_type)
         ids = [int(p.id) for p in selected if p.id is not None]
         if not ids:
             return
+        all_add = [t.strip() for t in ([*(add_tags or ()), *([add_tag] if add_tag else [])]) if t and t.strip()]
+        all_rem = [t.strip() for t in ([*(remove_tags or ()), *([remove_tag] if remove_tag else [])]) if t and t.strip()]
         prev_fields: dict[int, dict[str, object]] = {}
         for p in selected:
             if p.id is None:
@@ -87,13 +92,15 @@ class MainWindowBatchMixin:
             snap: dict[str, object] = {}
             if tier is not None:
                 snap["tier"] = p.tier
+            if user_rating is not None:
+                snap["user_rating"] = p.user_rating
             if item_kind is not None:
                 snap["item_kind"] = p.item_kind
             if volume is not None:
                 snap["volume"] = p.volume
             if price is not None:
                 snap["price"] = p.price
-            if add_tag is not None or remove_tag is not None:
+            if all_add or all_rem:
                 snap["user_tags"] = list(p.user_tags)
             if snap:
                 prev_fields[int(p.id)] = snap
@@ -101,15 +108,32 @@ class MainWindowBatchMixin:
         if prev_fields:
             undo_entry = {"kind": "bulk_fields", "list_type": list_type, "prev_fields": prev_fields}
             self._push_undo(undo_entry)
-        updated = self.db.bulk_update_user_fields(
-            ids,
-            tier=tier,
-            item_kind=item_kind,
-            volume=volume,
-            price=price,
-            add_tag=add_tag,
-            remove_tag=remove_tag,
-        )
+        static_updated = 0
+        if any(x is not None for x in (tier, user_rating, item_kind, volume, price)):
+            static_updated = self.db.bulk_update_user_fields(
+                ids,
+                tier=tier,
+                user_rating=user_rating,
+                item_kind=item_kind,
+                volume=volume,
+                price=price,
+            )
+        updated = static_updated
+        if all_add or all_rem:
+            rem_cf = {t.casefold() for t in all_rem}
+            for p in selected:
+                if p.id is None:
+                    continue
+                tags = [t.strip() for t in (p.user_tags or ()) if t.strip()]
+                if rem_cf:
+                    tags = [t for t in tags if t.casefold() not in rem_cf]
+                existing_cf = {t.casefold() for t in tags}
+                for at in all_add:
+                    if at.casefold() not in existing_cf:
+                        tags.append(at)
+                        existing_cf.add(at.casefold())
+                self.db.update_user_fields(int(p.id), user_tags=tags)
+            updated = max(updated, len(ids))
         self._reload_list(list_type, keep_selected_ids=set(ids))
         self.show_toast(
             f"✓ Zaktualizowano {pl_plural(updated, 'zaznaczoną pozycję', 'zaznaczone pozycje', 'zaznaczonych pozycji')}",
@@ -237,12 +261,17 @@ class MainWindowBatchMixin:
         detail = f" ({', '.join(parts)})" if parts else ""
         self.show_toast(f"🔔 Alerty cenowe −{pct:g}% zapisane{detail}")
 
-    def _on_batch_refresh(self, list_type: str) -> None:
+    def _on_batch_refresh(self, list_type: str, *, only_source: str | None = None) -> None:
         self._flush_detail_for(list_type)
         selected = self._selected_perfumes_for(list_type)
         if not selected:
             return
-        self._start_enrich(selected)
+        if only_source == "perfumehub":
+            self._start_enrich(selected, perfumehub_only=True)
+        elif only_source in ("fragrantica", "parfumo"):
+            self._start_enrich(selected, only_source=only_source)
+        else:
+            self._start_enrich(selected)
 
     @staticmethod
     def _match_perfume_in_index(idx: PerfumeMatchIndex, perfume: Perfume) -> tuple[str, int] | None:
@@ -603,31 +632,43 @@ class MainWindowBatchMixin:
         items = self._owned_cache if list_type == "owned" else self._wishlist_cache
         if not items:
             return
-        if list_type == "owned" and key == "arena":
-            from src.ranking_engine import compute_rankings  # noqa: PLC0415
-
-            stats, _ov = compute_rankings(
-                list(self._owned_cache),
-                self.db.list_ranking_sessions(),
-                compute_last_delta=False,
+        if key == "arena":
+            arena_map = (
+                self._compute_unified_arena_stats_map()
+                if hasattr(self, "_compute_unified_arena_stats_map")
+                else {}
             )
-            owned_ids = {int(p.id) for p in self._owned_cache if p.id is not None}
-            ordered = [st.perfume_id for st in stats if st.perfume_id in owned_ids]
-            if not ordered:
-                self.show_toast("Brak wyników Areny do posortowania")
+            if list_type == "owned":
+                ordered = [
+                    int(p.id)
+                    for p in sorted(
+                        (x for x in self._owned_cache if x.id is not None and int(x.id) in arena_map),
+                        key=lambda x: (
+                            arena_map[int(x.id)].rank_index if arena_map[int(x.id)].rank_index > 0 else 10**9,
+                            -arena_map[int(x.id)].conservative_rating,
+                            x.rank_position,
+                        ),
+                    )
+                    if p.id is not None
+                ]
+                if not ordered:
+                    self.show_toast("Brak wyników Areny do posortowania")
+                    return
+                reply = show_plain_message(
+                    self,  # type: ignore[arg-type]
+                    "Posortować ranking?",
+                    "Ta akcja zmieni aktualną kolejność w Twojej Kolekcji zgodnie z wynikami Areny Testów "
+                    "(będziesz mógł ją cofnąć przyciskiem „Cofnij sortowanie”). Kontynuować?",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+                self._on_apply_arena_ranking(ordered)
                 return
-            reply = show_plain_message(
-                self,  # type: ignore[arg-type]
-                "Posortować ranking?",
-                "Ta akcja zmieni aktualną kolejność w Twojej Kolekcji zgodnie z wynikami Areny Testów "
-                "(będziesz mógł ją cofnąć przyciskiem „Cofnij sortowanie”). Kontynuować?",
-                icon=QMessageBox.Icon.Question,
-                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
+            if not any(p.id is not None and int(p.id) in arena_map for p in items):
+                self.show_toast("Brak wyników Areny Testów dla pozycji na Liście Życzeń")
                 return
-            self._on_apply_arena_ranking(ordered)
-            return
 
         title = "Posortować ranking?" if list_type == "owned" else "Posortować Listę Życzeń?"
         body = (
@@ -652,7 +693,48 @@ class MainWindowBatchMixin:
             self._pre_sort_owned_order = prev_order
         else:
             self._undo.pre_sort_wishlist_order = prev_order
-        sorted_list = self._sort_perfumes_by_key(items, key)
+        if key == "arena":
+            from src.ui.filter_options import sort_perfumes_by_key  # noqa: PLC0415
+
+            arena_map = (
+                self._compute_unified_arena_stats_map()
+                if hasattr(self, "_compute_unified_arena_stats_map")
+                else {}
+            )
+            sorted_list = sort_perfumes_by_key(items, key, arena_stats_by_id=arena_map)
+        elif key == "taste_match":
+            import math  # noqa: PLC0415
+
+            from src.profile_compare import (  # noqa: PLC0415
+                build_collection_accord_vector,
+                build_collection_note_vector,
+                score_candidate_recommendation,
+            )
+            from src.ui.filter_options import sort_perfumes_by_key  # noqa: PLC0415
+
+            owned = self._owned_cache
+            my_acc, _ = build_collection_accord_vector(owned, weighted_by_preference=True)
+            my_notes, _ = build_collection_note_vector(owned, weighted_by_preference=True)
+            my_acc_norm = math.sqrt(sum(v * v for v in my_acc.values())) if my_acc else 0.0
+            max_acc = max(my_acc.values()) if my_acc else 1.0
+            max_note = max(my_notes.values()) if my_notes else 1.0
+            scores_by_id = {
+                int(p.id): float(
+                    score_candidate_recommendation(
+                        p,
+                        my_acc,
+                        my_notes,
+                        my_acc_norm=my_acc_norm,
+                        max_my_acc=max_acc,
+                        max_my_note=max_note,
+                    )[0]
+                )
+                for p in items
+                if p.id is not None
+            }
+            sorted_list = sort_perfumes_by_key(items, "taste_match", taste_scores_by_id=scores_by_id)
+        else:
+            sorted_list = self._sort_perfumes_by_key(items, key)
 
         self.db.reorder_perfumes([int(p.id) for p in sorted_list if p.id is not None], list_type=list_type)
         self._push_undo(

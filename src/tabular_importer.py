@@ -55,8 +55,13 @@ class TabularSheetData:
     active_sheet: str = ""
 
 
-def load_tabular_file(filepath: str | Path, *, sheet_name: str | None = None) -> TabularSheetData:
-    """Wczytuje .csv/.tsv (utf-8-sig / cp1250) lub .xlsx (wybrany lub aktywny arkusz)."""
+def load_tabular_file(
+    filepath: str | Path,
+    *,
+    sheet_name: str | None = None,
+    encoding: str | None = None,
+) -> TabularSheetData:
+    """Wczytuje .csv/.tsv (auto utf-8-sig / cp1250 / latin-1 lub wybrane kodowanie) lub .xlsx."""
     path = Path(filepath)
     if path.suffix.lower() == ".xlsx":
         wb = load_workbook(path, read_only=True, data_only=True)
@@ -82,12 +87,15 @@ def load_tabular_file(filepath: str | Path, *, sheet_name: str | None = None) ->
 
     raw_bytes = path.read_bytes()
     text = ""
-    for enc in ("utf-8-sig", "utf-8", "cp1250", "latin-1"):
+    encodings = (encoding,) if encoding else ("utf-8-sig", "utf-8", "cp1250", "latin-1")
+    for enc in encodings:
         try:
             text = raw_bytes.decode(enc)
             break
         except UnicodeDecodeError:
             continue
+    else:
+        text = raw_bytes.decode(encoding or "latin-1", errors="replace")
     first_line = text.splitlines()[0] if text.splitlines() else text[:2048]
     if path.suffix.lower() == ".tsv":
         delim = "\t"

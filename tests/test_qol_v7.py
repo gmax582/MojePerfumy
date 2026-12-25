@@ -330,7 +330,7 @@ def test_p5_cart_pricing_and_shop_duplicate_context(tmp_path):
     assert "Wysyłka / szkło: 20.00 zł" in format_order_text(summary)
 
     dlg = ShoppingCartDialog([decant_a, bottle_scaled, unpriced], initial_selected_ids={1, 4, 5}, initial_budget_pln=300.0)
-    assert dlg._table.columnCount() == 9
+    assert dlg._table.columnCount() == 10
     assert "bez ceny: 1" in dlg._summary_lbl.text()
     dlg._on_header_clicked(6)  # zł/100ml rosnąco — None na końcu
     assert dlg._visible_candidates[-1].name == "Z Unpriced"

@@ -32,7 +32,7 @@ from src.database import PerfumeDatabase
 from src.db_capsules_mixin import CapsuleItem, FragranceCapsule
 from src.models import Perfume, parse_note_timestamp
 from src.ranking_engine import PerfumeRatingStats
-from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format, show_plain_message
+from src.ui.widgets import FlowLayout, copy_text_with_button_feedback, set_plain_text_format, show_plain_message
 
 
 class CapsulePlannerDialog(QDialog):
@@ -45,6 +45,7 @@ class CapsulePlannerDialog(QDialog):
         *,
         arena_stats_by_id: dict[int, PerfumeRatingStats] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
+        palette=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -55,13 +56,15 @@ class CapsulePlannerDialog(QDialog):
         self._owned_by_id = {int(p.id): p for p in self._owned if p.id is not None}
         self._stats = arena_stats_by_id or {}
         self._on_jump = on_jump_perfume
+        self._palette = palette
         self._current_picks: list[CapsulePick] = []
-        self._removed_undo_stack: list[tuple[int, CapsulePick]] = []
+        self._removed_undo_stack: list[tuple[str, int, CapsulePick]] = []
         self._loaded_capsule_id: int | None = None
         self._loaded_created_at: str = ""
         self._loaded_missing_count: int = 0
         self._dirty: bool = False
         self.notes_changed: bool = False
+        self.collection_changed: bool = False
         self._build_ui()
         self._update_mode_controls()
         self._refresh_saved()
@@ -76,17 +79,19 @@ class CapsulePlannerDialog(QDialog):
         hdr.setProperty("sectionTitle", True)
         root.addWidget(hdr)
 
-        cfg = QHBoxLayout()
+        cfg_host = QWidget()
+        cfg = FlowLayout(cfg_host, margin=0, h_spacing=8, v_spacing=6)
         self._kind_combo = QComboBox()
         self._kind_combo.addItem("📅 Taca Miesiąca", "monthly_tray")
         self._kind_combo.addItem("✈️ Wyjazd (bagaż)", "travel")
-        self._kind_combo.currentIndexChanged.connect(self._update_mode_controls)
+        self._kind_combo.currentIndexChanged.connect(self._on_meta_changed)
         self._season_combo = QComboBox()
         self._season_combo.addItem("Pora roku: auto", "")
         self._season_combo.addItem("Zima", "winter")
         self._season_combo.addItem("Wiosna", "spring")
         self._season_combo.addItem("Lato", "summer")
         self._season_combo.addItem("Jesień", "autumn")
+        self._season_combo.currentIndexChanged.connect(self._on_meta_changed)
         self._count_spin = QSpinBox()
         self._count_spin.setRange(2, 16)
         self._count_spin.setValue(6)
@@ -95,11 +100,13 @@ class CapsulePlannerDialog(QDialog):
         self._days_spin.setRange(1, 60)
         self._days_spin.setValue(5)
         self._days_spin.setSuffix(" dni")
+        self._days_spin.valueChanged.connect(self._on_meta_changed)
         self._max_ml_spin = QDoubleSpinBox()
         self._max_ml_spin.setRange(0.0, 500.0)
         self._max_ml_spin.setSpecialValueText("bez limitu ml")
         self._max_ml_spin.setValue(100.0)
         self._max_ml_spin.setSuffix(" ml")
+        self._max_ml_spin.valueChanged.connect(self._on_meta_changed)
         self._chk_decants = QCheckBox("Preferuj odlewki/próbki")
         self._chk_excl_unknown = QCheckBox("Ukryj bez pojemności")
         btn_gen = QPushButton("🎲 Dobierz zestaw")
@@ -116,10 +123,11 @@ class CapsulePlannerDialog(QDialog):
             btn_gen,
         ):
             cfg.addWidget(w)
-        root.addLayout(cfg)
+        root.addWidget(cfg_host)
 
         save_row = QHBoxLayout()
         self._name_edit = QLineEdit("Taca bieżąca")
+        self._name_edit.textEdited.connect(self._on_meta_changed)
         self._btn_update = QPushButton("💾 Aktualizuj wczytaną")
         self._btn_update.setEnabled(False)
         self._btn_update.clicked.connect(self._update_loaded_capsule)
@@ -146,11 +154,21 @@ class CapsulePlannerDialog(QDialog):
         self._list = QListWidget()
         self._list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self._list.itemDoubleClicked.connect(lambda _it: self._on_jump_selected())
+        self._list.itemSelectionChanged.connect(self._sync_action_buttons)
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._list.customContextMenuRequested.connect(self._show_pick_context_menu)
         root.addWidget(self._list, 1)
+        from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
 
-        list_acts = QHBoxLayout()
+        QShortcut(
+            QKeySequence("Ctrl+Z"),
+            self,
+            activated=self._on_undo_shortcut,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
+        )
+
+        list_acts_host = QWidget()
+        list_acts = FlowLayout(list_acts_host, margin=0, h_spacing=6, v_spacing=6)
         self._manual_add_combo = QComboBox()
         self._manual_add_combo.setEditable(True)
         self._manual_add_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -173,6 +191,9 @@ class CapsulePlannerDialog(QDialog):
         self._btn_edit_role = QPushButton("✎ Zmień rolę")
         self._btn_edit_role.setToolTip("Edytuje etykietę roli wybranej pozycji (np. Biuro, Ślub, Kolacja)")
         self._btn_edit_role.clicked.connect(self._on_edit_selected_role)
+        self._btn_swap_pick = QPushButton("🎲 Wymień")
+        self._btn_swap_pick.setToolTip("Losuje zamiennik z kolekcji dla zaznaczonej pozycji w tej samej roli")
+        self._btn_swap_pick.clicked.connect(self._on_swap_selected_pick)
         self._btn_move_up = QPushButton("↑")
         self._btn_move_up.setToolTip("Przesuń pozycję wyżej w kolejności rotacji (zapisywane dla .ics)")
         self._btn_move_up.setFixedWidth(34)
@@ -184,9 +205,10 @@ class CapsulePlannerDialog(QDialog):
         self._btn_compare = QPushButton("⚖️ Porównaj (2–4)")
         self._btn_compare.setToolTip("Porównuje 2–4 zaznaczone zapachy z kapsuły obok siebie")
         self._btn_compare.clicked.connect(self._on_compare_selected_picks)
-        btn_rm_item = QPushButton("✕ Usuń z listy")
-        btn_rm_item.clicked.connect(self._on_remove_selected_pick)
-        self._btn_undo_rm = QPushButton("↩ Cofnij usunięcie")
+        self._btn_remove_pick = QPushButton("✕ Usuń z listy")
+        self._btn_remove_pick.clicked.connect(self._on_remove_selected_pick)
+        self._btn_undo_rm = QPushButton("↩ Cofnij")
+        self._btn_undo_rm.setToolTip("Cofa ostatnie usunięcie lub wymianę pozycji (Ctrl+Z)")
         self._btn_undo_rm.setEnabled(False)
         self._btn_undo_rm.clicked.connect(self._on_undo_remove_pick)
         self._btn_jump = QPushButton("👁 Pokaż zapach")
@@ -197,14 +219,14 @@ class CapsulePlannerDialog(QDialog):
         list_acts.addWidget(self._btn_wear_today)
         list_acts.addWidget(self._btn_roll_pending)
         list_acts.addWidget(self._btn_edit_role)
+        list_acts.addWidget(self._btn_swap_pick)
         list_acts.addWidget(self._btn_move_up)
         list_acts.addWidget(self._btn_move_down)
         list_acts.addWidget(self._btn_compare)
-        list_acts.addWidget(btn_rm_item)
+        list_acts.addWidget(self._btn_remove_pick)
         list_acts.addWidget(self._btn_undo_rm)
         list_acts.addWidget(self._btn_jump)
-        list_acts.addStretch()
-        root.addLayout(list_acts)
+        root.addWidget(list_acts_host)
 
         self._checklist_edit = QPlainTextEdit()
         self._checklist_edit.setReadOnly(True)
@@ -223,9 +245,49 @@ class CapsulePlannerDialog(QDialog):
         btns.addWidget(self._btn_export_ics)
         btns.addWidget(self._status_lbl, 1)
         btn_close = QPushButton("Zamknij")
-        btn_close.clicked.connect(self.accept)
+        btn_close.clicked.connect(self._on_close_clicked)
         btns.addWidget(btn_close)
         root.addLayout(btns)
+
+    def _on_close_clicked(self) -> None:
+        if not self._confirm_discard_dirty("zamknąć okno bez zapisywania"):
+            return
+        self.accept()
+
+    def _on_undo_shortcut(self) -> None:
+        if isinstance(self.focusWidget(), (QLineEdit, QSpinBox, QDoubleSpinBox)):
+            return
+        self._on_undo_remove_pick()
+
+    def _sync_action_buttons(self) -> None:
+        has_picks = bool(self._current_picks)
+        sel_rows = [self._list.row(it) for it in self._list.selectedItems()]
+        has_sel = any(0 <= r < len(self._current_picks) for r in sel_rows) or (
+            0 <= self._list.currentRow() < len(self._current_picks)
+        )
+        cur_row = self._list.currentRow()
+        if hasattr(self, "_btn_wear_today"):
+            self._btn_wear_today.setEnabled(has_sel)
+        if hasattr(self, "_btn_edit_role"):
+            self._btn_edit_role.setEnabled(has_sel)
+        if hasattr(self, "_btn_swap_pick"):
+            self._btn_swap_pick.setEnabled(has_sel)
+        if hasattr(self, "_btn_remove_pick"):
+            self._btn_remove_pick.setEnabled(has_sel)
+        if hasattr(self, "_btn_move_up"):
+            self._btn_move_up.setEnabled(has_sel and cur_row > 0)
+        if hasattr(self, "_btn_move_down"):
+            self._btn_move_down.setEnabled(has_sel and 0 <= cur_row < len(self._current_picks) - 1)
+        if hasattr(self, "_btn_compare"):
+            self._btn_compare.setEnabled(len(set(sel_rows)) >= 2)
+        if hasattr(self, "_btn_roll_pending"):
+            self._btn_roll_pending.setEnabled(has_picks)
+        if hasattr(self, "_btn_jump"):
+            self._btn_jump.setEnabled(self._on_jump is not None and has_sel)
+        if hasattr(self, "_btn_copy"):
+            self._btn_copy.setEnabled(has_picks)
+        if hasattr(self, "_btn_export_ics"):
+            self._btn_export_ics.setEnabled(has_picks)
 
     def _update_mode_controls(self) -> None:
         is_travel = str(self._kind_combo.currentData() or "monthly_tray") == "travel"
@@ -239,6 +301,10 @@ class CapsulePlannerDialog(QDialog):
         dt = parse_note_timestamp(last_worn_map[perfume_id])
         if dt is None:
             return True
+        kind = str(self._kind_combo.currentData() or "monthly_tray")
+        if kind == "monthly_tray":
+            now_d = datetime.now(tz=UTC).astimezone().date()
+            return dt.year == now_d.year and dt.month == now_d.month
         if self._loaded_created_at:
             ref_dt = parse_note_timestamp(self._loaded_created_at)
             if ref_dt is not None:
@@ -270,12 +336,61 @@ class CapsulePlannerDialog(QDialog):
             return
         super().closeEvent(event)
 
+    def _on_meta_changed(self) -> None:
+        self._update_mode_controls()
+        if self._current_picks:
+            self._dirty = True
+            self._render_picks(max_ml=self._current_max_ml())
+
+    def _on_swap_selected_pick(self) -> None:
+        row = self._list.currentRow()
+        if not (0 <= row < len(self._current_picks)):
+            self._status_lbl.setText("Wybierz najpierw pozycję do wymiany.")
+            return
+        cur_pk = self._current_picks[row]
+        existing_ids = {int(pk.perfume.id) for pk in self._current_picks if pk.perfume.id is not None}
+        wear = self._db.get_wear_analytics()
+        max_total = self._current_max_ml()
+        other_ml = sum(float(pk.volume_ml or 0.0) for i, pk in enumerate(self._current_picks) if i != row)
+        rem_ml = max(0.0, max_total - other_ml) if max_total is not None else None
+        candidates = generate_capsule_plan(
+            [p for p in self._owned if p.id is not None and int(p.id) not in existing_ids],
+            kind=str(self._kind_combo.currentData() or "monthly_tray"),
+            count=1,
+            season=str(self._season_combo.currentData() or ""),
+            days=self._days_spin.value(),
+            max_total_ml=rem_ml if (rem_ml is not None and rem_ml > 0) else None,
+            prefer_decants=self._chk_decants.isChecked(),
+            exclude_unknown_volume=self._chk_excl_unknown.isChecked(),
+            last_worn_at=wear.last_worn_at,
+            arena_stats_by_id=self._stats,
+            rng=random.Random(),
+            avoid_ids=existing_ids,
+        )
+        if not candidates:
+            self._status_lbl.setText("Brak dostępnego zamiennika spełniającego kryteria i limit ml.")
+            return
+        rep = candidates[0]
+        if max_total is not None and rep.volume_ml is not None and other_ml + float(rep.volume_ml) > max_total + 1e-6:
+            self._status_lbl.setText(
+                f"Brak zamiennika mieszczącego się w limicie {max_total:g} ml (zostaje {max(0.0, max_total - other_ml):g} ml)."
+            )
+            return
+        self._removed_undo_stack.append(("swap", row, cur_pk))
+        self._btn_undo_rm.setEnabled(True)
+        self._current_picks[row] = CapsulePick(perfume=rep.perfume, role_label=cur_pk.role_label, volume_ml=rep.volume_ml)
+        self._dirty = True
+        self._render_picks(max_ml=max_total)
+        self._list.setCurrentRow(row)
+        self._status_lbl.setText(f"🎲 Wymieniono „{cur_pk.perfume.display_title}” → „{rep.perfume.display_title}”")
+
     def _generate(self) -> None:
         if not self._confirm_discard_dirty("wylosować nowy zestaw i odrzucić zmiany"):
             return
         wear = self._db.get_wear_analytics()
         kind = str(self._kind_combo.currentData() or "monthly_tray")
         max_ml = float(self._max_ml_spin.value()) if kind == "travel" else 0.0
+        prev_ids = {int(pk.perfume.id) for pk in self._current_picks if pk.perfume.id is not None}
         self._loaded_capsule_id = None
         self._loaded_created_at = ""
         self._loaded_missing_count = 0
@@ -294,6 +409,8 @@ class CapsulePlannerDialog(QDialog):
             exclude_unknown_volume=self._chk_excl_unknown.isChecked(),
             last_worn_at=wear.last_worn_at,
             arena_stats_by_id=self._stats,
+            rng=random.Random() if prev_ids else None,
+            avoid_ids=prev_ids or None,
         )
         self._render_picks(max_ml=max_ml if max_ml > 0 else None)
 
@@ -321,10 +438,19 @@ class CapsulePlannerDialog(QDialog):
             ml_txt = f"  ·  Łącznie: {total_ml:g} ml"
         else:
             ml_txt = ""
-        self._progress_lbl.setText(f"Postęp użycia w okresie: {worn_in_cap}/{len(self._current_picks)} zapachów z zestawu.{ml_txt}")
+        if not self._current_picks:
+            empty_msg = (
+                "Dodaj zapachy do Kolekcji, aby ułożyć kapsułę."
+                if not self._owned
+                else "Zestaw jest pusty — kliknij „🎲 Dobierz zestaw” lub dodaj zapach ręcznie."
+            )
+            self._progress_lbl.setText(empty_msg)
+        else:
+            self._progress_lbl.setText(f"Postęp użycia w okresie: {worn_in_cap}/{len(self._current_picks)} zapachów z zestawu.{ml_txt}")
         self._checklist_edit.setPlainText(
             format_capsule_checklist(self._name_edit.text().strip() or "Kapsuła", self._current_picks, max_total_ml=max_ml)
         )
+        self._sync_action_buttons()
 
     def _current_max_ml(self) -> float | None:
         kind = str(self._kind_combo.currentData() or "monthly_tray")
@@ -358,10 +484,27 @@ class CapsulePlannerDialog(QDialog):
             self._status_lbl.setText("Ten zapach jest już w bieżącym zestawie.")
             return
         p = self._owned_by_id[pid]
-        self._current_picks.append(CapsulePick(perfume=p, role_label="Ręczny wybór", volume_ml=_available_ml(p)))
+        if p.remaining_pct == 0:
+            reply = show_plain_message(
+                self,
+                "Pusty flakon (0%)",
+                f"Flakon „{p.display_title}” ma 0% zawartości. Dodać go do zestawu mimo to?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        add_ml = _available_ml(p)
+        max_total = self._current_max_ml()
+        cur_ml = sum(float(pk.volume_ml or 0.0) for pk in self._current_picks)
+        over_note = ""
+        if max_total is not None and add_ml is not None and cur_ml + float(add_ml) > max_total + 1e-6:
+            over_note = f" (⚠ przekroczono limit {max_total:g} ml: {cur_ml + float(add_ml):g} ml)"
+        self._current_picks.append(CapsulePick(perfume=p, role_label="Ręczny wybór", volume_ml=add_ml))
         self._dirty = True
-        self._render_picks(max_ml=self._current_max_ml())
-        self._status_lbl.setText(f"＋ Dodano „{p.display_title}” do zestawu")
+        self._render_picks(max_ml=max_total)
+        self._status_lbl.setText(f"＋ Dodano „{p.display_title}” do zestawu{over_note}")
 
     def _on_remove_selected_pick(self) -> None:
         sm = self._list.selectionModel()
@@ -372,7 +515,7 @@ class CapsulePlannerDialog(QDialog):
         for row in rows:
             if 0 <= row < len(self._current_picks):
                 removed = self._current_picks.pop(row)
-                self._removed_undo_stack.append((row, removed))
+                self._removed_undo_stack.append(("remove", row, removed))
                 removed_any = True
         if removed_any:
             self._dirty = True
@@ -382,9 +525,12 @@ class CapsulePlannerDialog(QDialog):
     def _on_undo_remove_pick(self) -> None:
         if not self._removed_undo_stack:
             return
-        row, pick = self._removed_undo_stack.pop()
-        pos = max(0, min(row, len(self._current_picks)))
-        self._current_picks.insert(pos, pick)
+        action, row, pick = self._removed_undo_stack.pop()
+        if action == "swap" and 0 <= row < len(self._current_picks):
+            self._current_picks[row] = pick
+        else:
+            pos = max(0, min(row, len(self._current_picks)))
+            self._current_picks.insert(pos, pick)
         self._btn_undo_rm.setEnabled(bool(self._removed_undo_stack))
         self._render_picks(max_ml=self._current_max_ml())
 
@@ -418,10 +564,27 @@ class CapsulePlannerDialog(QDialog):
                 return
         cap_name = self._name_edit.text().strip() or "Kapsuła"
         self._db.add_perfume_note(int(pk.perfume.id), f"Aplikacja z kapsuły: {cap_name}", entry_type="start")
+        ded_msg = ""
+        pid_prof = getattr(self._db, "active_profile_id", None)
+        ad_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
+        if self._db.get_setting(ad_key, "0").strip() == "1":
+            from src.ledger_analytics import apply_spray_deduction, resolve_sprays_per_wear  # noqa: PLC0415
+
+            sprays = resolve_sprays_per_wear(self._db, pid_prof)
+            pct_changed, info_txt = apply_spray_deduction(self._db, int(pk.perfume.id), sprays)
+            if pct_changed:
+                fresh = self._db.get_perfume(int(pk.perfume.id))
+                if fresh is not None:
+                    pk.perfume.remaining_pct = fresh.remaining_pct
+                self.collection_changed = True
+            if info_txt:
+                ded_msg = f" · {info_txt}"
+            elif not pk.perfume.volume:
+                ded_msg = " (brak pojemności — nie odjęto psików)"
         self.notes_changed = True
         self._render_picks(max_ml=self._current_max_ml())
         self._list.setCurrentRow(min(row, self._list.count() - 1))
-        self._status_lbl.setText(f"🧴 Zalogowano aplikację: „{pk.perfume.display_title}”")
+        self._status_lbl.setText(f"🧴 Zalogowano aplikację: „{pk.perfume.display_title}”{ded_msg}")
 
     def _on_roll_pending_pick(self) -> None:
         if not self._current_picks:
@@ -479,7 +642,15 @@ class CapsulePlannerDialog(QDialog):
         if len(picks) < 2:
             self._status_lbl.setText("Zaznacz od 2 do 4 zapachów (Ctrl+klik), aby je porównać.")
             return
-        dlg = ComparePerfumesDialog(picks, arena_stats_by_id=self._stats, parent=self)
+        wear = self._db.get_wear_analytics()
+        kw: dict[str, object] = {
+            "arena_stats_by_id": self._stats,
+            "avg_longevity_hours": wear.avg_longevity_hours,
+            "parent": self,
+        }
+        if self._palette is not None:
+            kw["palette"] = self._palette
+        dlg = ComparePerfumesDialog(picks, **kw)  # type: ignore[arg-type]
         dlg.exec()
 
     def _on_export_ics(self) -> None:
@@ -554,10 +725,20 @@ class CapsulePlannerDialog(QDialog):
     def _save_capsule(self) -> None:
         if not self._current_picks:
             return
+        cap_name = self._name_edit.text().strip() or "Kapsuła"
+        if any(c.name.strip().casefold() == cap_name.casefold() for c in self._db.list_capsules()):
+            show_plain_message(
+                self,
+                "Nazwa już istnieje",
+                f"Kapsuła „{cap_name}” już istnieje. Zmień nazwę lub kliknij „💾 Aktualizuj wczytaną”.",
+                icon=QMessageBox.Icon.Warning,
+            )
+            self._name_edit.setFocus()
+            return
         kind = str(self._kind_combo.currentData() or "monthly_tray")
         max_ml = float(self._max_ml_spin.value()) if kind == "travel" else 0.0
         cap = FragranceCapsule(
-            name=self._name_edit.text().strip() or "Kapsuła",
+            name=cap_name,
             kind=kind,
             season=str(self._season_combo.currentData() or ""),
             days=self._days_spin.value(),
@@ -567,6 +748,7 @@ class CapsulePlannerDialog(QDialog):
         created = self._db.create_capsule(cap)
         self._loaded_capsule_id = created.id
         self._loaded_created_at = created.created_at
+        self._loaded_missing_count = 0
         self._dirty = False
         self._btn_update.setEnabled(created.id is not None)
         self._refresh_saved(select_id=created.id)

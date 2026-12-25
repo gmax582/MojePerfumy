@@ -90,10 +90,13 @@ class TournamentDialog(QDialog):
         self._seed_combo.addItem("Rozstawienie: Losowe", "random")
         self._chk_feed_arena = QCheckBox("Zapisuj mecze też do Areny")
         self._chk_feed_arena.setChecked(False)
+        btn_preview_parts = QPushButton("👥 Podgląd uczestników...")
+        btn_preview_parts.setToolTip("Sprawdź, odznacz lub podmień uczestników przed startem turnieju")
+        btn_preview_parts.clicked.connect(self._on_preview_participants)
         btn_new = QPushButton("🚀 Start nowego turnieju")
         btn_new.setProperty("variant", "primary")
         btn_new.clicked.connect(self._on_create_tournament)
-        for w in (self._name_edit, self._size_combo, self._seed_combo, self._chk_feed_arena, btn_new):
+        for w in (self._name_edit, self._size_combo, self._seed_combo, self._chk_feed_arena, btn_preview_parts, btn_new):
             cfg.addWidget(w)
         root.addLayout(cfg)
 
@@ -226,7 +229,9 @@ class TournamentDialog(QDialog):
             elif prefix in note:
                 self._db.delete_ranking_session(int(sess.id))
 
-    def _on_create_tournament(self) -> None:
+    def _on_preview_participants(self) -> None:
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget, QListWidgetItem  # noqa: PLC0415
+
         size = int(self._size_combo.currentData() or 8)
         seed_mode = str(self._seed_combo.currentData() or "bt")
         parts = seed_participants(
@@ -241,6 +246,54 @@ class TournamentDialog(QDialog):
             exclude_decants=self._chk_no_decants.isChecked(),
             skip_empty=self._chk_skip_empty.isChecked(),
         )
+        all_candidates = list(parts)
+        chosen_ids = {int(p.id) for p in parts if p.id is not None}
+        all_candidates.extend(p for p in self._perfumes if p.id is not None and int(p.id) not in chosen_ids)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("👥 Podgląd i edycja uczestników turnieju")
+        dlg.resize(480, 440)
+        vl = QVBoxLayout(dlg)
+        lw = QListWidget()
+        for p in all_candidates:
+            it = QListWidgetItem(f"{p.display_title} ({p.tier or '—'})")
+            it.setData(Qt.ItemDataRole.UserRole, int(p.id))  # type: ignore[arg-type]
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if int(p.id) in chosen_ids else Qt.CheckState.Unchecked)  # type: ignore[arg-type]
+            lw.addItem(it)
+        vl.addWidget(lw, 1)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        vl.addWidget(btns)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            custom_ids = [
+                int(lw.item(i).data(Qt.ItemDataRole.UserRole))
+                for i in range(lw.count())
+                if lw.item(i) is not None and lw.item(i).checkState() == Qt.CheckState.Checked
+            ]
+            self._custom_participants_override = [self._by_id[pid] for pid in custom_ids if pid in self._by_id]
+            self._status_lbl.setText(f"✓ Wybrano ręcznie {len(self._custom_participants_override)} uczestników — kliknij Start nowego turnieju.")
+
+    def _on_create_tournament(self) -> None:
+        size = int(self._size_combo.currentData() or 8)
+        seed_mode = str(self._seed_combo.currentData() or "bt")
+        custom_override = getattr(self, "_custom_participants_override", None)
+        if custom_override is not None:
+            parts = list(custom_override)[:size]
+            self._custom_participants_override = None
+        else:
+            parts = seed_participants(
+                self._perfumes,
+                size,
+                seeding=seed_mode,
+                arena_stats_by_id=self._stats,
+                tier_filter=str(self._tier_flt.currentData() or ""),
+                season_filter=str(self._season_flt.currentData() or ""),
+                gender_filter=str(self._gender_flt.currentData() or ""),
+                brand_filter=self._brand_flt.text().strip(),
+                exclude_decants=self._chk_no_decants.isChecked(),
+                skip_empty=self._chk_skip_empty.isChecked(),
+            )
         if len(parts) < 2:
             self._status_lbl.setText("Potrzebujesz co najmniej 2 perfum spełniających wybrane filtry.")
             return
@@ -376,6 +429,46 @@ class TournamentDialog(QDialog):
         self._reload_saved_list(select_id=self._active.id)
         self._render_bracket()
 
+    def _clear_single_match(self, r: int, mi: int, *, confirm: bool = True) -> None:
+        if self._active is None or self._active.id is None:
+            return
+        matches = self._active.matches
+        target = next((m for m in matches if m.round_index == r and m.match_index == mi), None)
+        if target is None or target.winner_id is None:
+            return
+        if confirm:
+            downstream_decided = any(m.round_index > r and m.winner_id is not None for m in matches)
+            msg = (
+                "Wyczyścić wynik tego meczu? Usunie to również zależne rozstrzygnięcia w dalszych rundach."
+                if downstream_decided
+                else "Wyczyścić wynik tego meczu i przywrócić go jako nierozstrzygnięty?"
+            )
+            reply = show_plain_message(
+                self,
+                "Cofnij wynik meczu",
+                msg,
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        before = {(m.round_index, m.match_index): m.winner_id for m in matches}
+        clear_match_winner(matches, r, mi)
+        cleared_pairs = [
+            (m.round_index, m.match_index)
+            for m in matches
+            if before.get((m.round_index, m.match_index)) is not None and m.winner_id is None
+        ]
+        self._active.champion_id = None
+        self._db.save_tournament_state(self._active.id, matches, champion_id=None)
+        if self._active.feed_arena and cleared_pairs:
+            self._delete_arena_sessions_for_matches(int(self._active.id), cleared_pairs)
+            self.arena_sessions_created = True
+        self._btn_undo_match.setEnabled(bool(self._move_stack))
+        self._reload_saved_list(select_id=self._active.id)
+        self._render_bracket()
+
     def _on_pick_winner(self, r: int, mi: int, winner_id: int, *, confirm_overwrite: bool = True) -> None:
         if self._active is None or self._active.id is None:
             return
@@ -496,13 +589,29 @@ class TournamentDialog(QDialog):
                     if pid is not None:
                         btn.clicked.connect(lambda _=False, ri=r, mii=m.match_index, wid=pid: self._on_pick_winner(ri, mii, wid))
                     col.addWidget(btn)
-                if self._on_compare_pair is not None and m.perfume_a_id in self._by_id and m.perfume_b_id in self._by_id:
-                    pa, pb = self._by_id[m.perfume_a_id], self._by_id[m.perfume_b_id]
-                    btn_cmp = QPushButton("⚖️ Porównaj parę")
-                    btn_cmp.setProperty("variant", "chip")
-                    btn_cmp.setStyleSheet("font-size: 10.5px; padding: 1px 6px;")
-                    btn_cmp.clicked.connect(lambda _=False, a=pa, b=pb: self._on_compare_pair(a, b))  # type: ignore[misc]
-                    col.addWidget(btn_cmp, 0, Qt.AlignmentFlag.AlignCenter)
+                if (
+                    (self._on_compare_pair is not None and m.perfume_a_id in self._by_id and m.perfume_b_id in self._by_id)
+                    or m.winner_id is not None
+                ):
+                    match_actions = QHBoxLayout()
+                    match_actions.setSpacing(4)
+                    match_actions.addStretch()
+                    if self._on_compare_pair is not None and m.perfume_a_id in self._by_id and m.perfume_b_id in self._by_id:
+                        pa, pb = self._by_id[m.perfume_a_id], self._by_id[m.perfume_b_id]
+                        btn_cmp = QPushButton("⚖️ Porównaj parę")
+                        btn_cmp.setProperty("variant", "chip")
+                        btn_cmp.setStyleSheet("font-size: 10.5px; padding: 1px 6px;")
+                        btn_cmp.clicked.connect(lambda _=False, a=pa, b=pb: self._on_compare_pair(a, b))  # type: ignore[misc]
+                        match_actions.addWidget(btn_cmp)
+                    if m.winner_id is not None:
+                        btn_clr = QPushButton("↺ Cofnij")
+                        btn_clr.setProperty("variant", "chip")
+                        btn_clr.setToolTip("Przywróć ten mecz jako nierozstrzygnięty")
+                        btn_clr.setStyleSheet("font-size: 10.5px; padding: 1px 6px;")
+                        btn_clr.clicked.connect(lambda _=False, ri=r, mii=m.match_index: self._clear_single_match(ri, mii))
+                        match_actions.addWidget(btn_clr)
+                    match_actions.addStretch()
+                    col.addLayout(match_actions)
                 col.addSpacing(8)
             col.addStretch()
             wrap = QWidget()
@@ -512,8 +621,11 @@ class TournamentDialog(QDialog):
         champ = self._by_id.get(rec.champion_id) if rec.champion_id is not None else None
         self._btn_export_png.setEnabled(champ is not None)
         self._btn_copy_png.setEnabled(champ is not None)
+        arena_badge = " [Arena BT: WŁ.]" if rec.feed_arena else " [Arena BT: WYŁ.]"
         self._status_lbl.setText(
-            f"🏆 Zwycięzca turnieju „{rec.name}”: {champ.display_title}" if champ is not None else f"Turniej „{rec.name}” — kliknij zwycięzcę każdego meczu."
+            f"🏆 Zwycięzca turnieju „{rec.name}”: {champ.display_title}{arena_badge}"
+            if champ is not None
+            else f"Turniej „{rec.name}”{arena_badge} — kliknij zwycięzcę każdego meczu."
         )
         if hasattr(self, "_scroll"):
             self._scroll.horizontalScrollBar().setValue(prev_h)

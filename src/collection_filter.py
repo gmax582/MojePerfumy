@@ -15,13 +15,25 @@ def normalize_search_text(text: str) -> str:
     return strip_diacritics(text).lower().strip()
 
 
+_QUOTED_TOKEN_RE = re.compile(r'(-?"[^"]+"|\S+)')
+
+
 def parse_search_query(query: str) -> tuple[list[str], list[str]]:
-    """Rozbija zapytanie na tokeny wymagane oraz wykluczane (poprzedzone znakiem '-', np. 'wanilia -oud')."""
+    """Rozbija zapytanie na frazy/tokeny wymagane oraz wykluczane ('-słowo', '-"fraza z kilku słów"')."""
     norm = normalize_search_text(query)
     include_tokens: list[str] = []
     exclude_tokens: list[str] = []
-    for raw_tok in norm.split():
-        if raw_tok.startswith("-"):
+    for m in _QUOTED_TOKEN_RE.finditer(norm):
+        raw_tok = m.group(1)
+        if raw_tok.startswith('-"') and raw_tok.endswith('"'):
+            cleaned = raw_tok[2:-1].strip()
+            if cleaned:
+                exclude_tokens.append(cleaned)
+        elif raw_tok.startswith('"') and raw_tok.endswith('"'):
+            cleaned = raw_tok[1:-1].strip()
+            if cleaned:
+                include_tokens.append(cleaned)
+        elif raw_tok.startswith("-"):
             cleaned = raw_tok.lstrip("-")
             if cleaned:
                 exclude_tokens.append(cleaned)
@@ -77,7 +89,13 @@ def matches_gender_filter(p: Perfume, gender_f: str) -> bool:
     if gender_f == "male":
         return g in ("meski", "meskie", "dla mezczyzn", "male", "men", "for men", "masculine")
     if gender_f == "male_unisex":
-        return "strone meska" in g or g in ("male_unisex", "masculine unisex", "unisex (masculine)")
+        if "strone meska" in g or g in ("male_unisex", "masculine unisex", "unisex (masculine)"):
+            return True
+        if not g or g in ("unisex", "for women and men", "for men and women", "dla kobiet i mezczyzn", "dla mezczyzn i kobiet"):
+            gv = p.metrics.gender_votes or {}
+            if isinstance(gv, dict) and float(gv.get("male_unisex", gv.get("more_male", 0.0)) or 0.0) >= 40.0:
+                return True
+        return False
     if gender_f == "unisex":
         return g in (
             "unisex",
@@ -87,7 +105,13 @@ def matches_gender_filter(p: Perfume, gender_f: str) -> bool:
             "dla mezczyzn i kobiet",
         )
     if gender_f == "female_unisex":
-        return "strone damska" in g or g in ("female_unisex", "feminine unisex", "unisex (feminine)")
+        if "strone damska" in g or g in ("female_unisex", "feminine unisex", "unisex (feminine)"):
+            return True
+        if not g or g in ("unisex", "for women and men", "for men and women", "dla kobiet i mezczyzn", "dla mezczyzn i kobiet"):
+            gv = p.metrics.gender_votes or {}
+            if isinstance(gv, dict) and float(gv.get("female_unisex", gv.get("more_female", 0.0)) or 0.0) >= 40.0:
+                return True
+        return False
     if gender_f == "female":
         return g in ("damski", "damskie", "dla kobiet", "female", "women", "for women", "feminine")
     return True
@@ -127,6 +151,8 @@ def matches_collection_filters(
     kind_f: str = "",
     status_f: str = "",
     tag_f: str = "",
+    min_season_pct: float = 60.0,
+    min_time_pct: float = 60.0,
     haystack: str | None = None,
 ) -> bool:
     """Sprawdza, czy perfum spełnia wszystkie aktywne filtry kolekcji (w tym wykluczenia, tag i porę dnia)."""
@@ -135,9 +161,9 @@ def matches_collection_filters(
             return False
     elif tier_f and p.tier != tier_f:
         return False
-    if season_f and float(p.metrics.seasons.get(season_f, 0.0) or 0.0) < 60.0:
+    if season_f and float(p.metrics.seasons.get(season_f, 0.0) or 0.0) < float(min_season_pct):
         return False
-    if time_of_day_f and float(p.metrics.time_of_day.get(time_of_day_f, 0.0) or 0.0) < 60.0:
+    if time_of_day_f and float(p.metrics.time_of_day.get(time_of_day_f, 0.0) or 0.0) < float(min_time_pct):
         return False
     if gender_f and not matches_gender_filter(p, gender_f):
         return False
@@ -148,6 +174,12 @@ def matches_collection_filters(
         if not any(normalize_search_text(t) == target_tag for t in (p.user_tags or [])):
             return False
     if status_f == "missing" and p.primary_link and p.enrichment_status == "done":
+        return False
+    if status_f == "missing_parfumo" and p.metrics.has_parfumo_metrics():
+        return False
+    if status_f == "missing_fragrantica" and bool(p.fragrantica_url or p.fragrantica_en_url) and any(
+        s.casefold().startswith("fragrantica") for s in p.enrichment_sources
+    ):
         return False
     if status_f == "with_notes" and not p.user_notes.strip():
         return False
@@ -195,6 +227,8 @@ def filter_perfumes(
     haystack_cache: dict[int, str] | None = None,
     arena_tested_ids: set[int] | None = None,
     recent_worn_ids: set[int] | None = None,
+    min_season_pct: float = 60.0,
+    min_time_pct: float = 60.0,
 ) -> list[Perfume]:
     """Filtruje kolekcję z opcjonalnym cache'm znormalizowanych tekstów per perfume.id."""
     include_tokens, exclude_tokens = parse_search_query(query)
@@ -218,6 +252,8 @@ def filter_perfumes(
             kind_f=kind_f,
             status_f=status_f,
             tag_f=tag_f,
+            min_season_pct=min_season_pct,
+            min_time_pct=min_time_pct,
         ):
             continue
         if needs_hay:

@@ -451,24 +451,28 @@ def vacuum_database_file(db_path: Path | str) -> None:
             conn.close()
 
 
-def remove_orphan_image_files(
+def _normalize_image_name(raw: str) -> str:
+    return str(raw).replace("\\\\", "/").replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def find_orphan_image_files(
     images_dir: Path,
     used_names: set[str],
     *,
     min_age_seconds: float = 0.0,
     only_names: Iterable[str] | None = None,
-) -> int:
-    """Usuwa z katalogu images/ osierocone pliki bottle_* według przekazanego zbioru używanych nazw."""
+) -> list[Path]:
+    """Zwraca listę osieroconych plików bottle_* w images_dir według znormalizowanego zbioru nazw."""
     if not images_dir.is_dir():
-        return 0
+        return []
+    norm_used = {_normalize_image_name(n) for n in used_names if n}
     allowed_targets: set[str] | None = None
     if only_names is not None:
-        allowed_targets = {str(name).replace("\\", "/").rsplit("/", 1)[-1].lower() for name in only_names if name}
+        allowed_targets = {_normalize_image_name(name) for name in only_names if name}
         if not allowed_targets:
-            return 0
+            return []
     resolved_dir = images_dir.resolve()
     now_ts = time.time() if min_age_seconds > 0.0 else 0.0
-    removed = 0
     if allowed_targets is not None:
         candidate_files: list[Path] = []
         for name in allowed_targets:
@@ -483,14 +487,37 @@ def remove_orphan_image_files(
     else:
         candidate_files = list(images_dir.glob("bottle_*"))
 
+    orphans: list[Path] = []
     for file in candidate_files:
-        if file.name.lower() in used_names:
+        if file.name.lower() in norm_used:
             continue
         try:
             if not file.is_file() or file.is_symlink() or file.resolve().parent != resolved_dir:
                 continue
             if min_age_seconds > 0.0 and (now_ts - file.stat().st_mtime) < min_age_seconds:
                 continue
+            orphans.append(file)
+        except OSError:
+            continue
+    return orphans
+
+
+def remove_orphan_image_files(
+    images_dir: Path,
+    used_names: set[str],
+    *,
+    min_age_seconds: float = 0.0,
+    only_names: Iterable[str] | None = None,
+) -> int:
+    """Usuwa z katalogu images/ osierocone pliki bottle_* według przekazanego zbioru używanych nazw."""
+    removed = 0
+    for file in find_orphan_image_files(
+        images_dir,
+        used_names,
+        min_age_seconds=min_age_seconds,
+        only_names=only_names,
+    ):
+        try:
             file.unlink()
             removed += 1
         except OSError as exc:
@@ -515,8 +542,8 @@ def cleanup_orphan_images_from_file(
     finally:
         with contextlib.suppress(sqlite3.Error):
             conn.close()
-    used_names = {str(name).replace("\\", "/").rsplit("/", 1)[-1].lower() for name in protected_names if name}
+    used_names = {_normalize_image_name(name) for name in protected_names if name}
     for r in rows:
         if r and r[0]:
-            used_names.add(str(r[0]).replace("\\", "/").rsplit("/", 1)[-1].lower())
+            used_names.add(_normalize_image_name(str(r[0])))
     return remove_orphan_image_files(images_dir, used_names, min_age_seconds=min_age_seconds)

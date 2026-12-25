@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QMimeData, Qt, Signal
+from PySide6.QtGui import QDrag, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -22,6 +23,7 @@ from src.ui.widgets import PixmapCache, set_plain_text_format
 
 PLACE_LABELS: dict[int, str] = {1: "🥇 1.", 2: "🥈 2.", 3: "🥉 3.", 4: "4."}
 SLOT_CODES: tuple[str, ...] = ("A", "B", "C", "D")
+_SLOT_MIME_TYPE = "application/x-mojeperfumy-arena-slot"
 
 
 class ArenaSlotCard(QFrame):
@@ -35,6 +37,7 @@ class ArenaSlotCard(QFrame):
     spotLabelChanged = Signal(int, str)  # slot_index, new_label
     excludeRequested = Signal(int)  # slot_index
     jumpRequested = Signal(int)  # perfume_id
+    swapRequested = Signal(int, int)  # source_slot_index, target_slot_index
 
     def __init__(self, slot_index: int, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -48,8 +51,11 @@ class ArenaSlotCard(QFrame):
         self._group_size = 4
         self._blind_mode = False
         self._has_image = False
+        self._drag_start_pos = None
+        self._peer_slot_labels: list[tuple[int, str]] = []
 
         self.setProperty("card", "true")
+        self.setAcceptDrops(True)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -63,14 +69,22 @@ class ArenaSlotCard(QFrame):
         self._spot_lbl = set_plain_text_format(QLabel(""))
         self._spot_lbl.setStyleSheet("font-size: 11.5px; font-weight: 700; background: transparent;")
         self._spot_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._spot_lbl.setToolTip("Kliknij, aby zmienić opis strefy aplikacji (np. lewy nadgarstek, blotter)")
-        self._spot_lbl.mousePressEvent = self._on_spot_label_clicked  # type: ignore[method-assign]
+        self._spot_lbl.setToolTip("Kliknij, aby zmienić opis strefy aplikacji (lub przeciągnij na inną kartę, aby zamienić miejscami)")
+        self._spot_lbl.mousePressEvent = self._on_spot_label_pressed  # type: ignore[method-assign]
+        self._spot_lbl.mouseMoveEvent = self._on_spot_label_moved  # type: ignore[method-assign]
+        self._spot_lbl.mouseReleaseEvent = self._on_spot_label_released  # type: ignore[method-assign]
         top.addWidget(self._spot_lbl, 1)
 
         self._reason_lbl = set_plain_text_format(QLabel(""))
         self._reason_lbl.setProperty("muted", True)
         self._reason_lbl.setStyleSheet("font-size: 10.5px; font-weight: 600; background: transparent;")
         top.addWidget(self._reason_lbl)
+
+        self._btn_swap = QPushButton("⇄")
+        self._btn_swap.setProperty("variant", "icon")
+        self._btn_swap.setFixedSize(30, 28)
+        self._btn_swap.setToolTip("Zamień ten zapach (z notatką i miejscem) z inną kartą A–D")
+        self._btn_swap.clicked.connect(self._show_swap_menu)
 
         self._btn_pin = QPushButton("📌")
         self._btn_pin.setProperty("variant", "icon")
@@ -117,6 +131,7 @@ class ArenaSlotCard(QFrame):
         self._btn_remove.hide()
 
         top.addWidget(self._btn_timeline)
+        top.addWidget(self._btn_swap)
         top.addWidget(self._btn_pin)
         top.addWidget(self._btn_reroll)
         top.addWidget(self._btn_pick)
@@ -246,6 +261,65 @@ class ArenaSlotCard(QFrame):
         self._btn_remove.setVisible(self._group_size > 2)
         self._apply_podium_border(self._place)
         self._refresh_visuals()
+
+    def set_peer_slot_labels(self, peers: list[tuple[int, str]]) -> None:
+        self._peer_slot_labels = list(peers)
+
+    def _show_swap_menu(self) -> None:
+        if self._group_size < 2:
+            return
+        menu = QMenu(self._btn_swap)
+        for idx in range(self._group_size):
+            if idx == self.slot_index:
+                continue
+            code = SLOT_CODES[idx] if idx < len(SLOT_CODES) else str(idx + 1)
+            extra = ""
+            for p_idx, p_lbl in self._peer_slot_labels:
+                if p_idx == idx and p_lbl:
+                    extra = f" — {p_lbl}"
+                    break
+            menu.addAction(f"⇄ Zamień z [{code}]{extra}", lambda _=False, t=idx: self.swapRequested.emit(self.slot_index, t))
+        if not menu.isEmpty():
+            menu.exec(self._btn_swap.mapToGlobal(self._btn_swap.rect().bottomLeft()))
+
+    def _on_spot_label_pressed(self, event) -> None:
+        if event is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start_pos = event.position().toPoint()
+
+    def _on_spot_label_moved(self, event) -> None:
+        if self._drag_start_pos is None or event is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        if (event.position().toPoint() - self._drag_start_pos).manhattanLength() < 12:
+            return
+        self._drag_start_pos = None
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(_SLOT_MIME_TYPE, str(self.slot_index).encode("ascii"))
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.MoveAction)
+
+    def _on_spot_label_released(self, event) -> None:
+        was_click = self._drag_start_pos is not None
+        self._drag_start_pos = None
+        if was_click:
+            self._on_spot_label_clicked(event)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasFormat(_SLOT_MIME_TYPE):
+            raw = bytes(event.mimeData().data(_SLOT_MIME_TYPE)).decode("ascii", errors="ignore")
+            if raw.isdigit() and int(raw) != self.slot_index:
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:
+        if event.mimeData().hasFormat(_SLOT_MIME_TYPE):
+            raw = bytes(event.mimeData().data(_SLOT_MIME_TYPE)).decode("ascii", errors="ignore")
+            if raw.isdigit() and int(raw) != self.slot_index:
+                self.swapRequested.emit(int(raw), self.slot_index)
+                event.acceptProposedAction()
+                return
+        event.ignore()
 
     def _on_spot_label_clicked(self, event) -> None:
         if event is not None and event.button() != Qt.MouseButton.LeftButton:

@@ -172,7 +172,7 @@ class ExportTab(QWidget):
         self._shop_scope_combo = QComboBox()
         self._shop_scope_combo.setToolTip("Wybierz wszystkie sklepy lub pojedynczego sprzedawcę do eksportu")
         self._shop_scope_combo.setMinimumWidth(160)
-        self._shop_scope_combo.currentIndexChanged.connect(self._schedule_refresh_preview)
+        self._shop_scope_combo.currentIndexChanged.connect(self._on_shop_scope_changed)
         self._shop_scope_combo.hide()
 
         self._btn_select_all_scopes = QPushButton("Zaznacz wszystkie")
@@ -250,7 +250,8 @@ class ExportTab(QWidget):
         btn_jf_all = QPushButton("Wszystkie")
         btn_jf_all.setStyleSheet(btn_style)
         btn_jf_all.setToolTip(
-            "Zaznacza wszystkie pola (JSON: perfumy, sklepy, Arena i Dziennik; batche, kapsuły i stragan kopiuje plik .db)"
+            "Zaznacza wszystkie pola (JSON: perfumy, sklepy, Arena i Dziennik; "
+            "Księgę, alerty/historię cen, przepisy layeringu, batche, kapsuły i stragan kopiuje plik .db)"
         )
         btn_jf_all.clicked.connect(
             lambda: self.set_json_export_options(ALL_JSON_EXPORT_FIELDS, omit_empty=False, include_extras=True)
@@ -260,7 +261,7 @@ class ExportTab(QWidget):
         btn_jf_compact.setStyleSheet(btn_style)
         btn_jf_compact.setToolTip("Marka, specyfikacja, akordy, nuty, oceny Fragrantica/Parfumo, ceny PerfumeHub i linki bez pustych pól")
         btn_jf_compact.clicked.connect(
-            lambda: self.set_json_export_options(COMPACT_JSON_EXPORT_FIELDS, omit_empty=True)
+            lambda: self.set_json_export_options(COMPACT_JSON_EXPORT_FIELDS, omit_empty=True, include_extras=False)
         )
 
         btn_jf_public = QPushButton("Bez prywatnych")
@@ -328,7 +329,7 @@ class ExportTab(QWidget):
         csv_l = QHBoxLayout(self._csv_opts_card)
         csv_l.setContentsMargins(12, 8, 12, 8)
         csv_l.setSpacing(10)
-        init_comma = True if self._get_setting is None else (self._get_setting("export_csv_decimal_comma", "1") == "1")
+        init_comma = True if self._get_setting is None else (self._get_setting(self._csv_comma_setting_key(), "1") == "1")
         self._chk_csv_decimal_comma = QCheckBox("Przecinek dziesiętny w CSV (Excel PL)")
         self._chk_csv_decimal_comma.setToolTip(
             "Zapisuje oceny i ceny z przecinkiem (np. 8,5 zamiast 8.5), dzięki czemu polski Excel "
@@ -460,6 +461,17 @@ class ExportTab(QWidget):
                 return f"export_prefs_p{pid}"
         return "export_prefs"
 
+    def _csv_comma_setting_key(self) -> str:
+        if self._get_profile_id is not None:
+            pid = self._get_profile_id()
+            if isinstance(pid, int):
+                return f"export_csv_decimal_comma_p{pid}"
+        return "export_csv_decimal_comma"
+
+    def _on_shop_scope_changed(self) -> None:
+        self.save_prefs()
+        self._schedule_refresh_preview()
+
     def save_prefs(self) -> None:
         """Zapisuje ustawienia eksportu (zakresy, format, szablon, pola JSON) per profil."""
         if self._loading_prefs or self._set_setting is None:
@@ -472,6 +484,7 @@ class ExportTab(QWidget):
             "omit_empty": self.json_omit_empty(),
             "include_extras": self._chk_json_include_extras.isChecked(),
             "csv_decimal_comma": self.csv_decimal_comma(),
+            "shop_filter_id": self.selected_shop_filter_id(),
         }
         self._set_setting(self._prefs_key(), json.dumps(payload, ensure_ascii=False))
 
@@ -482,6 +495,7 @@ class ExportTab(QWidget):
         raw = self._get_setting(self._prefs_key(), "")
         if not raw:
             # Brak zapisanych ustawień tego profilu — zresetuj do domyślnych, by nie dziedziczyć z poprzedniego profilu
+            self._pending_shop_filter_id = None
             self._loading_prefs = True
             try:
                 self._chk_owned.setChecked(True)
@@ -496,7 +510,7 @@ class ExportTab(QWidget):
                 self._chk_csv_decimal_comma.blockSignals(True)
                 try:
                     self._chk_csv_decimal_comma.setChecked(
-                        self._get_setting("export_csv_decimal_comma", "1") == "1"
+                        self._get_setting(self._csv_comma_setting_key(), "1") == "1"
                     )
                 finally:
                     self._chk_csv_decimal_comma.blockSignals(False)
@@ -562,6 +576,9 @@ class ExportTab(QWidget):
                 self._chk_csv_decimal_comma.blockSignals(True)
                 self._chk_csv_decimal_comma.setChecked(data["csv_decimal_comma"])
                 self._chk_csv_decimal_comma.blockSignals(False)
+
+            raw_sid = data.get("shop_filter_id")
+            self._pending_shop_filter_id = int(raw_sid) if isinstance(raw_sid, int) else None
 
             self._update_json_fields_header()
             cur_fmt = str(self._fmt_combo.currentData() or "json")
@@ -654,7 +671,7 @@ class ExportTab(QWidget):
 
     def _on_csv_options_changed(self, checked: bool) -> None:
         if self._set_setting is not None:
-            self._set_setting("export_csv_decimal_comma", "1" if checked else "0")
+            self._set_setting(self._csv_comma_setting_key(), "1" if checked else "0")
         self.save_prefs()
         self._schedule_refresh_preview()
 
@@ -689,7 +706,7 @@ class ExportTab(QWidget):
             self._json_field_checks.get("user_notes")
             and self._json_field_checks["user_notes"].isChecked()
         )
-        self._chk_json_include_extras.setEnabled(has_wrapper)
+        self._chk_json_include_extras.setEnabled(has_wrapper or self._chk_json_include_extras.isChecked())
         if has_wrapper:
             self._chk_json_include_extras.setToolTip(
                 "Dołącza historię sesji z Areny Testów, sklepy oraz wpisy Dziennika notatek z datą i godziną do kopii JSON."
@@ -725,8 +742,8 @@ class ExportTab(QWidget):
         return self._chk_json_omit_empty.isChecked()
 
     def reset_json_export_options_to_defaults(self) -> None:
-        """Przywraca domyślny zestaw pól JSON i wyłącza pomijanie pustych pól."""
-        self.set_json_export_options(UI_DEFAULT_JSON_EXPORT_FIELDS, omit_empty=False)
+        """Przywraca domyślny zestaw pól JSON, dołączanie dodatków i wyłącza pomijanie pustych pól."""
+        self.set_json_export_options(UI_DEFAULT_JSON_EXPORT_FIELDS, omit_empty=False, include_extras=True)
 
     def set_json_export_options(
         self,
@@ -793,7 +810,11 @@ class ExportTab(QWidget):
             return
         shops = list(self._get_shops())
         self._shops_snapshot = shops
-        prev_data = self._shop_scope_combo.currentData()
+        prev_data = getattr(self, "_pending_shop_filter_id", None)
+        if prev_data is None:
+            prev_data = self._shop_scope_combo.currentData()
+        else:
+            self._pending_shop_filter_id = None
         total_shop_cnt = len(self._get_perfumes("shop")) if total_shop is None else total_shop
         self._shop_scope_combo.blockSignals(True)
         try:
@@ -880,6 +901,8 @@ class ExportTab(QWidget):
     def refresh_preview(self) -> None:
         self._preview_timer.stop()
         self._dirty = False
+        if hasattr(self, "_find_status_lbl"):
+            self._find_status_lbl.setText("")
         owned_items = self._get_perfumes("owned")
         wl_items = self._get_perfumes("wishlist")
         shop_items = self._get_perfumes("shop")
@@ -919,6 +942,8 @@ class ExportTab(QWidget):
             self._btn_copy.setEnabled(False)
             self._btn_copy.setToolTip("Zaznacz co najmniej jedną listę do eksportu")
             self._btn_save.setEnabled(False)
+            if hasattr(self, "_btn_share_png"):
+                self._btn_share_png.setEnabled(False)
             return
 
         prev_scroll = self._preview_edit.verticalScrollBar().value()
@@ -944,6 +969,8 @@ class ExportTab(QWidget):
             else "Kopiuje pełną treść eksportu do schowka"
         )
         self._btn_save.setEnabled(bool(items))
+        if hasattr(self, "_btn_share_png"):
+            self._btn_share_png.setEnabled(bool(items))
 
     def _on_save(self) -> None:
         self._preview_timer.stop()
@@ -1068,14 +1095,18 @@ class ExportTab(QWidget):
             default_png = f"moje_perfumy_{sanitize_profile_slug(prof)}_{scope}_top{cfg.selected_count()}.png"
         else:
             default_png = f"moje_perfumy_{scope}_top{cfg.selected_count()}.png"
+        last_dir = self._get_setting("export_last_dir", "") if self._get_setting is not None else ""
+        initial_png = str(Path(last_dir) / default_png) if last_dir else default_png
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Zapisz kartę kolekcjonerską PNG",
-            default_png,
+            initial_png,
             "Obraz PNG (*.png)",
         )
         if not path:
             return
+        if self._set_setting is not None:
+            self._set_setting("export_last_dir", str(Path(path).parent))
         if not path.lower().endswith(".png"):
             path = f"{path}.png"
             if Path(path).exists():
@@ -1103,15 +1134,20 @@ class ExportTab(QWidget):
         from datetime import UTC, datetime  # noqa: PLC0415
 
         today_s = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
+        default_bak = f"moje_perfumy_backup_{today_s}.db"
+        last_dir = self._get_setting("export_last_dir", "") if self._get_setting is not None else ""
+        initial_bak = str(Path(last_dir) / default_bak) if last_dir else default_bak
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Zapisz pełną kopię bazy danych (.db)",
-            f"moje_perfumy_backup_{today_s}.db",
+            initial_bak,
             "Baza SQLite (*.db)",
         )
         if not path:
             return
-        if not Path(path).suffix:
+        if self._set_setting is not None:
+            self._set_setting("export_last_dir", str(Path(path).parent))
+        if Path(path).suffix.lower() != ".db":
             path = f"{path}.db"
             if Path(path).exists():
                 reply = show_plain_message(
@@ -1127,20 +1163,26 @@ class ExportTab(QWidget):
         self.backupDatabaseRequested.emit(path)
 
     def _on_restore_db(self) -> None:
+        last_dir = self._get_setting("export_last_dir", "") if self._get_setting is not None else ""
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Wybierz kopię bazy danych (.db / .bak)",
-            "",
+            last_dir,
             "Baza SQLite (*.db *.bak);;Wszystkie pliki (*.*)",
         )
         if not path:
             return
+        if self._set_setting is not None:
+            self._set_setting("export_last_dir", str(Path(path).parent))
         self.restoreDatabaseRequested.emit(path)
 
     def _on_import_json(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Wybierz plik JSON do importu", "", "Pliki JSON (*.json)")
+        last_dir = self._get_setting("export_last_dir", "") if self._get_setting is not None else ""
+        path, _ = QFileDialog.getOpenFileName(self, "Wybierz plik JSON do importu", last_dir, "Pliki JSON (*.json)")
         if not path:
             return
+        if self._set_setting is not None:
+            self._set_setting("export_last_dir", str(Path(path).parent))
         try:
             perfumes, source_profile, raw_sessions, raw_notes, raw_shops = import_from_json_archive(Path(path))
             if not perfumes:

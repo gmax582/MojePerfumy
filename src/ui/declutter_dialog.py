@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from src.collection_filter import normalize_search_text, parse_search_query
 from src.declutter_analyzer import DeclutterCandidate, analyze_collection_declutter, estimate_perfume_value_pln
-from src.models import Perfume
+from src.models import SAMPLE_KIND_KEYS, Perfume
 from src.ranking_engine import PerfumeRatingStats
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import FlowLayout, clear_layout_widgets, set_plain_text_format, show_plain_message
@@ -108,6 +108,11 @@ class DeclutterDialog(QDialog):
         self._search_edit.setMinimumWidth(190)
         self._search_edit.setMaximumWidth(240)
         self._search_edit.textChanged.connect(lambda _t: self._search_timer.start())
+        self._kind_filter_combo = QComboBox()
+        self._kind_filter_combo.addItem("Forma: wszystkie", "all")
+        self._kind_filter_combo.addItem("Pełne flakony (>10 ml)", "bottles")
+        self._kind_filter_combo.addItem("Odlewki / próbki", "samples")
+        self._kind_filter_combo.currentIndexChanged.connect(self._refresh)
         self._sort_combo = QComboBox()
         self._sort_combo.addItem("Sortowanie: domyślnie", "")
         self._sort_combo.addItem("Najwyższy odzysk zł", "value_desc")
@@ -125,6 +130,7 @@ class DeclutterDialog(QDialog):
         self._chk_hide_tagged = QCheckBox("Ukryj już „Do sprzedaży”")
         self._chk_hide_tagged.toggled.connect(self._on_prefs_changed)
         top.addWidget(self._search_edit)
+        top.addWidget(self._kind_filter_combo)
         top.addWidget(self._sort_combo)
         top.addWidget(self._resale_pct_spin)
         top.addWidget(self._chk_hide_tagged)
@@ -173,10 +179,15 @@ class DeclutterDialog(QDialog):
             "Kopiuje wszystkie zapachy oznaczone tagiem „Do sprzedaży” jako gotową listę ogłoszeniową"
         )
         self._btn_copy_sell.clicked.connect(self._on_copy_sell_list)
+        self._btn_copy_sell_csv = QPushButton("CSV")
+        self._btn_copy_sell_csv.setAutoDefault(False)
+        self._btn_copy_sell_csv.setToolTip("Kopiuje listę „Do sprzedaży” w formacie CSV (separator ;)")
+        self._btn_copy_sell_csv.clicked.connect(self._on_copy_sell_csv)
         btn_row.addWidget(self._btn_bulk_tag)
         btn_row.addWidget(self._btn_bulk_untag)
         btn_row.addWidget(self._btn_bulk_undo)
         btn_row.addWidget(self._btn_copy_sell)
+        btn_row.addWidget(self._btn_copy_sell_csv)
         if self._on_open_decant_studio is not None:
             btn_dec = QPushButton("🧪 Stragan")
             btn_dec.setAutoDefault(False)
@@ -241,7 +252,10 @@ class DeclutterDialog(QDialog):
     def _estimate_recovery(self, p: Perfume, fallback: float | None = None) -> float | None:
         val = estimate_perfume_value_pln(p, include_remaining_pct=True)
         if val is not None and val > 0:
-            return max(10.0, round(val * self._resale_ratio(), 0))
+            raw_est = round(val * self._resale_ratio(), 0)
+            kind_low = (p.item_kind or "").strip().casefold()
+            is_sample = kind_low in SAMPLE_KIND_KEYS
+            return max(1.0, raw_est) if is_sample else max(10.0, raw_est)
         if fallback is not None and fallback > 0:
             return round(fallback * (self._resale_ratio() / 0.7), 0)
         return None
@@ -304,12 +318,23 @@ class DeclutterDialog(QDialog):
     def _filter_candidates(self, items: Sequence[DeclutterCandidate]) -> list[DeclutterCandidate]:
         raw_q = self._search_edit.text() if hasattr(self, "_search_edit") else ""
         inc, exc = parse_search_query(raw_q)
+        kind_flt = str(self._kind_filter_combo.currentData() or "all") if hasattr(self, "_kind_filter_combo") else "all"
         hide_tagged = hasattr(self, "_chk_hide_tagged") and self._chk_hide_tagged.isChecked()
         out: list[DeclutterCandidate] = []
         for c in items:
             pid = int(c.perfume.id or 0)
             if hide_tagged and pid in self._sell_tagged_ids:
                 continue
+            if kind_flt != "all":
+                from src.models import parse_volume_ml  # noqa: PLC0415
+
+                k_low = (c.perfume.item_kind or "").strip().casefold()
+                vol_ml = parse_volume_ml(c.perfume.volume or "")
+                is_sample = k_low in SAMPLE_KIND_KEYS or (vol_ml is not None and vol_ml <= 10.0)
+                if kind_flt == "samples" and not is_sample:
+                    continue
+                if kind_flt == "bottles" and is_sample:
+                    continue
             if inc or exc:
                 hay = normalize_search_text(f"{c.perfume.display_title} {c.reason}")
                 if any(tok not in hay for tok in inc) or any(tok in hay for tok in exc):
@@ -505,15 +530,35 @@ class DeclutterDialog(QDialog):
         count = len(self._sell_tagged_ids)
         self._btn_copy_sell.setText(f"📋 Kopiuj listę „Do sprzedaży” ({count})")
         self._btn_copy_sell.setEnabled(count > 0)
+        if hasattr(self, "_btn_copy_sell_csv"):
+            self._btn_copy_sell_csv.setEnabled(count > 0)
+
+    def _ordered_sell_perfumes(self) -> list[Perfume]:
+        raw_q = self._search_edit.text() if hasattr(self, "_search_edit") else ""
+        inc, exc = parse_search_query(raw_q)
+        items = [p for p in self._owned if p.id is not None and int(p.id) in self._sell_tagged_ids]
+        if inc or exc:
+            items = [
+                p
+                for p in items
+                if all(t in normalize_search_text(p.display_title) for t in inc)
+                and not any(t in normalize_search_text(p.display_title) for t in exc)
+            ]
+        sort_key = str(self._sort_combo.currentData() or "") if hasattr(self, "_sort_combo") else ""
+        if sort_key == "value_desc":
+            items.sort(key=lambda p: -(self._est_price_by_id.get(int(p.id or 0), -1.0)))
+        elif sort_key == "value_asc":
+            items.sort(key=lambda p: (self._est_price_by_id.get(int(p.id or 0), 1e9)))
+        elif sort_key == "alpha":
+            items.sort(key=lambda p: normalize_search_text(p.display_title))
+        return items
 
     def format_sell_list_text(self) -> str:
-        """Buduje czytelną listę ogłoszeniową dla wszystkich pozycji oznaczonych tagiem „Do sprzedaży”."""
+        """Buduje czytelną listę ogłoszeniową dla pozycji „Do sprzedaży” (respektuje sortowanie i filtr)."""
         lines: list[str] = []
         total = 0.0
-        for p in self._owned:
-            if p.id is None or int(p.id) not in self._sell_tagged_ids:
-                continue
-            pid = int(p.id)
+        for p in self._ordered_sell_perfumes():
+            pid = int(p.id)  # type: ignore[arg-type]
             meta_parts: list[str] = []
             if p.item_kind:
                 meta_parts.append(p.item_kind)
@@ -538,6 +583,31 @@ class DeclutterDialog(QDialog):
         if total > 0:
             lines.append(f"\nŁącznie szacunkowo: ~{total:.0f} zł")
         return header + "\n" + "\n".join(lines)
+
+    def _on_copy_sell_csv(self) -> None:
+        import csv  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        from src.exporter import _sanitize_csv_cell  # noqa: PLC0415
+
+        items = self._ordered_sell_perfumes()
+        if not items:
+            return
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=";", lineterminator="\n")
+        writer.writerow(["Nazwa", "Forma", "Pojemność", "Poziom %", "Szac. cena (zł)"])
+        for p in items:
+            est = self._est_price_by_id.get(int(p.id or 0))
+            writer.writerow([
+                _sanitize_csv_cell(p.display_title),
+                _sanitize_csv_cell(p.item_kind or ""),
+                _sanitize_csv_cell(p.volume or ""),
+                str(p.remaining_pct) if p.remaining_pct is not None else "",
+                f"{est:.0f}" if est else "",
+            ])
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(buf.getvalue().rstrip("\n"))
 
     def _on_copy_sell_list(self) -> None:
         txt = self.format_sell_list_text()

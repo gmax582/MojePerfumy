@@ -35,9 +35,9 @@ class CurrentWeather:
     def advisory_text(self) -> str:
         """Krótka wskazówka zapachowa wynikająca z opadów, wilgotności i wiatru."""
         tips: list[str] = []
-        if self.precipitation_mm > 0.2 or self.condition in ("deszcz", "burza"):
+        if self.precipitation_mm >= 0.2 or self.condition in ("deszcz", "burza"):
             tips.append("deszcz: unikaj ostrych cytrusów, lepiej zagrają ciepłe/drzewne")
-        if self.humidity_pct is not None and self.humidity_pct >= 80.0 and self.temp_c >= 18.0:
+        if self.humidity_pct is not None and self.humidity_pct >= 75.0 and self.temp_c >= 18.0:
             tips.append("wysoka wilgotność: ogranicz słodziaki i liczbę psiknięć")
         if self.wind_kmh >= 25.0:
             tips.append("silny wiatr: wybierz mocniejszą bazę lub +1 psiknięcie")

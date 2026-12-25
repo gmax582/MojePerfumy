@@ -410,15 +410,21 @@ class HeadToHeadDialog(QDialog):
         records: list[HeadToHeadRecord],
         perfumes_by_id: dict[int, Perfume],
         *,
+        target_id: int | None = None,
+        initial_opponent_id: int | None = None,
+        sessions: list[object] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.rematch_opponent_id: int | None = None
         self._records = list(records)
+        self._target_id = target_id
+        self._sessions = list(sessions or [])
         self._tbl: QTableWidget | None = None
+        self._duels_tbl: QTableWidget | None = None
         self.setWindowTitle(f"🔍 Bilans pojedynków (H2H) — {title}")
-        self.resize(560, 420)
+        self.resize(620, 520)
         vl = QVBoxLayout(self)
         vl.setContentsMargins(16, 14, 16, 14)
         vl.setSpacing(10)
@@ -485,6 +491,18 @@ class HeadToHeadDialog(QDialog):
             tbl.itemDoubleClicked.connect(lambda _it: self._on_rematch())
             tbl.itemSelectionChanged.connect(self._sync_rematch_btn)
             vl.addWidget(tbl, 1)
+            if self._target_id is not None and self._sessions:
+                duels_lbl = QLabel("Wspólne pojedynki wybranej pary:")
+                duels_lbl.setProperty("muted", True)
+                vl.addWidget(duels_lbl)
+                self._duels_tbl = QTableWidget(0, 5)
+                self._duels_tbl.setHorizontalHeaderLabels(["Data", "Tryb", "Miejsca", "Strefy", "Notatka"])
+                self._duels_tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+                self._duels_tbl.verticalHeader().setVisible(False)
+                dh = self._duels_tbl.horizontalHeader()
+                dh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+                self._duels_tbl.setMaximumHeight(160)
+                vl.addWidget(self._duels_tbl)
 
         row_b = QHBoxLayout()
         self._btn_rematch = QPushButton("⚔️ Rewanż w Arenie")
@@ -509,7 +527,14 @@ class HeadToHeadDialog(QDialog):
         vl.addLayout(row_b)
 
         if self._tbl is not None and self._tbl.rowCount() > 0:
-            self._tbl.selectRow(0)
+            target_row = 0
+            if initial_opponent_id is not None:
+                for r in range(self._tbl.rowCount()):
+                    it = self._tbl.item(r, 0)
+                    if it is not None and it.data(Qt.ItemDataRole.UserRole) == initial_opponent_id:
+                        target_row = r
+                        break
+            self._tbl.selectRow(target_row)
             self._sync_rematch_btn()
 
     def _apply_h2h_filter(self) -> None:
@@ -535,7 +560,33 @@ class HeadToHeadDialog(QDialog):
         return int(val) if isinstance(val, int) else None
 
     def _sync_rematch_btn(self) -> None:
-        self._btn_rematch.setEnabled(self._selected_opponent_id() is not None)
+        opp_id = self._selected_opponent_id()
+        self._btn_rematch.setEnabled(opp_id is not None)
+        if self._duels_tbl is None or self._target_id is None:
+            return
+        if opp_id is None:
+            self._duels_tbl.setRowCount(0)
+            return
+        duels: list[tuple[str, str, str, str, str]] = []
+        for s in self._sessions:
+            if getattr(s, "status", "") != "completed":
+                continue
+            items = getattr(s, "items", []) or []
+            a_it = next((x for x in items if x.perfume_id == self._target_id), None)
+            b_it = next((x for x in items if x.perfume_id == opp_id), None)
+            if a_it is None or b_it is None:
+                continue
+            dt = str(getattr(s, "completed_at", "") or getattr(s, "created_at", "") or "")[:10]
+            mode_s = "1v1" if len(items) == 2 else f"grupa ({len(items)})"
+            pa = f"#{a_it.rank_place}" if a_it.rank_place else "—"
+            pb = f"#{b_it.rank_place}" if b_it.rank_place else "—"
+            spots = f"{a_it.spot_label or '—'} / {b_it.spot_label or '—'}"
+            note = str(getattr(s, "notes", "") or "")
+            duels.append((dt, mode_s, f"{pa} vs {pb}", spots, note))
+        self._duels_tbl.setRowCount(len(duels))
+        for r, row_vals in enumerate(duels):
+            for c, txt in enumerate(row_vals):
+                self._duels_tbl.setItem(r, c, QTableWidgetItem(txt))
 
     def _on_copy_h2h(self) -> None:
         if not self._records:

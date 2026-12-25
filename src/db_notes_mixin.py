@@ -144,9 +144,11 @@ class NotesDatabaseMixin:
         *,
         entry_type: str | None = None,
         created_at: str | None = None,
+        perfume_id: int | None = None,
+        clear_session_link: bool = False,
         profile_id: int | None = None,
     ) -> bool:
-        """Aktualizuje treść, typ lub znacznik czasu istniejącej notatki."""
+        """Aktualizuje treść, typ, znacznik czasu lub przypisany perfum istniejącej notatki."""
         pid = self._resolve_profile_id(profile_id)
         fields = ["content = ?"]
         params: list[object] = [(content or "").strip()]
@@ -160,8 +162,20 @@ class NotesDatabaseMixin:
                 raise ValueError("Data/czas notatki nie może być pusta.")
             fields.append("created_at = ?")
             params.append(_canonical_note_timestamp(created_at))
+        target_perfume_id = int(perfume_id) if perfume_id is not None else None
         params.extend([int(note_id), pid])
         with self._conn:
+            if target_perfume_id is not None:
+                owner_row = self._conn.execute(
+                    "SELECT 1 FROM perfumes WHERE id = ? AND profile_id = ?",
+                    (target_perfume_id, pid),
+                ).fetchone()
+                if owner_row is None:
+                    raise ValueError(f"Perfum o ID {target_perfume_id} nie należy do profilu {pid}.")
+                fields.append("perfume_id = ?")
+                params.insert(len(params) - 2, target_perfume_id)
+            if clear_session_link:
+                fields.append("session_id = NULL")
             cur = self._conn.execute(
                 f"UPDATE perfume_notes SET {', '.join(fields)} WHERE id = ? AND profile_id = ?",
                 tuple(params),

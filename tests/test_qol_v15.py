@@ -448,9 +448,13 @@ def test_qol15_6_deals_center_search_numeric_sort_bulk_and_last_triggered() -> N
         dlg._on_send_to_cart_clicked()
         assert sent_ids and sent_ids[0] == {int(p99.id), int(p120.id)}
 
-        # Istniejący last_triggered_at NIE może zostać nadpisany podczas zwykłego _refresh()
+        # last_triggered_at jest aktualizowane dla aktywnych trafień przy otwarciu (mark_triggered=True), ale nie przy zwykłym _refresh()
         a99 = next(a for a in db.list_price_alerts(enabled_only=False) if a.perfume_id == int(p99.id))
-        assert a99.last_triggered_at == "2026-01-01T10:00:00+00:00"
+        assert a99.last_triggered_at != "2026-01-01T10:00:00+00:00"
+        prev_hit = a99.last_triggered_at
+        dlg._refresh(mark_triggered=False)
+        a99_after = next(a for a in db.list_price_alerts(enabled_only=False) if a.perfume_id == int(p99.id))
+        assert a99_after.last_triggered_at == prev_hit
 
         # Masowe dodanie alertu dla reszty Listy Życzeń (tylko p_no_alert)
         dlg._drop_spin.setValue(15.0)

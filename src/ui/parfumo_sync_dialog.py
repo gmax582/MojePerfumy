@@ -70,6 +70,17 @@ def _missing_any_parfumo_full(perfume: Perfume, *, skip_missing_votes: bool = Fa
     )
 
 
+def _missing_any_parfumo_all7(perfume: Perfume) -> bool:
+    """True gdy brak którejkolwiek z 7 ocen Parfumo (w tym projekcja/flakon/cena-jakość) lub głosów."""
+    m = perfume.metrics
+    return (
+        _missing_any_parfumo_full(perfume)
+        or m.parfumo_sillage is None
+        or m.parfumo_bottle is None
+        or m.parfumo_value is None
+    )
+
+
 def _missing_all_parfumo(perfume: Perfume) -> bool:
     """True gdy perfum nie ma jeszcze żadnych ocen z Parfumo."""
     return not perfume.metrics.has_parfumo_metrics()
@@ -90,6 +101,20 @@ def _missing_fragrantica_data(perfume: Perfume) -> bool:
     has_url = bool(perfume.fragrantica_url or perfume.fragrantica_en_url)
     has_src = any(s.casefold().startswith("fragrantica") for s in perfume.enrichment_sources)
     return not has_url or not has_src
+
+
+def _missing_fragrantica_details(perfume: Perfume) -> bool:
+    """True gdy brak URL/źródła LUB brak kluczowych pól Fragrantica (ocena, akordy, nuty, sezony, zdjęcie)."""
+    if _missing_fragrantica_data(perfume):
+        return True
+    m = perfume.metrics
+    return bool(
+        not m.fragrantica_rating
+        or not perfume.accords
+        or not perfume.notes.all_notes()
+        or not m.seasons
+        or not (perfume.image_local_path or perfume.image_url)
+    )
 
 
 class _BaseBrowserAutoSyncDialog(QDialog):
@@ -674,6 +699,10 @@ class ParfumoAutoSyncDialog(_BaseBrowserAutoSyncDialog):
         self._rb_missing_full.toggled.connect(self._recompute_selection)
         self._rb_missing_full.toggled.connect(self._sync_skip_votes_enabled)
 
+        self._rb_missing_all7 = QRadioButton("Brakujące którekolwiek z 7 pól (w tym Sillage, Bottle, Value)")
+        self._rb_missing_all7.toggled.connect(self._recompute_selection)
+        self._rb_missing_all7.toggled.connect(self._sync_skip_votes_enabled)
+
         self._rb_missing_none = QRadioButton("Tylko pozycje bez żadnych ocen Parfumo")
         self._rb_missing_none.toggled.connect(self._recompute_selection)
         self._rb_missing_none.toggled.connect(self._sync_skip_votes_enabled)
@@ -688,6 +717,7 @@ class ParfumoAutoSyncDialog(_BaseBrowserAutoSyncDialog):
         self._chk_skip_missing_votes.toggled.connect(self._recompute_selection)
 
         layout.addWidget(self._rb_missing_full)
+        layout.addWidget(self._rb_missing_all7)
         layout.addWidget(self._rb_missing_none)
         layout.addWidget(self._rb_all_refresh)
         layout.addWidget(self._chk_skip_missing_votes)
@@ -700,10 +730,14 @@ class ParfumoAutoSyncDialog(_BaseBrowserAutoSyncDialog):
     def _collect_prefs(self) -> dict[str, object]:
         prefs = super()._collect_prefs()
         prefs["skip_missing_votes"] = bool(self._chk_skip_missing_votes.isChecked())
+        if hasattr(self, "_rb_missing_all7") and self._rb_missing_all7.isChecked():
+            prefs["scope"] = "missing_all7"
         return prefs
 
     def _apply_prefs(self, prefs: dict[str, object]) -> None:
         super()._apply_prefs(prefs)
+        if prefs.get("scope") == "missing_all7" and hasattr(self, "_rb_missing_all7"):
+            self._rb_missing_all7.setChecked(True)
         if "skip_missing_votes" in prefs:
             self._chk_skip_missing_votes.setChecked(bool(prefs["skip_missing_votes"]))
 
@@ -712,6 +746,8 @@ class ParfumoAutoSyncDialog(_BaseBrowserAutoSyncDialog):
             return True
         if self._rb_missing_none.isChecked():
             return _missing_all_parfumo(perfume)
+        if hasattr(self, "_rb_missing_all7") and self._rb_missing_all7.isChecked():
+            return _missing_any_parfumo_all7(perfume)
         return _missing_any_parfumo_full(perfume, skip_missing_votes=self._chk_skip_missing_votes.isChecked())
 
     def _effective_url(self, perfume: Perfume) -> str:
@@ -773,18 +809,27 @@ class FragranticaAutoSyncDialog(_BaseBrowserAutoSyncDialog):
         )
 
     def _build_scope_radios(self, layout: QVBoxLayout) -> None:
-        self._rb_missing = QRadioButton("Tylko pozycje bez pełnych danych Fragrantica (zalecane)")
+        self._rb_missing = QRadioButton("Tylko pozycje bez podstawowych danych Fragrantica (zalecane)")
         self._rb_missing.setChecked(True)
         self._rb_missing.toggled.connect(self._recompute_selection)
+
+        self._rb_missing_details = QRadioButton("Pozycje z niepełnymi szczegółami (brak oceny / akordów / nut / sezonów / zdjęcia)")
+        self._rb_missing_details.toggled.connect(self._recompute_selection)
 
         self._rb_all_refresh = QRadioButton("Wszystkie pozycje (pełne odświeżenie na Fragrantica)")
         self._rb_all_refresh.toggled.connect(self._recompute_selection)
 
         layout.addWidget(self._rb_missing)
+        layout.addWidget(self._rb_missing_details)
         layout.addWidget(self._rb_all_refresh)
 
     def _collect_prefs(self) -> dict[str, object]:
-        scope = "all_refresh" if self._rb_all_refresh.isChecked() else "missing_full"
+        if self._rb_all_refresh.isChecked():
+            scope = "all_refresh"
+        elif self._rb_missing_details.isChecked():
+            scope = "missing_details"
+        else:
+            scope = "missing_full"
         return {
             "delay_ms": int(self._delay_combo.currentData() or self._default_delay_ms),
             "batch_limit": int(self._limit_combo.currentData() or 0),
@@ -807,11 +852,17 @@ class FragranticaAutoSyncDialog(_BaseBrowserAutoSyncDialog):
         scope = str(prefs.get("scope") or "")
         if scope == "all_refresh" or (not scope and prefs.get("all_refresh") is True):
             self._rb_all_refresh.setChecked(True)
+        elif scope == "missing_details":
+            self._rb_missing_details.setChecked(True)
         else:
             self._rb_missing.setChecked(True)
 
     def _needs_sync(self, perfume: Perfume, *, all_refresh: bool) -> bool:
-        return all_refresh or _missing_fragrantica_data(perfume)
+        if all_refresh:
+            return True
+        if hasattr(self, "_rb_missing_details") and self._rb_missing_details.isChecked():
+            return _missing_fragrantica_details(perfume)
+        return _missing_fragrantica_data(perfume)
 
     def _effective_url(self, perfume: Perfume) -> str:
         return _effective_fragrantica_url(perfume)

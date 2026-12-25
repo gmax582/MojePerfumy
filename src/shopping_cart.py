@@ -21,6 +21,7 @@ class CartLine:
     cheaper_shop_hint: str = ""
     similar_owned_hint: str = ""
     price_source: str = ""  # "own" | "perfumehub" | ""
+    qty: int = 1
 
 
 @dataclass(frozen=True)
@@ -42,13 +43,20 @@ def _is_decant_item(p: Perfume) -> bool:
     return p.item_kind in ("Odlewka", "Próbka", "Miniatura")
 
 
-def _resolve_offer_pricing_with_source(p: Perfume) -> tuple[float | None, float | None, float | None, str]:
+def _resolve_offer_pricing_with_source(
+    p: Perfume,
+    *,
+    allow_ph_fallback: bool = True,
+) -> tuple[float | None, float | None, float | None, str]:
     """Zwraca spójną czwórkę (price_pln, volume_ml, per_100ml, source) z jednego źródła."""
     own_price = parse_price_pln(p.price)
     own_vol = parse_volume_ml(p.volume)
     if own_price is not None and own_price > 0:
         per100 = round((own_price / own_vol) * 100.0, 2) if (own_vol is not None and own_vol > 0) else None
         return own_price, own_vol, per100, "own"
+
+    if not allow_ph_fallback:
+        return None, own_vol, None, ""
 
     m = p.metrics
     ph_price = m.perfumehub_price_pln
@@ -83,9 +91,9 @@ def _resolve_offer_pricing_with_source(p: Perfume) -> tuple[float | None, float 
     return None, own_vol, None, ""
 
 
-def _resolve_offer_pricing(p: Perfume) -> tuple[float | None, float | None, float | None]:
+def _resolve_offer_pricing(p: Perfume, *, allow_ph_fallback: bool = True) -> tuple[float | None, float | None, float | None]:
     """Zwraca spójną trójkę (price_pln, volume_ml, per_100ml) zawsze z tego samego źródła (własna oferta vs PerfumeHub)."""
-    pr, vol, per100, _src = _resolve_offer_pricing_with_source(p)
+    pr, vol, per100, _src = _resolve_offer_pricing_with_source(p, allow_ph_fallback=allow_ph_fallback)
     return pr, vol, per100
 
 
@@ -96,6 +104,7 @@ def build_cart_summary(
     all_shop_perfumes: Sequence[Perfume] = (),
     budget_pln: float | None = None,
     extra_cost_pln: float = 0.0,
+    allow_ph_fallback: bool = True,
 ) -> CartSummary:
     """Buduje podsumowanie koszyka wraz z alertami o tańszym sklepie i duplikatach DNA w kolekcji."""
     sim_idx = CollectionSimilarityIndex(owned_perfumes) if owned_perfumes else None
@@ -125,7 +134,7 @@ def build_cart_summary(
     unpriced_count = 0
 
     for p in selected:
-        pr, vol, per100, src = _resolve_offer_pricing_with_source(p)
+        pr, vol, per100, src = _resolve_offer_pricing_with_source(p, allow_ph_fallback=allow_ph_fallback)
         if pr is not None:
             total_pln += pr
             priced_count += 1
@@ -189,6 +198,8 @@ def auto_fill_cart_for_budget(
     budget_pln: float,
     *,
     priority: str = "value",  # "value" | "tier" | "rank"
+    allow_ph_fallback: bool = True,
+    exclude_identities: set[tuple[str, bool]] | None = None,
 ) -> list[Perfume]:
     """Automatycznie dobiera zestaw perfum mieszczący się w budżecie (PLN) wg wybranego priorytetu."""
     if budget_pln <= 0:
@@ -196,7 +207,7 @@ def auto_fill_cart_for_budget(
     tier_rank = {"S": 0, "A": 1, "B": 2, "C": 3, "D": 4, "": 5}
     scored: list[tuple[tuple[float, float, int], float, Perfume]] = []
     for idx, p in enumerate(candidates):
-        pr, _vol, per100_opt = _resolve_offer_pricing(p)
+        pr, _vol, per100_opt = _resolve_offer_pricing(p, allow_ph_fallback=allow_ph_fallback)
         if pr is None or pr <= 0 or pr > budget_pln:
             continue
         per100 = per100_opt if (per100_opt is not None and per100_opt > 0) else 1e9
@@ -212,7 +223,7 @@ def auto_fill_cart_for_budget(
 
     scored.sort(key=lambda item: item[0])
     chosen: list[Perfume] = []
-    seen_identities: set[tuple[str, bool]] = set()
+    seen_identities: set[tuple[str, bool]] = set(exclude_identities or ())
     spent = 0.0
     for _key, pr, p in scored:
         ident = (normalize_search_text(p.display_title), _is_decant_item(p))
@@ -233,6 +244,7 @@ def format_order_text(summary: CartSummary) -> str:
     ph_est_cnt = 0
     for idx, line in enumerate(summary.lines, start=1):
         p = line.perfume
+        qty = max(1, int(getattr(line, "qty", 1) or 1))
         raw_vol = (p.volume or "").strip()
         if "/" in raw_vol and "ml" in raw_vol.casefold():
             vol_txt = raw_vol
@@ -245,9 +257,18 @@ def format_order_text(summary: CartSummary) -> str:
         if is_ph:
             ph_est_cnt += 1
         ph_tag = " (szac. PH)" if is_ph else ""
-        pr_part = f" — {line.price_pln:.2f} zł{ph_tag}" if line.price_pln is not None else ""
+        qty_prefix = f"{qty}× " if qty > 1 else ""
+        if line.price_pln is not None:
+            line_tot = line.price_pln * qty
+            pr_part = (
+                f" — {qty}× {line.price_pln:.2f} = {line_tot:.2f} zł{ph_tag}"
+                if qty > 1
+                else f" — {line.price_pln:.2f} zł{ph_tag}"
+            )
+        else:
+            pr_part = ""
         shop_part = f" [{p.shop_name}]" if p.shop_name else ""
-        out.append(f"{idx}. {p.display_title}{vol_part}{pr_part}{shop_part}")
+        out.append(f"{idx}. {qty_prefix}{p.display_title}{vol_part}{pr_part}{shop_part}")
     out.append("")
     ml_txt = f" · łącznie {summary.total_ml:g} ml" if summary.total_ml > 0 else ""
     ph_footer = f" · w tym szac. PH: {ph_est_cnt} poz." if ph_est_cnt > 0 else ""

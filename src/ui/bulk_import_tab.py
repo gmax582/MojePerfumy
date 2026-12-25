@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.collection_filter import normalize_search_text, parse_search_query
 from src.deduplicator import PerfumeMatchIndex
 from src.models import ITEM_KINDS, MAX_SHOP_NAME_LEN, CleanedPerfumeEntry, Perfume, Shop
 from src.name_cleaner import parse_perfume_list
@@ -115,13 +116,26 @@ class BulkImportTab(QWidget):
         self._has_manual_edits = False
         self._cleared_fields.clear()
         self._row_override_checked.clear()
+        self._drop_undo_state = None
+        if hasattr(self, "_btn_undo_drop"):
+            self._btn_undo_drop.hide()
         if hasattr(self, "_manual_edits_warn_lbl"):
             self._manual_edits_warn_lbl.hide()
+        if hasattr(self, "_btn_reparse_force"):
+            self._btn_reparse_force.hide()
         self._btn_restore_last.hide()
         self._target_combo.setCurrentIndex(0)
         self._default_kind_combo.setCurrentIndex(0)
         self._default_vol_edit.clear()
         self._default_price_edit.clear()
+        if hasattr(self, "_default_tags_edit"):
+            self._default_tags_edit.clear()
+        if hasattr(self, "_default_tier_combo"):
+            self._default_tier_combo.setCurrentIndex(0)
+        if hasattr(self, "_preview_search"):
+            self._preview_search.blockSignals(True)
+            self._preview_search.clear()
+            self._preview_search.blockSignals(False)
         self._chk_skip_dups.setChecked(True)
         self._chk_auto_enrich.setChecked(True)
         self._sync_shop_picker(prefer_active=True)
@@ -238,10 +252,12 @@ class BulkImportTab(QWidget):
         self._default_tags_edit = QLineEdit()
         self._default_tags_edit.setPlaceholderText("Tagi dla partii (np. Discovery Set, Wiosna)")
         self._default_tags_edit.setMaximumWidth(210)
+        self._default_tags_edit.textChanged.connect(self._update_defaults_summary_label)
         self._default_tier_combo = QComboBox()
         self._default_tier_combo.addItem("Tier: brak", "")
         for t_code in ("S", "A", "B", "C", "D"):
             self._default_tier_combo.addItem(f"Tier {t_code}", t_code)
+        self._default_tier_combo.currentIndexChanged.connect(self._update_defaults_summary_label)
         self._btn_overwrite_defaults = QPushButton("Zastosuj do zazn.")
         self._btn_overwrite_defaults.setToolTip("Nadpisuje pojemność, formę, cenę, tagi i Tier we wszystkich zaznaczonych wierszach")
         self._btn_overwrite_defaults.clicked.connect(self._apply_defaults_overwrite_checked)
@@ -254,10 +270,21 @@ class BulkImportTab(QWidget):
         defaults_row.addWidget(self._btn_overwrite_defaults)
         ll.addWidget(defaults_host)
 
+        dup_row = QHBoxLayout()
+        dup_lbl = QLabel("Duplikaty:")
+        dup_lbl.setProperty("muted", True)
+        self._dup_mode_combo = QComboBox()
+        self._dup_mode_combo.addItem("Pomiń istniejące", "skip")
+        self._dup_mode_combo.addItem("Uzupełnij puste pola (cena/poj./forma/linki)", "merge_empty")
+        self._dup_mode_combo.addItem("Dodaj jako kopie", "duplicate")
+        self._dup_mode_combo.currentIndexChanged.connect(self._on_dup_mode_combo_changed)
         self._chk_skip_dups = QCheckBox("Pomiń perfumy, które już są na docelowej liście")
         self._chk_skip_dups.setChecked(True)
-        self._chk_skip_dups.toggled.connect(self._recompute_statuses_in_table)
-        ll.addWidget(self._chk_skip_dups)
+        self._chk_skip_dups.hide()
+        self._chk_skip_dups.toggled.connect(self._sync_dup_combo_from_chk)
+        dup_row.addWidget(dup_lbl)
+        dup_row.addWidget(self._dup_mode_combo, 1)
+        ll.addLayout(dup_row)
 
         self._chk_auto_enrich = QCheckBox(
             "Automatycznie pobierz dane (Fragrantica, Parfumo, PerfumeHub, Scento) w tle"
@@ -295,6 +322,15 @@ class BulkImportTab(QWidget):
         btn_drop_unchecked = QPushButton("🗑 Usuń odznaczone")
         btn_drop_unchecked.setToolTip("Usuwa odznaczone wiersze z tabeli podglądu")
         btn_drop_unchecked.clicked.connect(self._remove_unchecked_rows)
+        self._btn_undo_drop = QPushButton("↩ Cofnij usunięcie")
+        self._btn_undo_drop.setToolTip("Przywraca wiersze usunięte przyciskiem „Usuń odznaczone”")
+        self._btn_undo_drop.clicked.connect(self._undo_remove_unchecked_rows)
+        self._btn_undo_drop.hide()
+        self._preview_search = QLineEdit()
+        self._preview_search.setClearButtonEnabled(True)
+        self._preview_search.setPlaceholderText("🔎 Filtruj podgląd...")
+        self._preview_search.setMaximumWidth(200)
+        self._preview_search.textChanged.connect(self._apply_preview_search_filter)
         self._btn_restore_last = QPushButton("↩ Przywróć ostatnią listę")
         self._btn_restore_last.setToolTip("Przywraca ostatnio wklejoną listę sprzed importu")
         self._btn_restore_last.clicked.connect(self.restore_last_imported_text)
@@ -303,12 +339,14 @@ class BulkImportTab(QWidget):
         sel_bar.addWidget(btn_none)
         sel_bar.addWidget(btn_only_new)
         sel_bar.addWidget(btn_drop_unchecked)
+        sel_bar.addWidget(self._btn_undo_drop)
+        sel_bar.addWidget(self._preview_search)
         sel_bar.addStretch()
         sel_bar.addWidget(self._btn_restore_last)
         rl.addLayout(sel_bar)
 
-        self._table = QTableWidget(0, 6)
-        self._table.setHorizontalHeaderLabels(["Oczyszczona nazwa", "Pojemność", "Forma", "Status", "Surowy wpis", "Cena"])
+        self._table = QTableWidget(0, 7)
+        self._table.setHorizontalHeaderLabels(["Oczyszczona nazwa", "Pojemność", "Forma", "Status", "Surowy wpis", "Cena", "zł/100ml"])
         self._table.setAlternatingRowColors(True)
         self._table.verticalHeader().setVisible(False)
         hdr = self._table.horizontalHeader()
@@ -318,9 +356,22 @@ class BulkImportTab(QWidget):
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionsClickable(True)
+        hdr.sectionClicked.connect(self._on_preview_header_clicked)
+        self._p100_sort_asc = True
         self._table.itemChanged.connect(self._on_table_item_changed)
         self._table.setItemDelegateForColumn(2, _ItemKindDelegate(self._table))
+        from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
+
+        QShortcut(
+            QKeySequence("Delete"),
+            self._table,
+            activated=self._remove_selected_preview_rows,
+            context=Qt.ShortcutContext.WidgetShortcut,
+        )
         self._row_override_checked: dict[int, bool] = {}
+        self._drop_undo_state: dict[str, object] | None = None
         warn_row = QHBoxLayout()
         warn_row.setSpacing(8)
         self._manual_edits_warn_lbl = set_plain_text_format(QLabel(""))
@@ -337,6 +388,11 @@ class BulkImportTab(QWidget):
         rl.addLayout(warn_row)
 
         bottom_bar = QHBoxLayout()
+        self._defaults_status_lbl = set_plain_text_format(QLabel(""))
+        self._defaults_status_lbl.setProperty("muted", True)
+        self._defaults_status_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        self._defaults_status_lbl.hide()
+        bottom_bar.addWidget(self._defaults_status_lbl, 1)
         bottom_bar.addStretch()
         self._btn_import = QPushButton("＋ Dodaj do kolekcji (0)")
         self._btn_import.setProperty("variant", "primary")
@@ -418,7 +474,11 @@ class BulkImportTab(QWidget):
                     icon=QMessageBox.Icon.Warning,
                 )
                 return
-            content = Path(path).read_text(encoding="utf-8", errors="replace")
+            raw_bytes = Path(path).read_bytes()
+            try:
+                content = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                content = raw_bytes.decode("cp1250", errors="replace")
         except OSError as exc:
             show_plain_message(self, "Błąd odczytu pliku", str(exc), icon=QMessageBox.Icon.Warning)
             return
@@ -430,6 +490,9 @@ class BulkImportTab(QWidget):
             self._last_imported_text = raw
             self._btn_restore_last.show()
         self._has_manual_edits = False
+        self._drop_undo_state = None
+        if hasattr(self, "_btn_undo_drop"):
+            self._btn_undo_drop.hide()
         self._manual_edits_warn_lbl.hide()
         if hasattr(self, "_btn_reparse_force"):
             self._btn_reparse_force.hide()
@@ -460,6 +523,9 @@ class BulkImportTab(QWidget):
         self._orig_price: list[str] = [entry.extracted_price for entry in entries]
         self._cleared_fields = set()
         self._has_manual_edits = False
+        self._drop_undo_state = None
+        if hasattr(self, "_btn_undo_drop"):
+            self._btn_undo_drop.hide()
         self._manual_edits_warn_lbl.hide()
         if hasattr(self, "_btn_reparse_force"):
             self._btn_reparse_force.hide()
@@ -503,11 +569,136 @@ class BulkImportTab(QWidget):
 
                 item_price = QTableWidgetItem(entry.extracted_price)
                 self._table.setItem(row, 5, item_price)
+
+                self._set_preview_p100_cell(row, entry)
         finally:
             self._updating_table = False
             self._table.setUpdatesEnabled(True)
 
         self._recompute_statuses_in_table()
+        self._apply_preview_search_filter()
+
+    @staticmethod
+    def _compute_entry_p100(entry: CleanedPerfumeEntry) -> float | None:
+        from src.models import parse_price_pln, parse_volume_ml  # noqa: PLC0415
+
+        vol = parse_volume_ml(entry.extracted_volume or "")
+        pr = parse_price_pln(entry.extracted_price or "")
+        if vol and vol > 0 and pr is not None and pr > 0:
+            return (float(pr) / float(vol)) * 100.0
+        return None
+
+    def _set_preview_p100_cell(self, row: int, entry: CleanedPerfumeEntry) -> None:
+        p100 = self._compute_entry_p100(entry)
+        item_p100 = QTableWidgetItem(f"{p100:.0f} zł" if p100 is not None else "—")
+        item_p100.setData(Qt.ItemDataRole.UserRole, float(p100) if p100 is not None else float("inf"))
+        item_p100.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        item_p100.setFlags(item_p100.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        self._table.setItem(row, 6, item_p100)
+
+    def _on_preview_header_clicked(self, col: int) -> None:
+        if col != 6 or not self._parsed_entries:
+            return
+        asc = self._p100_sort_asc
+        self._p100_sort_asc = not asc
+        order = list(range(len(self._parsed_entries)))
+        order.sort(
+            key=lambda r: (
+                (rate := self._compute_entry_p100(self._parsed_entries[r])) is None,
+                rate if (asc and rate is not None) else (-(rate or 0.0) if rate is not None else 0.0),
+            )
+        )
+        texts_now = [
+            (
+                self._table.item(r, 0).text() if self._table.item(r, 0) else "",
+                self._table.item(r, 1).text() if self._table.item(r, 1) else "",
+                self._table.item(r, 2).text() if self._table.item(r, 2) else "",
+                self._table.item(r, 5).text() if self._table.item(r, 5) else "",
+                self._table.item(r, 0).checkState() if self._table.item(r, 0) else Qt.CheckState.Checked,
+            )
+            for r in order
+        ]
+        old_cleared = set(self._cleared_fields)
+        old_overrides = dict(self._row_override_checked)
+        self._parsed_entries = [self._parsed_entries[r] for r in order]
+        self._orig_kind_vol = [self._orig_kind_vol[r] for r in order if r < len(self._orig_kind_vol)]
+        self._orig_price = [self._orig_price[r] for r in order if r < len(self._orig_price)]
+        new_cleared: set[tuple[int, str]] = set()
+        new_overrides: dict[int, bool] = {}
+        for new_r, old_r in enumerate(order):
+            for col_key in ("vol", "kind", "price"):
+                if (old_r, col_key) in old_cleared:
+                    new_cleared.add((new_r, col_key))
+            if old_r in old_overrides:
+                new_overrides[new_r] = old_overrides[old_r]
+        self._cleared_fields = new_cleared
+        self._row_override_checked = new_overrides
+        self._rebuild_preview_rows_from_state(saved_texts=texts_now)
+        self._table.horizontalHeader().setSortIndicator(
+            6, Qt.SortOrder.AscendingOrder if asc else Qt.SortOrder.DescendingOrder
+        )
+        self._recompute_statuses_in_table()
+        self._apply_preview_search_filter()
+
+    def _capture_preview_backup(self) -> dict[str, object]:
+        return {
+            "entries": list(self._parsed_entries),
+            "orig_kv": list(self._orig_kind_vol),
+            "orig_pr": list(self._orig_price),
+            "cleared": set(self._cleared_fields),
+            "overrides": dict(self._row_override_checked),
+            "texts": [
+                (
+                    self._table.item(r, 0).text() if self._table.item(r, 0) else "",
+                    self._table.item(r, 1).text() if self._table.item(r, 1) else "",
+                    self._table.item(r, 2).text() if self._table.item(r, 2) else "",
+                    self._table.item(r, 5).text() if self._table.item(r, 5) else "",
+                    self._table.item(r, 0).checkState() if self._table.item(r, 0) else Qt.CheckState.Checked,
+                )
+                for r in range(len(self._parsed_entries))
+            ],
+        }
+
+    def _remove_selected_preview_rows(self) -> None:
+        if not self._parsed_entries:
+            return
+        sm = self._table.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedIndexes() if not self._table.isRowHidden(idx.row())}) if sm else []
+        if not rows:
+            cur = self._table.currentRow()
+            if cur >= 0 and not self._table.isRowHidden(cur):
+                rows = [cur]
+        if not rows:
+            return
+        drop_set = set(rows)
+        self._drop_undo_state = self._capture_preview_backup()
+        if hasattr(self, "_btn_undo_drop"):
+            self._btn_undo_drop.show()
+        kept_entries: list[CleanedPerfumeEntry] = []
+        kept_kv: list[tuple[str, str]] = []
+        kept_pr: list[str] = []
+        new_cleared: set[tuple[int, str]] = set()
+        new_overrides: dict[int, bool] = {}
+        for row, entry in enumerate(self._parsed_entries):
+            if row in drop_set:
+                continue
+            new_idx = len(kept_entries)
+            for col_key in ("vol", "kind", "price"):
+                if (row, col_key) in self._cleared_fields:
+                    new_cleared.add((new_idx, col_key))
+            if row in self._row_override_checked:
+                new_overrides[new_idx] = self._row_override_checked[row]
+            kept_entries.append(entry)
+            kept_kv.append(self._orig_kind_vol[row] if row < len(self._orig_kind_vol) else (entry.extracted_kind, entry.extracted_volume))
+            kept_pr.append(self._orig_price[row] if row < len(self._orig_price) else entry.extracted_price)
+        self._parsed_entries = kept_entries
+        self._orig_kind_vol = kept_kv
+        self._orig_price = kept_pr
+        self._cleared_fields = new_cleared
+        self._row_override_checked = new_overrides
+        self._rebuild_preview_rows_from_state()
+        self._recompute_statuses_in_table()
+        self._apply_preview_search_filter()
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
         if self._updating_table:
@@ -538,6 +729,11 @@ class BulkImportTab(QWidget):
             if row < len(self._orig_kind_vol):
                 orig_k, _orig_v = self._orig_kind_vol[row]
                 self._orig_kind_vol[row] = (orig_k, entry.extracted_volume)
+            self._updating_table = True
+            try:
+                self._set_preview_p100_cell(row, entry)
+            finally:
+                self._updating_table = False
         elif col == 2:
             kind = item.text().strip()
             entry.extracted_kind = "" if kind == "—" else kind
@@ -559,6 +755,11 @@ class BulkImportTab(QWidget):
                 self._cleared_fields.discard((row, "price"))
             if row < len(self._orig_price):
                 self._orig_price[row] = entry.extracted_price
+            self._updating_table = True
+            try:
+                self._set_preview_p100_cell(row, entry)
+            finally:
+                self._updating_table = False
 
     def _recompute_statuses_in_table(self) -> None:
         """Przelicza duplikaty (O(1) exact + fuzzy) i aktualizuje statusy w tabeli bez utraty edycji."""
@@ -634,9 +835,13 @@ class BulkImportTab(QWidget):
                         ready_count += 1
                     else:
                         dup_count += 1
-                elif is_dup and self._chk_skip_dups.isChecked():
+                elif is_dup and self.duplicate_mode() == "skip":
                     should_import = False
                     dup_count += 1
+                elif is_dup and self.duplicate_mode() == "merge_empty":
+                    should_import = True
+                    ready_count += 1
+                    status_text = status_text.replace("Już istnieje", "Uzupełni puste")
                 else:
                     should_import = True
                     ready_count += 1
@@ -653,26 +858,54 @@ class BulkImportTab(QWidget):
             self._updating_table = False
             self._table.setUpdatesEnabled(True)
 
+        self._update_import_action_counts()
+
+    def _update_import_action_counts(self) -> None:
+        target_list = str(self._target_combo.currentData() or "owned")
         label_target = (
             "Kolekcji"
             if target_list == "owned"
             else ("Listy Życzeń" if target_list == "wishlist" else "Oferty sklepu")
         )
-        self._btn_import.setText(f"＋ Dodaj do {label_target} ({ready_count})")
-        self._btn_import.setEnabled(ready_count > 0)
+        visible_checked = 0
+        visible_total = 0
+        skipped_dups = 0
+        empty_count = 0
+        for row, entry in enumerate(self._parsed_entries):
+            hidden = self._table.isRowHidden(row)
+            name = entry.clean_name.strip()
+            if not name:
+                empty_count += 1
+                continue
+            it0 = self._table.item(row, 0)
+            is_checked = it0 is not None and it0.checkState() == Qt.CheckState.Checked
+            if not hidden:
+                visible_total += 1
+                if is_checked:
+                    visible_checked += 1
+                else:
+                    skipped_dups += 1
+        self._btn_import.setText(f"＋ Dodaj do {label_target} ({visible_checked})")
+        self._btn_import.setEnabled(visible_checked > 0)
+        if hasattr(self, "_btn_overwrite_defaults"):
+            self._btn_overwrite_defaults.setText(f"Zastosuj do zazn. ({visible_checked})")
+            self._btn_overwrite_defaults.setEnabled(visible_checked > 0)
         if not self._parsed_entries:
             self._summary_lbl.setText("Wklej listę po lewej")
         else:
             empty_part = f" | Puste: {empty_count}" if empty_count else ""
+            filt_part = f" (widoczne: {visible_total}/{len(self._parsed_entries)})" if visible_total != len(self._parsed_entries) - empty_count else ""
             self._summary_lbl.setText(
-                f"Rozpoznano: {len(self._parsed_entries)} | Do dodania: {ready_count} | "
-                f"Pominięte duplikaty: {dup_count}{empty_part}"
+                f"Rozpoznano: {len(self._parsed_entries)}{filt_part} | Do dodania: {visible_checked} | "
+                f"Odznaczone/pominięte: {skipped_dups}{empty_part}"
             )
 
     def _set_all_checked(self, checked: bool) -> None:
         if not self._parsed_entries:
             return
         for row, entry in enumerate(self._parsed_entries):
+            if self._table.isRowHidden(row):
+                continue
             if entry.clean_name.strip():
                 self._row_override_checked[row] = bool(checked)
         self._recompute_statuses_in_table()
@@ -681,24 +914,83 @@ class BulkImportTab(QWidget):
         if not self._parsed_entries:
             return
         for row, entry in enumerate(self._parsed_entries):
+            if self._table.isRowHidden(row):
+                continue
             is_dup = row < len(self._dup_flags) and self._dup_flags[row]
             self._row_override_checked[row] = bool(entry.clean_name.strip()) and (not is_dup)
         self._recompute_statuses_in_table()
 
+    def duplicate_mode(self) -> str:
+        return str(self._dup_mode_combo.currentData() or "skip") if hasattr(self, "_dup_mode_combo") else ("skip" if self._chk_skip_dups.isChecked() else "duplicate")
+
+    def _on_dup_mode_combo_changed(self) -> None:
+        mode = self.duplicate_mode()
+        self._row_override_checked.clear()
+        self._chk_skip_dups.blockSignals(True)
+        self._chk_skip_dups.setChecked(mode == "skip")
+        self._chk_skip_dups.blockSignals(False)
+        self._recompute_statuses_in_table()
+
+    def _sync_dup_combo_from_chk(self, checked: bool) -> None:
+        if hasattr(self, "_dup_mode_combo"):
+            target = "skip" if checked else "duplicate"
+            idx = self._dup_mode_combo.findData(target)
+            if idx >= 0:
+                self._dup_mode_combo.blockSignals(True)
+                self._dup_mode_combo.setCurrentIndex(idx)
+                self._dup_mode_combo.blockSignals(False)
+        self._recompute_statuses_in_table()
+
+    def _update_defaults_summary_label(self) -> None:
+        if not hasattr(self, "_defaults_status_lbl"):
+            return
+        tags = self.default_batch_tags()
+        tier = self.default_batch_tier()
+        parts: list[str] = []
+        if tier:
+            parts.append(f"Tier {tier}")
+        if tags:
+            parts.append(f"tagi: {', '.join(tags)}")
+        if parts:
+            self._defaults_status_lbl.setText("Domyślnie dla nowych pozycji: " + " · ".join(parts))
+            self._defaults_status_lbl.show()
+        else:
+            self._defaults_status_lbl.hide()
+
+    def _apply_preview_search_filter(self) -> None:
+        if not hasattr(self, "_preview_search"):
+            return
+        inc, exc = parse_search_query(self._preview_search.text())
+        for row, entry in enumerate(self._parsed_entries):
+            if not inc and not exc:
+                self._table.setRowHidden(row, False)
+                continue
+            hay = normalize_search_text(
+                f"{entry.clean_name} {entry.extracted_volume} {entry.extracted_kind} {entry.extracted_price} {entry.raw_line}"
+            )
+            hide = any(tok not in hay for tok in inc) or any(tok in hay for tok in exc)
+            self._table.setRowHidden(row, hide)
+        self._update_import_action_counts()
+
     def _remove_unchecked_rows(self) -> None:
         if not self._parsed_entries:
             return
+        backup = self._capture_preview_backup()
         kept_entries: list[CleanedPerfumeEntry] = []
         kept_kv: list[tuple[str, str]] = []
         kept_pr: list[str] = []
         new_cleared: set[tuple[int, str]] = set()
+        new_overrides: dict[int, bool] = {}
         for row, entry in enumerate(self._parsed_entries):
             it0 = self._table.item(row, 0)
-            if it0 is not None and it0.checkState() == Qt.CheckState.Checked:
+            is_hidden = self._table.isRowHidden(row)
+            if is_hidden or (it0 is not None and it0.checkState() == Qt.CheckState.Checked):
                 new_idx = len(kept_entries)
                 for col_key in ("vol", "kind", "price"):
                     if (row, col_key) in self._cleared_fields:
                         new_cleared.add((new_idx, col_key))
+                if row in self._row_override_checked:
+                    new_overrides[new_idx] = self._row_override_checked[row]
                 kept_entries.append(entry)
                 if row < len(self._orig_kind_vol):
                     kept_kv.append(self._orig_kind_vol[row])
@@ -707,33 +999,62 @@ class BulkImportTab(QWidget):
                 kept_pr.append(self._orig_price[row] if row < len(self._orig_price) else entry.extracted_price)
         if len(kept_entries) == len(self._parsed_entries):
             return
+        self._drop_undo_state = backup
+        if hasattr(self, "_btn_undo_drop"):
+            self._btn_undo_drop.show()
         self._parsed_entries = kept_entries
         self._orig_kind_vol = kept_kv
         self._orig_price = kept_pr
         self._cleared_fields = new_cleared
-        self._row_override_checked = {}
+        self._row_override_checked = new_overrides
+        self._rebuild_preview_rows_from_state()
+        self._recompute_statuses_in_table()
+        self._apply_preview_search_filter()
+
+    def _undo_remove_unchecked_rows(self) -> None:
+        st = getattr(self, "_drop_undo_state", None)
+        if not st:
+            return
+        self._drop_undo_state = None
+        if hasattr(self, "_btn_undo_drop"):
+            self._btn_undo_drop.hide()
+        self._parsed_entries = list(st["entries"])  # type: ignore[arg-type]
+        self._orig_kind_vol = list(st["orig_kv"])  # type: ignore[arg-type]
+        self._orig_price = list(st["orig_pr"])  # type: ignore[arg-type]
+        self._cleared_fields = set(st["cleared"])  # type: ignore[arg-type]
+        self._row_override_checked = dict(st["overrides"])  # type: ignore[arg-type]
+        self._rebuild_preview_rows_from_state(saved_texts=st["texts"])  # type: ignore[arg-type]
+        self._recompute_statuses_in_table()
+        self._apply_preview_search_filter()
+
+    def _rebuild_preview_rows_from_state(self, *, saved_texts=None) -> None:
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
         try:
-            self._table.setRowCount(len(kept_entries))
-            for row, entry in enumerate(kept_entries):
-                item_name = QTableWidgetItem(entry.clean_name)
+            self._table.setRowCount(len(self._parsed_entries))
+            for row, entry in enumerate(self._parsed_entries):
+                t0, t1, t2, t5, cs = (
+                    saved_texts[row]
+                    if (saved_texts is not None and row < len(saved_texts))
+                    else (entry.clean_name, entry.extracted_volume, entry.extracted_kind, entry.extracted_price, Qt.CheckState.Checked)
+                )
+                item_name = QTableWidgetItem(t0)
                 item_name.setFlags(item_name.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item_name.setCheckState(Qt.CheckState.Checked)
+                item_name.setCheckState(cs)
                 self._table.setItem(row, 0, item_name)
-                self._table.setItem(row, 1, QTableWidgetItem(entry.extracted_volume))
-                self._table.setItem(row, 2, QTableWidgetItem(entry.extracted_kind))
+                self._table.setItem(row, 1, QTableWidgetItem(t1))
+                self._table.setItem(row, 2, QTableWidgetItem(t2))
                 item_status = QTableWidgetItem("")
                 item_status.setFlags(item_status.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self._table.setItem(row, 3, item_status)
                 item_raw = QTableWidgetItem(entry.raw_line)
                 item_raw.setFlags(item_raw.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self._table.setItem(row, 4, item_raw)
-                self._table.setItem(row, 5, QTableWidgetItem(entry.extracted_price))
+                self._table.setItem(row, 5, QTableWidgetItem(t5))
+                self._set_preview_p100_cell(row, entry)
         finally:
             self._updating_table = False
             self._table.setUpdatesEnabled(True)
-        self._recompute_statuses_in_table()
 
     def _apply_defaults_overwrite_checked(self) -> None:
         if not self._parsed_entries:
@@ -745,36 +1066,49 @@ class BulkImportTab(QWidget):
         def_tier = self.default_batch_tier()
         if not (def_kind or def_vol or def_price or def_tags or def_tier):
             return
+        touched_any = False
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
         try:
             for row, entry in enumerate(self._parsed_entries):
+                if self._table.isRowHidden(row):
+                    continue
                 it0 = self._table.item(row, 0)
                 if it0 is None or it0.checkState() != Qt.CheckState.Checked:
                     continue
                 if def_vol:
                     entry.extracted_volume = def_vol
+                    self._cleared_fields.discard((row, "vol"))
                     if row < len(self._orig_kind_vol):
                         ok, _ov = self._orig_kind_vol[row]
                         self._orig_kind_vol[row] = (ok, def_vol)
                     if (it1 := self._table.item(row, 1)) is not None:
                         it1.setText(def_vol)
+                    touched_any = True
                 if def_kind:
                     entry.extracted_kind = def_kind
+                    self._cleared_fields.discard((row, "kind"))
                     if row < len(self._orig_kind_vol):
                         _ok, ov = self._orig_kind_vol[row]
                         self._orig_kind_vol[row] = (def_kind, ov)
                     if (it2 := self._table.item(row, 2)) is not None:
                         it2.setText(def_kind)
+                    touched_any = True
                 if def_price:
                     entry.extracted_price = def_price
+                    self._cleared_fields.discard((row, "price"))
                     if row < len(self._orig_price):
                         self._orig_price[row] = def_price
                     if (it5 := self._table.item(row, 5)) is not None:
                         it5.setText(def_price)
+                    touched_any = True
+                if def_vol or def_price:
+                    self._set_preview_p100_cell(row, entry)
         finally:
             self._table.setUpdatesEnabled(True)
             self._updating_table = False
+        if touched_any:
+            self._has_manual_edits = True
         if def_tags or def_tier:
             parts: list[str] = []
             if def_tags:
@@ -812,6 +1146,7 @@ class BulkImportTab(QWidget):
                     kind_item.setText(entry.extracted_kind)
                 if (price_item := self._table.item(row, 5)) is not None:
                     price_item.setText(entry.extracted_price)
+                self._set_preview_p100_cell(row, entry)
         finally:
             self._table.setUpdatesEnabled(True)
             self._updating_table = False
@@ -829,9 +1164,14 @@ class BulkImportTab(QWidget):
             self._preview_timer.stop()
             if not self._has_manual_edits:
                 self.refresh_preview()
-        skip_dups = self._chk_skip_dups.isChecked()
+        skip_dups = self.duplicate_mode() == "skip"
+        self._drop_undo_state = None
+        if hasattr(self, "_btn_undo_drop"):
+            self._btn_undo_drop.hide()
         to_add: list[CleanedPerfumeEntry] = []
         for row, entry in enumerate(self._parsed_entries):
+            if self._table.isRowHidden(row):
+                continue
             override = self._row_override_checked.get(row)
             if override is False:
                 continue

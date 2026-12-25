@@ -196,15 +196,14 @@ def test_qol14_3_quick_jump_indexing_exclusions_commands_and_shift_enter() -> No
         d0 = dlg.list_widget.item(0).data(Qt.ItemDataRole.UserRole)
         assert d0[0] == "perfume" and d0[1].id == 1
 
-        # Shift+Enter na pozycji wishlist NIE zamyka dialogu i wyświetla komunikat
+        # Shift+Enter na pozycji wishlist pozwala teraz zalogować aplikację (spójnie z menu kontekstowym)
         dlg.search_edit.setText("ambre nuit")
         d0 = dlg.list_widget.item(0).data(Qt.ItemDataRole.UserRole)
         assert d0[0] == "perfume" and d0[1].id == 2
         ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
         handled = dlg.eventFilter(dlg.search_edit, ev)
         assert handled is True
-        assert dlg.selected_action is None
-        assert "Kolekcji" in dlg._hint_lbl.text()
+        assert dlg.selected_action is not None and dlg.selected_action[0] == "wear_today"
     finally:
         dlg.close()
 

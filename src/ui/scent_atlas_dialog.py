@@ -29,13 +29,13 @@ from src.ui.widgets import set_plain_text_format
 
 
 class _StarGraphCanvas(QWidget):
-    companionClicked = Signal(str)
+    companionClicked = Signal(str, str)
 
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._palette = palette
         self._dossier: AtlasTermDossier | None = None
-        self._node_hits: list[tuple[QPointF, str]] = []
+        self._node_hits: list[tuple[QPointF, str, str]] = []
         self.setMinimumHeight(210)
         self.setMouseTracking(True)
 
@@ -44,17 +44,17 @@ class _StarGraphCanvas(QWidget):
         self._node_hits = []
         self.update()
 
-    def _hit_test(self, pos: QPointF) -> str | None:
-        for center, lbl in self._node_hits:
+    def _hit_test(self, pos: QPointF) -> tuple[str, str] | None:
+        for center, lbl, kind in self._node_hits:
             if (center.x() - pos.x()) ** 2 + (center.y() - pos.y()) ** 2 <= 225.0:
-                return lbl
+                return lbl, kind
         return None
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
         hit = self._hit_test(event.position())
         if hit:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip(f"Kliknij, aby przejść do „{hit}”")
+            self.setToolTip(f"Kliknij, aby przejść do „{hit[0]}”")
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.setToolTip("")
@@ -64,7 +64,7 @@ class _StarGraphCanvas(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             hit = self._hit_test(event.position())
             if hit:
-                self.companionClicked.emit(hit)
+                self.companionClicked.emit(hit[0], hit[1])
                 return
         super().mousePressEvent(event)
 
@@ -79,18 +79,18 @@ class _StarGraphCanvas(QWidget):
             cx, cy = self.width() / 2.0, self.height() / 2.0
             rx = max(72.0, min(self.width() * 0.34, self.width() / 2.0 - 95.0))
             ry = max(56.0, min(self.height() * 0.34, self.height() / 2.0 - 26.0))
-            comps = self._dossier.companions[:8]
+            refs = self._dossier.companion_refs[:8] if self._dossier.companion_refs else [("", lbl, cnt) for lbl, cnt in self._dossier.companions[:8]]
             small_font = QFont("Segoe UI", 9)
             fm_small = QFontMetrics(small_font)
-            for i, (lbl, cnt) in enumerate(comps):
-                ang = (2.0 * math.pi * i) / max(1, len(comps))
+            for i, (ckind, lbl, cnt) in enumerate(refs):
+                ang = (2.0 * math.pi * i) / max(1, len(refs))
                 tx, ty = cx + math.cos(ang) * rx, cy + math.sin(ang) * ry
                 p.setPen(QPen(QColor(self._palette.border_strong), 1.5))
                 p.drawLine(QPointF(cx, cy), QPointF(tx, ty))
                 p.setBrush(QColor(self._palette.card_bg))
                 p.setPen(QPen(QColor(self._palette.accent), 1.2))
                 p.drawEllipse(QPointF(tx, ty), 5.5, 5.5)
-                self._node_hits.append((QPointF(tx, ty), lbl))
+                self._node_hits.append((QPointF(tx, ty), lbl, ckind))
                 p.setFont(small_font)
                 p.setPen(QColor(self._palette.text))
                 txt = f"{lbl} ({cnt})"
@@ -145,7 +145,7 @@ class ScentAtlasDialog(QDialog):
         self._current_dossier: object | None = None
         self._palette = palette
         self._term_limit: int | None = 80
-        self._nav_history: list[tuple[str, str, int | None]] = []
+        self._nav_history: list[tuple[str, str, int | None, str, str]] = []
         self._in_history_nav = False
         self._build_ui()
         self._refresh_terms()
@@ -158,8 +158,11 @@ class ScentAtlasDialog(QDialog):
         top = QHBoxLayout()
         self._btn_back = QPushButton("← Wróć")
         self._btn_back.setEnabled(False)
-        self._btn_back.setToolTip("Wróć do poprzedniego pojęcia w Atlasie")
+        self._btn_back.setToolTip("Wróć do poprzedniego pojęcia w Atlasie (Alt+←)")
         self._btn_back.clicked.connect(self._on_back_clicked)
+        from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
+
+        QShortcut(QKeySequence("Alt+Left"), self, activated=self._on_back_clicked)
         self._kind_combo = QComboBox()
         self._kind_combo.addItem("Wszystkie pojęcia", "")
         self._kind_combo.addItem("Nuty", "note")
@@ -240,7 +243,7 @@ class ScentAtlasDialog(QDialog):
     def _on_back_clicked(self) -> None:
         if not self._nav_history:
             return
-        prev_kind, prev_q, prev_limit = self._nav_history.pop()
+        prev_kind, prev_q, prev_limit, sel_kind, sel_label = self._nav_history.pop()
         self._in_history_nav = True
         try:
             k_idx = self._kind_combo.findData(prev_kind)
@@ -252,19 +255,32 @@ class ScentAtlasDialog(QDialog):
             self._search_edit.setText(prev_q)
             self._search_edit.blockSignals(False)
             self._refresh_terms()
+            if sel_label:
+                sel_cf = sel_label.casefold()
+                for row in range(self._terms_list.count()):
+                    it = self._terms_list.item(row)
+                    data = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+                    if isinstance(data, tuple) and str(data[1]).casefold() == sel_cf and (not sel_kind or data[0] == sel_kind):
+                        self._terms_list.setCurrentRow(row)
+                        break
         finally:
             self._in_history_nav = False
         self._btn_back.setEnabled(bool(self._nav_history))
 
-    def _on_companion_clicked(self, label: str) -> None:
+    def _on_companion_clicked(self, label: str, kind: str = "") -> None:
         if not self._in_history_nav:
+            cur_it = self._terms_list.currentItem()
+            cur_data = cur_it.data(Qt.ItemDataRole.UserRole) if cur_it is not None else None
+            sel_kind = str(cur_data[0]) if isinstance(cur_data, tuple) else ""
+            sel_lbl = str(cur_data[1]) if isinstance(cur_data, tuple) else ""
             self._nav_history.append(
-                (str(self._kind_combo.currentData() or ""), self._search_edit.text(), self._term_limit)
+                (str(self._kind_combo.currentData() or ""), self._search_edit.text(), self._term_limit, sel_kind, sel_lbl)
             )
             self._nav_history = self._nav_history[-25:]
             self._btn_back.setEnabled(True)
+        k_idx = self._kind_combo.findData(kind) if kind else 0
         self._kind_combo.blockSignals(True)
-        self._kind_combo.setCurrentIndex(0)
+        self._kind_combo.setCurrentIndex(k_idx if k_idx >= 0 else 0)
         self._kind_combo.blockSignals(False)
         self._term_limit = None
         self._search_edit.blockSignals(True)
@@ -275,7 +291,7 @@ class ScentAtlasDialog(QDialog):
         for row in range(self._terms_list.count()):
             it = self._terms_list.item(row)
             data = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
-            if isinstance(data, tuple) and str(data[1]).casefold() == target_cf:
+            if isinstance(data, tuple) and str(data[1]).casefold() == target_cf and (not kind or data[0] == kind):
                 self._terms_list.setCurrentRow(row)
                 break
 
@@ -304,6 +320,11 @@ class ScentAtlasDialog(QDialog):
 
     def _on_term_selected(self, item: QListWidgetItem | None) -> None:
         if item is None:
+            self._current_dossier = None
+            if hasattr(self, "_btn_filter_coll"):
+                self._btn_filter_coll.setEnabled(False)
+            if hasattr(self, "_btn_copy_md"):
+                self._btn_copy_md.setEnabled(False)
             self._dossier_lbl.setText("Wybierz pojęcie z listy po lewej.")
             self._graph.set_dossier(None)
             self._perfumes_list.clear()

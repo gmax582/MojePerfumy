@@ -119,9 +119,12 @@ class TransactionsDatabaseMixin:
         tx: LedgerTransaction,
         *,
         profile_id: int | None = None,
+        preserve_created_at: bool = False,
     ) -> LedgerTransaction:
         pid = self._resolve_profile_id(profile_id)
-        now = utc_now_iso()
+        now = (tx.created_at or "").strip() if preserve_created_at else ""
+        if not now:
+            now = utc_now_iso()
         with self._conn:
             tx_type, status, amount, vol, tx_date, perf_id, shop_id = self._validate_tx_fields(tx, pid)
             cur = self._conn.execute(
@@ -160,6 +163,7 @@ class TransactionsDatabaseMixin:
         *,
         tx_type: str | None = None,
         status: str | None = None,
+        perfume_id: int | None = None,
         profile_id: int | None = None,
     ) -> list[LedgerTransaction]:
         pid = self._resolve_profile_id(profile_id)
@@ -171,6 +175,9 @@ class TransactionsDatabaseMixin:
         if status and status in VALID_TX_STATUSES:
             where.append("t.status = ?")
             params.append(status)
+        if perfume_id is not None:
+            where.append("t.perfume_id = ?")
+            params.append(int(perfume_id))
         sql = (
             "SELECT t.*, COALESCE(s.name, '') AS shop_name FROM transactions t "
             "LEFT JOIN shops s ON s.id = t.shop_id AND s.profile_id = t.profile_id "

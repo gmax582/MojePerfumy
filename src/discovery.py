@@ -163,6 +163,7 @@ class DiscoveryCriteria:
     min_price_per_100ml_pln: float | None = None
     max_price_per_100ml_pln: float | None = None
     accord_keywords: list[str] = field(default_factory=list)
+    exclude_accords: str = ""
     exclude_existing: bool = True
     max_results: int = 1000
     max_checked: int = 10000
@@ -429,7 +430,8 @@ def matches_fragrantica_criteria(data: FragranticaData, criteria: DiscoveryCrite
         if not g_key or g_key not in criteria.allowed_genders:
             return False, "gender"
 
-    if criteria.accord_keywords:
+    raw_exc = (getattr(criteria, "exclude_accords", "") or "").strip()
+    if criteria.accord_keywords or raw_exc:
         accords_raw = data.get("accords") or []
         accord_names_raw = [a.name if isinstance(a, Accord) else str(a) for a in accords_raw]
         notes_obj = data.get("notes")
@@ -455,6 +457,10 @@ def matches_fragrantica_criteria(data: FragranticaData, criteria: DiscoveryCrite
 
         if keywords and not any(_kw_matches(kw) for kw in keywords):
             return False, "accords"
+        if raw_exc:
+            exc_tokens = [k.strip() for k in raw_exc.split(",") if k.strip()]
+            if any(_kw_matches(kw) for kw in exc_tokens):
+                return False, "accords"
 
     return True, ""
 
@@ -1263,15 +1269,19 @@ def _run_local_cache_mode(ctx: _DiscoveryCtx) -> DiscoverySummary:
         )
     criteria = ctx.criteria
     progress = ctx.progress
-    pairs = ctx.cache.iter_cached_pairs(include_stubs=not bool(criteria.accord_keywords))
+    pairs = ctx.cache.iter_cached_pairs(include_stubs=not bool(criteria.accord_keywords or (criteria.exclude_accords or "").strip()))
     progress.total_candidates = len(pairs)
     progress.status_text = f"Filtruję {len(pairs)} perfum z lokalnego cache (0 zapytań do sieci)..."
     ctx.emit_progress()
 
+    brand_pats = [b.strip().casefold() for b in criteria.brands if b.strip()]
     need_ph_check = criteria.require_decant or criteria.require_bottle or _has_price_100ml_filter(criteria)
     for frag_data, ph_data, all_variants in pairs:
         if ctx.cancelled() or len(ctx.results) >= criteria.max_results:
             break
+        brand_val = str(frag_data.get("brand") or "")
+        if brand_pats and not any(bp in brand_val.casefold() for bp in brand_pats):
+            continue
         disp = _format_display_name(
             str(frag_data.get("brand") or ""),
             str(frag_data.get("official_name") or ""),

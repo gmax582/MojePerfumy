@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -136,11 +137,33 @@ class _QuickWearLogDialog(QDialog):
                 now_qdt = QDateTime(parsed_d, QTime.currentTime())
         self._dt_edit.setDateTime(now_qdt)
         dt_row.addWidget(self._dt_edit, 1)
+        btn_now = QPushButton("Teraz")
+        btn_now.setAutoDefault(False)
+        btn_now.setToolTip("Ustaw bieżącą datę i godzinę")
+        btn_now.clicked.connect(lambda: self._dt_edit.setDateTime(QDateTime.currentDateTime()))
+        dt_row.addWidget(btn_now)
         root.addLayout(dt_row)
 
+        note_row = QHBoxLayout()
+        note_row.setSpacing(6)
         self._note_edit = QLineEdit()
         self._note_edit.setPlaceholderText("Opcjonalna notatka (np. 3 psiknięcia do biura)...")
-        root.addWidget(self._note_edit)
+        btn_spots = QPushButton("Miejsce ▾")
+        btn_spots.setAutoDefault(False)
+        spots_menu = QMenu(btn_spots)
+        for spot_lbl in (
+            "Nadgarstek — 1 psik.",
+            "Nadgarstek — 2 psik.",
+            "Szyja — 2 psik.",
+            "Szyja + nadgarstki — 4 psik.",
+            "Łokieć — 1 psik.",
+            "Blotter — 1 psik.",
+        ):
+            spots_menu.addAction(spot_lbl, lambda _=False, s=spot_lbl: self._note_edit.setText(s))
+        btn_spots.setMenu(spots_menu)
+        note_row.addWidget(self._note_edit, 1)
+        note_row.addWidget(btn_spots)
+        root.addLayout(note_row)
 
         spray_row = QHBoxLayout()
         spray_row.addWidget(QLabel("Psiki:"))
@@ -151,6 +174,7 @@ class _QuickWearLogDialog(QDialog):
         self._chk_deduct_pct = QCheckBox("💧 Odejmuj psiki z poziomu flakonu (%)")
         self._chk_deduct_pct.setChecked(bool(default_deduct))
         self._chk_deduct_pct.setToolTip("Opcjonalnie (domyślnie OFF): przelicza 10 psik. = 1 ml i aktualizuje remaining_pct.")
+        self._type_combo.currentIndexChanged.connect(self._sync_spray_controls)
         spray_row.addWidget(self._sprays_spin)
         spray_row.addWidget(self._chk_deduct_pct, 1)
         root.addLayout(spray_row)
@@ -159,14 +183,20 @@ class _QuickWearLogDialog(QDialog):
         btns.addStretch()
         btn_cancel = QPushButton("Anuluj")
         btn_cancel.clicked.connect(self.reject)
-        btn_ok = QPushButton("Zaloguj wpis")
-        btn_ok.setProperty("variant", "primary")
-        btn_ok.setDefault(True)
-        btn_ok.clicked.connect(self._on_accept)
+        self._btn_ok = QPushButton("Zaloguj wpis")
+        self._btn_ok.setProperty("variant", "primary")
+        self._btn_ok.setDefault(True)
+        self._btn_ok.clicked.connect(self._on_accept)
         btns.addWidget(btn_cancel)
-        btns.addWidget(btn_ok)
+        btns.addWidget(self._btn_ok)
         root.addLayout(btns)
+        self._sync_spray_controls()
         self._refill("")
+
+    def _sync_spray_controls(self) -> None:
+        is_start = str(self._type_combo.currentData() or "start") == "start"
+        self._sprays_spin.setEnabled(is_start)
+        self._chk_deduct_pct.setEnabled(is_start)
 
     def _on_scope_toggled(self, checked: bool) -> None:
         self._perfumes = self._all_perfumes if checked else self._owned_perfumes
@@ -201,6 +231,8 @@ class _QuickWearLogDialog(QDialog):
             self._list.addItem(it)
         if self._list.count() > 0:
             self._list.setCurrentRow(0)
+        if hasattr(self, "_btn_ok"):
+            self._btn_ok.setEnabled(self._list.count() > 0)
 
     def _on_accept(self) -> None:
         cur = self._list.currentItem()
@@ -213,6 +245,38 @@ class _QuickWearLogDialog(QDialog):
         self.sprays_count = int(self._sprays_spin.value())
         self.deduct_from_pct = bool(self._chk_deduct_pct.isChecked())
         self.accept()
+
+
+class _WearSortItem(QTableWidgetItem):
+    """Komórka tabeli dziennika sortowana chronologicznie lub liczbowo."""
+
+    def __init__(self, text: str, sort_val: float | str) -> None:
+        super().__init__(text)
+        self._sort_val = sort_val
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _WearSortItem):
+            if isinstance(self._sort_val, (int, float)) and isinstance(other._sort_val, (int, float)):
+                return float(self._sort_val) < float(other._sort_val)
+            return str(self._sort_val) < str(other._sort_val)
+        return super().__lt__(other)
+
+
+def _elapsed_to_minutes(el_text: str) -> float:
+    raw = (el_text or "").strip().lower()
+    if not raw or raw == "—":
+        return -1.0
+    total = 0.0
+    m_d = re.search(r"(\d+)\s*d", raw)
+    m_h = re.search(r"(\d+)\s*h", raw)
+    m_m = re.search(r"(\d+)\s*m", raw)
+    if m_d:
+        total += int(m_d.group(1)) * 1440
+    if m_h:
+        total += int(m_h.group(1)) * 60
+    if m_m:
+        total += int(m_m.group(1))
+    return total if (m_d or m_h or m_m) else -1.0
 
 
 class WearLogTab(QWidget):
@@ -265,6 +329,8 @@ class WearLogTab(QWidget):
         self._range_combo.blockSignals(True)
         self._range_combo.setCurrentIndex(1)
         self._range_combo.blockSignals(False)
+        self._date_from_edit.hide()
+        self._date_to_edit.hide()
         self._type_combo.blockSignals(True)
         self._type_combo.setCurrentIndex(0)
         self._type_combo.blockSignals(False)
@@ -274,6 +340,11 @@ class WearLogTab(QWidget):
         self._calendar.clear_selected_date()
         self._calendar.reset_to_today()
         self._calendar.set_activity({})
+        if hasattr(self, "_btn_cal_span"):
+            self._btn_cal_span.setChecked(False)
+            self._btn_cal_span.setText("6 mies.")
+            self._calendar.set_weeks(26)
+        self._sync_calendar_nav_buttons()
         self._summary_lbl.setText("")
         self.table.setRowCount(0)
         self._update_action_buttons()
@@ -366,7 +437,7 @@ class WearLogTab(QWidget):
 
         self._btn_export_file = QPushButton("💾 Eksportuj...")
         self._btn_export_file.setEnabled(False)
-        self._btn_export_file.setToolTip("Zapisuje przefiltrowany dziennik do pliku .md lub .csv")
+        self._btn_export_file.setToolTip("Zapisuje przefiltrowany dziennik do pliku .md, .csv lub .json")
         self._btn_export_file.clicked.connect(self._export_filtered_file)
 
         flt.addWidget(self._range_combo)
@@ -382,10 +453,19 @@ class WearLogTab(QWidget):
         flt.addWidget(self._btn_export_file)
         root.addLayout(flt)
 
+        sum_row = QHBoxLayout()
+        sum_row.setContentsMargins(0, 0, 0, 0)
+        sum_row.setSpacing(8)
         self._summary_lbl = set_plain_text_format(QLabel(""))
         self._summary_lbl.setProperty("muted", True)
         self._summary_lbl.setStyleSheet("font-size: 11.5px; background: transparent;")
-        root.addWidget(self._summary_lbl)
+        self._btn_show_all_range = QPushButton("Pokaż wszystkie")
+        self._btn_show_all_range.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        self._btn_show_all_range.clicked.connect(self._on_show_all_range_clicked)
+        self._btn_show_all_range.hide()
+        sum_row.addWidget(self._summary_lbl, 1)
+        sum_row.addWidget(self._btn_show_all_range)
+        root.addLayout(sum_row)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["Data i godzina", "Perfum", "Faza", "Od aplikacji", "Obserwacja / Notatka"])
@@ -407,21 +487,21 @@ class WearLogTab(QWidget):
         self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         QShortcut(
             QKeySequence("Delete"),
-            self.table,
-            activated=self._delete_selected_entry,
-            context=Qt.ShortcutContext.WidgetShortcut,
+            self,
+            activated=self._delete_selected_guarded,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
         )
         for seq in ("F2", "Ctrl+E"):
             QShortcut(
                 QKeySequence(seq),
-                self.table,
+                self,
                 activated=self._edit_selected_entry,
-                context=Qt.ShortcutContext.WidgetShortcut,
+                context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
             )
         QShortcut(
             QKeySequence("Ctrl+Z"),
             self,
-            activated=self._undo_last_delete,
+            activated=self._undo_last_delete_guarded,
             context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
         )
         self._day_filter_row = QHBoxLayout()
@@ -451,9 +531,24 @@ class WearLogTab(QWidget):
         self._btn_cal_next = QPushButton("Nowsze ▶")
         self._btn_cal_next.setStyleSheet("padding: 2px 8px; font-size: 11px;")
         self._btn_cal_next.clicked.connect(lambda: self._shift_calendar(26))
+        self._btn_cal_span = QPushButton("12 mies.")
+        self._btn_cal_span.setCheckable(True)
+        self._btn_cal_span.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        self._btn_cal_span.setToolTip("Przełącza widok heatmapy między 6 a 12 miesiącami")
+        self._btn_cal_span.toggled.connect(self._on_calendar_span_toggled)
+        self._cal_range_lbl = set_plain_text_format(QLabel(""))
+        self._cal_range_lbl.setProperty("muted", True)
+        self._cal_range_lbl.setStyleSheet("font-size: 11px; background: transparent;")
+        self._btn_cal_jump_entries = QPushButton("⤵ Skocz do wpisów")
+        self._btn_cal_jump_entries.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        self._btn_cal_jump_entries.clicked.connect(self._on_jump_calendar_to_entries)
+        self._btn_cal_jump_entries.hide()
         cal_nav.addWidget(self._btn_cal_prev)
         cal_nav.addWidget(self._btn_cal_today)
         cal_nav.addWidget(self._btn_cal_next)
+        cal_nav.addWidget(self._btn_cal_span)
+        cal_nav.addWidget(self._cal_range_lbl)
+        cal_nav.addWidget(self._btn_cal_jump_entries)
         cal_nav.addStretch()
         root.addLayout(cal_nav)
         self._cal_scroll = QScrollArea()
@@ -483,6 +578,54 @@ class WearLogTab(QWidget):
         if hasattr(self, "_btn_cal_next"):
             today = datetime.now(tz=UTC).astimezone().date()
             self._btn_cal_next.setEnabled(self._calendar.end_date() < today)
+        if hasattr(self, "_cal_range_lbl"):
+            gs, ge = self._calendar.date_range()
+            gs_s = gs.strftime("%d.%m.%Y")
+            ge_s = ge.strftime("%d.%m.%Y")
+            in_win = sum(
+                cnt
+                for iso, cnt in self._calendar._counts.items()
+                if gs.isoformat() <= iso <= ge.isoformat()
+            )
+            self._cal_range_lbl.setText(f"{gs_s} – {ge_s} · {in_win} wpisów w oknie")
+            if hasattr(self, "_btn_cal_jump_entries"):
+                self._btn_cal_jump_entries.setVisible(in_win == 0 and bool(self._calendar._counts))
+
+    def _on_calendar_span_toggled(self, checked: bool) -> None:
+        self._calendar.set_weeks(52 if checked else 26)
+        self._btn_cal_span.setText("6 mies." if checked else "12 mies.")
+        self._sync_calendar_nav_buttons()
+        if hasattr(self, "_cal_scroll"):
+            self._cal_scroll.setFixedHeight(self._calendar.sizeHint().height() + 18)
+            sb = self._cal_scroll.horizontalScrollBar()
+            sb.setValue(sb.maximum())
+
+    def _on_jump_calendar_to_entries(self) -> None:
+        if not self._calendar._counts:
+            return
+        from datetime import date as _date  # noqa: PLC0415
+
+        days_sorted = sorted(self._calendar._counts.keys())
+        _gs, ge = self._calendar.date_range()
+        target_iso = days_sorted[-1] if days_sorted[0] < ge.isoformat() else days_sorted[0]
+        try:
+            target_d = _date.fromisoformat(target_iso)
+        except ValueError:
+            return
+        self._calendar.set_activity(self._calendar._counts, end_date=target_d)
+        self._sync_calendar_nav_buttons()
+
+    def _on_show_all_range_clicked(self) -> None:
+        if self._selected_day:
+            self._selected_day = ""
+            self._day_filter_lbl.hide()
+            self._btn_clear_day.hide()
+            self._calendar.clear_selected_date()
+        idx_all = self._range_combo.findData(0)
+        if idx_all >= 0 and self._range_combo.currentIndex() != idx_all:
+            self._range_combo.setCurrentIndex(idx_all)
+        else:
+            self.apply_filters()
 
     def _shift_calendar(self, delta_weeks: int) -> None:
         self._calendar.shift_weeks(delta_weeks)
@@ -496,6 +639,11 @@ class WearLogTab(QWidget):
             sb.setValue(sb.maximum())
 
     def _on_range_changed(self) -> None:
+        if self._selected_day:
+            self._selected_day = ""
+            self._day_filter_lbl.hide()
+            self._btn_clear_day.hide()
+            self._calendar.clear_selected_date()
         is_custom = self._range_combo.currentData() == "custom"
         self._date_from_edit.setVisible(is_custom)
         self._date_to_edit.setVisible(is_custom)
@@ -584,14 +732,11 @@ class WearLogTab(QWidget):
                 break
         if last_worn_pid is None and self._cached_notes:
             last_worn_pid = int(self._cached_notes[0].perfume_id)
+        from src.ledger_analytics import resolve_sprays_per_wear  # noqa: PLC0415
+
         pid_prof = self._db.active_profile_id
         ded_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
-        sp_key = f"ledger_sprays_per_wear_p{int(pid_prof)}" if pid_prof is not None else "ledger_sprays_per_wear"
-        raw_sp = (self._db.get_setting(sp_key, "") or self._db.get_setting("ledger_sprays_per_wear", "4")).strip()
-        try:
-            def_sprays = max(1, min(30, round(float(raw_sp.replace(",", ".")))))
-        except ValueError:
-            def_sprays = 4
+        def_sprays = resolve_sprays_per_wear(self._db, pid_prof)
         def_deduct = self._db.get_setting(ded_key, "0").strip() == "1"
         dlg = _QuickWearLogDialog(
             perfumes,
@@ -606,6 +751,25 @@ class WearLogTab(QWidget):
             return
         perf = dlg.selected_perfume
         etype = dlg.selected_entry_type or "start"
+        if etype == "start":
+            target_day = (dlg.created_at_iso or "")[:10]
+            already_today = any(
+                e.entry_type == "start" and int(e.perfume_id) == int(perf.id) and (e.created_at or "")[:10] == target_day
+                for e in self._cached_notes
+            )
+            if already_today:
+                reply = show_plain_message(
+                    self,
+                    "Już zalogowano tego dnia",
+                    f"Zapach „{perf.display_title}” ma już wpis aplikacji z dnia {target_day}. Dodać kolejny wpis?",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    default_button=QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+            sp_key = f"ledger_sprays_per_wear_p{int(pid_prof)}" if pid_prof is not None else "ledger_sprays_per_wear"
+            self._db.set_setting(sp_key, str(int(dlg.sprays_count)))
         default_msg = "Aplikacja" if etype == "start" else NOTE_ENTRY_TYPE_LABELS.get(etype, "Notatka")
         try:
             self._db.add_perfume_note(
@@ -692,8 +856,12 @@ class WearLogTab(QWidget):
             elif type_flt and entry.entry_type != type_flt:
                 continue
             title = self._cached_titles.get(entry.perfume_id, f"Perfum #{entry.perfume_id}")
+            w_snap_search = self._cached_weather.get(int(entry.id)) if entry.id is not None else None
+            w_text = ""
+            if w_snap_search is not None:
+                w_text = f" {getattr(w_snap_search, 'condition', '')} {getattr(w_snap_search, 'location_name', '')}"
             if inc_tokens or exc_tokens:
-                hay = normalize_search_text(f"{title} {entry.content or ''}")
+                hay = normalize_search_text(f"{title} {entry.content or ''}{w_text}")
                 if any(tok not in hay for tok in inc_tokens) or any(tok in hay for tok in exc_tokens):
                     continue
             matching_no_range.append(entry)
@@ -719,28 +887,52 @@ class WearLogTab(QWidget):
         self._last_rows = rows
         # Heatmapa i passa korzystają z pełnej historii pasującej do typu/frazy (bez przycinania przez zakres 30 dni!)
         day_counts: Counter[str] = Counter()
+        day_names: dict[str, list[str]] = {}
+        titles_by_id = dict(self._cached_titles)
         for entry in matching_no_range:
             dt = parse_note_timestamp(entry.created_at)
             if dt is not None:
-                day_counts[dt.date().isoformat()] += 1
+                iso_d = dt.date().isoformat()
+                day_counts[iso_d] += 1
+                nm = titles_by_id.get(int(entry.perfume_id), "")
+                if nm and nm not in day_names.setdefault(iso_d, []):
+                    day_names[iso_d].append(nm)
         self._calendar.set_activity(day_counts)
+        if hasattr(self._calendar, "set_day_details"):
+            self._calendar.set_day_details(day_names)
         self._sync_calendar_nav_buttons()
         if rows:
+            if hasattr(self, "_btn_show_all_range"):
+                self._btn_show_all_range.hide()
             starts_counter = Counter(title for entry, title, _el in rows if entry.entry_type == "start")
             top_part = ""
             if starts_counter:
                 top_items = [f"{nm} ({cnt}×)" for nm, cnt in starts_counter.most_common(3)]
                 top_part = " · Top: " + ", ".join(top_items)
-            streak = self._compute_streak_days(matching_no_range)
-            streak_part = f" · 🔥 Passa: {streak} {pl_plural(streak, 'dzień', 'dni', 'dni')}" if streak >= 2 else ""
+            streak = self._compute_streak_days(self._cached_notes)
+            streak_part = f" · 🔥 Passa (cały dziennik): {streak} {pl_plural(streak, 'dzień', 'dni', 'dni')}" if streak >= 2 else ""
             entry_word = pl_plural(len(rows), "wpis", "wpisy", "wpisów")
             self._summary_lbl.setText(
                 f"Wyświetlono {len(rows)} {entry_word}{top_part}{streak_part} (dwuklik przechodzi do perfuma)."
             )
         else:
-            self._summary_lbl.setText(
-                "Brak wpisów w wybranym zakresie — użyj „🧴 Start aplikacji” w panelu szczegółów lub Arenie Testów."
-            )
+            if matching_no_range:
+                self._summary_lbl.setText(
+                    f"Brak wpisów w wybranym zakresie (znaleziono {len(matching_no_range)} wpisów poza zakresem — przełącz na „Wszystkie”)."
+                )
+                if hasattr(self, "_btn_show_all_range"):
+                    self._btn_show_all_range.show()
+            else:
+                self._summary_lbl.setText(
+                    "Brak wpisów w wybranym zakresie — użyj „🧴 Start aplikacji” w panelu szczegółów lub Arenie Testów."
+                )
+                if hasattr(self, "_btn_show_all_range"):
+                    self._btn_show_all_range.hide()
+
+        self._rows_by_entry_id: dict[int, tuple[PerfumeNoteEntry, str, str]] = {}
+        for rec in rows:
+            if rec[0].id is not None:
+                self._rows_by_entry_id[int(rec[0].id)] = rec
 
         self.table.setSortingEnabled(False)
         self.table.setUpdatesEnabled(False)
@@ -752,8 +944,11 @@ class WearLogTab(QWidget):
                     restored_row = r_idx
                 dt = parse_note_timestamp(entry.created_at)
                 ts_txt = dt.strftime("%d.%m.%Y %H:%M") if dt else (entry.created_at or "")[:16].replace("T", " ")
-                ts_it = QTableWidgetItem(ts_txt)
+                ts_sort = dt.isoformat() if dt is not None else (entry.created_at or "")
+                ts_it = _WearSortItem(ts_txt, ts_sort)
                 ts_it.setData(Qt.ItemDataRole.UserRole, entry.perfume_id)
+                ts_it.setData(Qt.ItemDataRole.UserRole + 1, int(entry.id) if entry.id is not None else None)
+                ts_it.setData(Qt.ItemDataRole.UserRole + 2, r_idx)
 
                 p_it = QTableWidgetItem(title)
                 p_it.setToolTip(plain_tooltip(title))
@@ -761,7 +956,7 @@ class WearLogTab(QWidget):
                 if entry.session_id is not None:
                     phase_txt += " (⚔️)"
                 ph_it = QTableWidgetItem(phase_txt)
-                el_it = QTableWidgetItem(el or "—")
+                el_it = _WearSortItem(el or "—", _elapsed_to_minutes(el))
                 el_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 body_txt = entry.content or ""
                 w_snap = self._cached_weather.get(int(entry.id)) if entry.id is not None else None
@@ -792,44 +987,93 @@ class WearLogTab(QWidget):
             self.table.setSortingEnabled(True)
         self._update_action_buttons()
 
+    def _row_record(self, visual_row: int) -> tuple[PerfumeNoteEntry, str, str] | None:
+        it = self.table.item(visual_row, 0)
+        if it is not None:
+            eid = it.data(Qt.ItemDataRole.UserRole + 1)
+            by_id = getattr(self, "_rows_by_entry_id", {})
+            if isinstance(eid, int) and eid in by_id:
+                return by_id[eid]
+            orig_idx = it.data(Qt.ItemDataRole.UserRole + 2)
+            if isinstance(orig_idx, int) and 0 <= orig_idx < len(self._last_rows):
+                return self._last_rows[orig_idx]
+        if 0 <= visual_row < len(self._last_rows):
+            return self._last_rows[visual_row]
+        return None
+
     def _selected_entries(self) -> list[tuple[PerfumeNoteEntry, str]]:
         sm = self.table.selectionModel()
         if sm is None:
             return []
         out: list[tuple[PerfumeNoteEntry, str]] = []
         for row in sorted({idx.row() for idx in sm.selectedRows()}):
-            if 0 <= row < len(self._last_rows):
-                entry, title, _el = self._last_rows[row]
+            rec = self._row_record(row)
+            if rec is not None:
+                entry, title, _el = rec
                 out.append((entry, title))
         return out
 
     def _selected_entry(self) -> tuple[PerfumeNoteEntry, str] | None:
         row = self.table.currentRow()
-        if 0 <= row < len(self._last_rows):
-            entry, title, _el = self._last_rows[row]
-            return entry, title
+        if row >= 0:
+            rec = self._row_record(row)
+            if rec is not None:
+                entry, title, _el = rec
+                return entry, title
         sel = self._selected_entries()
         return sel[0] if sel else None
 
+    def focus_search(self) -> None:
+        self._search_edit.setFocus()
+        self._search_edit.selectAll()
+
+    def _delete_selected_guarded(self) -> None:
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.del_()
+            return
+        self._delete_selected_entry()
+
+    def _undo_last_delete_guarded(self) -> None:
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.undo()
+            return
+        self._undo_last_delete()
+
     def _edit_selected_entry(self) -> None:
         if self._db is None:
+            return
+        sel_all = self._selected_entries()
+        if len(sel_all) > 1:
+            self.toastRequested.emit("Zaznacz dokładnie jeden wpis, aby go edytować")
             return
         sel = self._selected_entry()
         if sel is None or sel[0].id is None:
             self.toastRequested.emit("Zaznacz wpis w tabeli, aby go edytować")
             return
         entry, _title = sel
-        dlg = EditNoteEntryDialog(entry, parent=self)
+        candidates = [(int(p.id), p.display_title) for p in self._get_all_perfumes() if p.id is not None]
+        dlg = EditNoteEntryDialog(entry, perfume_candidates=candidates, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._db.update_perfume_note(
                 int(entry.id),
                 dlg.edited_content,
                 entry_type=dlg.edited_type,
                 created_at=dlg.edited_created_at,
+                perfume_id=dlg.edited_perfume_id if dlg.perfume_changed else None,
+                clear_session_link=dlg.clear_session_link,
             )
             self.refresh()
             self.notesChanged.emit()
-            self.toastRequested.emit("✓ Zaktualizowano wpis w dzienniku")
+            if dlg.perfume_changed:
+                self.toastRequested.emit("✓ Przepięto wpis na inny zapach (pogoda zachowana)")
+            else:
+                self.toastRequested.emit("✓ Zaktualizowano wpis w dzienniku")
 
     def _delete_selected_entry(self, *, confirm: bool = True) -> None:
         if self._db is None:
@@ -938,19 +1182,41 @@ class WearLogTab(QWidget):
             self.jumpToPerfumeRequested.emit(int(sel[0][0].perfume_id))
         elif chosen == act_flt:
             self._search_timer.stop()
-            self._search_edit.setText(sel[0][1])
+            raw_t = sel[0][1].strip()
+            safe_q = f'"{raw_t}"' if any(tok.startswith("-") for tok in raw_t.split()) else raw_t
+            self._search_edit.setText(safe_q)
             self.apply_filters()
         elif chosen == act_wear and self._db is not None:
             pid = int(sel[0][0].perfume_id)
             title = sel[0][1]
             self._db.add_perfume_note(pid, "Aplikacja zapachu", entry_type="start")
+            ded_msg = ""
+            pid_prof = self._db.active_profile_id
+            ded_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
+            if self._db.get_setting(ded_key, "0").strip() == "1":
+                from src.ledger_analytics import apply_spray_deduction, resolve_sprays_per_wear  # noqa: PLC0415
+
+                n_sprays = resolve_sprays_per_wear(self._db, pid_prof)
+                pct_changed, info_txt = apply_spray_deduction(self._db, pid, n_sprays)
+                if info_txt:
+                    ded_msg = f" · {info_txt}"
+                if pct_changed:
+                    self.perfumeUpdated.emit(pid)
             self.refresh()
             self.notesChanged.emit()
-            self.toastRequested.emit(f"🧴 Zalogowano dzisiejszą aplikację: {title}")
+            self.toastRequested.emit(f"🧴 Zalogowano dzisiejszą aplikację: {title}{ded_msg}")
         elif chosen == act_edit:
             self._edit_selected_entry()
         elif chosen == act_del:
             self._delete_selected_entry()
+
+    def _ordered_visible_rows(self) -> list[tuple[PerfumeNoteEntry, str, str]]:
+        out: list[tuple[PerfumeNoteEntry, str, str]] = []
+        for r in range(self.table.rowCount()):
+            rec = self._row_record(r)
+            if rec is not None:
+                out.append(rec)
+        return out or list(self._last_rows)
 
     def _build_markdown_text(self) -> str:
         lines = [
@@ -959,7 +1225,7 @@ class WearLogTab(QWidget):
             "| Data i godzina | Perfum | Faza | Od aplikacji | Obserwacja |",
             "|---|---|---|---:|---|",
         ]
-        for entry, title, el in self._last_rows:
+        for entry, title, el in self._ordered_visible_rows():
             dt = parse_note_timestamp(entry.created_at)
             ts_txt = dt.strftime("%d.%m.%Y %H:%M") if dt else entry.created_at
             ph = NOTE_ENTRY_TYPE_LABELS.get(entry.entry_type, "Notatka")
@@ -991,7 +1257,7 @@ class WearLogTab(QWidget):
 
     def _build_json_payload(self) -> list[dict]:
         rows: list[dict] = []
-        for entry, title, el in self._last_rows:
+        for entry, title, el in self._ordered_visible_rows():
             w_snap = self._cached_weather.get(int(entry.id)) if entry.id is not None else None
             weather_obj = (
                 {
@@ -1055,7 +1321,7 @@ class WearLogTab(QWidget):
                 with out.open("w", encoding="utf-8-sig", newline="") as fh:
                     w = csv.writer(fh, delimiter=";")
                     w.writerow(["Data_i_godzina", "Perfum", "Faza", "Od_aplikacji", "Arena", "Pogoda", "Obserwacja"])
-                    for entry, title, el in self._last_rows:
+                    for entry, title, el in self._ordered_visible_rows():
                         dt = parse_note_timestamp(entry.created_at)
                         ts_txt = dt.strftime("%Y-%m-%d %H:%M") if dt else entry.created_at
                         w_snap = self._cached_weather.get(int(entry.id)) if entry.id is not None else None

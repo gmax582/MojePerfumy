@@ -7,10 +7,12 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
+    QDoubleSpinBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -19,23 +21,34 @@ from PySide6.QtWidgets import (
 
 from src.collection_filter import filter_perfumes
 from src.enrichment import open_external_url
-from src.models import ITEM_KINDS, VALID_TIERS, Perfume, Shop, UserProfile
+from src.models import (
+    ITEM_KINDS,
+    VALID_TIERS,
+    Perfume,
+    Shop,
+    UserProfile,
+    effective_offer_price_per_100ml,
+    effective_pln_price,
+)
 from src.ui.batch_action_bar import BatchActionBar
 from src.ui.detail_panel import PerfumeDetailPanel
 from src.ui.filter_options import (
     GENDER_FILTER_OPTIONS,
     SEASON_FILTER_OPTIONS,
     TIME_OF_DAY_FILTER_OPTIONS,
+    format_perfumes_for_clipboard,
     populate_combo_options,
     sort_perfumes_by_key,
     sync_dynamic_combo_items,
 )
+from src.ui.saved_views import format_saved_view_tooltip, move_saved_view
 from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import (
     DraggablePerfumeList,
     FlowLayout,
     build_fetch_menu,
     clear_layout_widgets,
+    copy_text_with_button_feedback,
     escape_qt_mnemonic,
     set_plain_text_format,
 )
@@ -88,6 +101,8 @@ class CollectionTab(QWidget):
         self._recent_worn_ids_provider = None
         self._view_sort_key: str = ""
         self._was_filtered: bool = False
+        self._transient_hide_empty: bool = False
+        self._transient_full_bottles_only: bool = False
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -143,8 +158,6 @@ class CollectionTab(QWidget):
         btn_decant.setToolTip("Kreator własnych rozlewek, rezerwacji kupujących i ogłoszeń")
         btn_decant.clicked.connect(self.decantStudioRequested.emit)
 
-        from PySide6.QtWidgets import QMenu  # noqa: PLC0415
-
         btn_tools = QPushButton("🧰 Więcej ▾")
         btn_tools.setToolTip("Wirtualna Półka, Wyszukiwarka zamienników oraz Trener Nosa")
         tools_menu = QMenu(btn_tools)
@@ -199,14 +212,22 @@ class CollectionTab(QWidget):
         self._sort_combo.addItem("Sortuj ranking...", "")
         self._sort_combo.addItem("Inteligentnie (Fragr. + Parfumo + trwałość)", "smart")
         self._sort_combo.addItem("Wg mojej oceny (malejąco)", "user_rating")
+        self._sort_combo.addItem("Wg mojej oceny (rosnąco)", "user_rating_asc")
         self._sort_combo.addItem("Wg Tieru (S→D)", "tier")
         self._sort_combo.addItem("Wg oceny Fragrantica", "fragrantica")
+        self._sort_combo.addItem("Wg liczby głosów Fragrantica", "fragrantica_votes")
         self._sort_combo.addItem("Wg oceny Parfumo", "parfumo")
+        self._sort_combo.addItem("Wg relacji jakość/cena (Parfumo)", "parfumo_value")
         self._sort_combo.addItem("Wg trwałości (Parfumo / Fragr.)", "longevity")
+        self._sort_combo.addItem("Wg projekcji (sillage)", "sillage")
+        self._sort_combo.addItem("Wg ceny całkowitej (rosnąco)", "price_asc")
+        self._sort_combo.addItem("Wg ceny całkowitej (malejąco)", "price_desc")
         self._sort_combo.addItem("Wg ceny za 100 ml (rosnąco)", "price_100_asc")
         self._sort_combo.addItem("Wg ceny za 100 ml (malejąco)", "price_100_desc")
         self._sort_combo.addItem("Wg poziomu płynu (najmniej)", "remaining_asc")
         self._sort_combo.addItem("Wg poziomu płynu (najwięcej)", "remaining_desc")
+        self._sort_combo.addItem("Wg roku premiery (najnowsze)", "release_year")
+        self._sort_combo.addItem("Wg daty dodania (najnowsze)", "created_at")
         self._sort_combo.addItem("Wg rankingu Areny Testów", "arena")
         self._sort_combo.addItem("Alfabetycznie A→Z", "alpha")
         self._sort_combo.currentIndexChanged.connect(self._on_sort_selected)
@@ -290,6 +311,58 @@ class CollectionTab(QWidget):
         self.tag_filter.setMinimumWidth(130)
         self.tag_filter.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
 
+        self._max_p100_spin = QDoubleSpinBox()
+        self._max_p100_spin.setRange(0.0, 10_000.0)
+        self._max_p100_spin.setSingleStep(50.0)
+        self._max_p100_spin.setDecimals(0)
+        self._max_p100_spin.setPrefix("≤ ")
+        self._max_p100_spin.setSuffix(" zł/100ml")
+        self._max_p100_spin.setSpecialValueText("zł/100ml: bez limitu")
+        self._max_p100_spin.setToolTip("Pokazuje wyłącznie pozycje z wyliczoną ceną ≤ podanego limitu za 100 ml")
+        self._max_p100_spin.valueChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
+
+        self._max_price_spin = QDoubleSpinBox()
+        self._max_price_spin.setRange(0.0, 20_000.0)
+        self._max_price_spin.setSingleStep(50.0)
+        self._max_price_spin.setDecimals(0)
+        self._max_price_spin.setPrefix("≤ ")
+        self._max_price_spin.setSuffix(" zł")
+        self._max_price_spin.setSpecialValueText("Cena: bez limitu")
+        self._max_price_spin.setToolTip("Pokazuje wyłącznie pozycje z ceną całkowitą ≤ podanej kwoty (zł)")
+        self._max_price_spin.valueChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
+
+        self._btn_copy_filtered = QPushButton("📋 Kopiuj widoczne ▾")
+        self._btn_copy_filtered.setToolTip("Kopiuje aktualnie widoczne (przefiltrowane) pozycje do schowka")
+        self._btn_copy_filtered.setStyleSheet("padding: 5px 10px; font-size: 12px;")
+        copy_menu = QMenu(self._btn_copy_filtered)
+        copy_menu.addAction("Czyste nazwy", lambda: self._copy_filtered_perfumes("plain"))
+        copy_menu.addAction("Nazwy + poj. + cena", lambda: self._copy_filtered_perfumes("details"))
+        copy_menu.addAction("Z linkami Fragrantica", lambda: self._copy_filtered_perfumes("links"))
+        self._btn_copy_filtered.setMenu(copy_menu)
+
+        self._btn_select_visible = QPushButton("☑ Zaznacz widoczne")
+        self._btn_select_visible.setToolTip("Zaznacza wszystkie aktualnie widoczne (przefiltrowane) pozycje")
+        self._btn_select_visible.setStyleSheet("padding: 5px 10px; font-size: 12px;")
+        self._btn_select_visible.hide()
+
+        self._btn_refresh_filter = QPushButton("↻ Odśwież filtr")
+        self._btn_refresh_filter.setProperty("variant", "chip")
+        self._btn_refresh_filter.setToolTip("Przelicza aktywny filtr po ostatniej edycji pozycji")
+        self._btn_refresh_filter.clicked.connect(lambda: self.apply_filter(emit_if_same_id=False))
+        self._btn_refresh_filter.hide()
+
+        self._chip_hide_empty = QPushButton("🫙 Ukryj puste ✕")
+        self._chip_hide_empty.setProperty("variant", "chip")
+        self._chip_hide_empty.setToolTip("Tymczasowy filtr ze Statystyk — kliknij, aby wyłączyć")
+        self._chip_hide_empty.clicked.connect(self._clear_transient_hide_empty)
+        self._chip_hide_empty.hide()
+
+        self._chip_full_bottles = QPushButton("🧴 Tylko pełne flakony ✕")
+        self._chip_full_bottles.setProperty("variant", "chip")
+        self._chip_full_bottles.setToolTip("Tymczasowy filtr ze Statystyk — kliknij, aby wyłączyć")
+        self._chip_full_bottles.clicked.connect(self._clear_transient_full_bottles)
+        self._chip_full_bottles.hide()
+
         self._btn_clear_filters = QPushButton("✕ Wyczyść")
         self._btn_clear_filters.setStyleSheet("padding: 5px 10px; font-size: 12px;")
         self._btn_clear_filters.clicked.connect(lambda: self.clear_all_filters(emit_if_same_id=False))
@@ -302,6 +375,13 @@ class CollectionTab(QWidget):
         adv_row.addWidget(self.kind_filter)
         adv_row.addWidget(self.status_filter)
         adv_row.addWidget(self.tag_filter)
+        adv_row.addWidget(self._max_p100_spin)
+        adv_row.addWidget(self._max_price_spin)
+        adv_row.addWidget(self._btn_copy_filtered)
+        adv_row.addWidget(self._btn_select_visible)
+        adv_row.addWidget(self._chip_hide_empty)
+        adv_row.addWidget(self._chip_full_bottles)
+        adv_row.addWidget(self._btn_refresh_filter)
         adv_row.addWidget(self._btn_clear_filters)
         layout.addWidget(adv_host)
 
@@ -330,7 +410,8 @@ class CollectionTab(QWidget):
         self.collection_list.perfumeSelected.connect(self._on_selected)
         self.collection_list.perfumeDoubleClicked.connect(self._on_double_clicked)
         self.collection_list.contextMenuRequested.connect(self.contextMenuRequested.emit)
-        self.collection_list.selectionCountChanged.connect(self.batch_bar.set_selection_count)
+        self.collection_list.selectionCountChanged.connect(self._on_selection_count_changed)
+        self._btn_select_visible.clicked.connect(self.collection_list.selectAll)
         self.batch_bar.clearSelectionRequested.connect(self.collection_list.clear_multi_selection)
 
         self.detail_panel = PerfumeDetailPanel(palette=self._palette)
@@ -352,6 +433,30 @@ class CollectionTab(QWidget):
         if raw:
             self.quickAddRequested.emit(raw)
 
+    def _on_selection_count_changed(self, count: int) -> None:
+        tags = [t for p in self.collection_list.selected_perfumes() for t in (p.user_tags or [])]
+        self.batch_bar.set_selected_tags(tags)
+        self.batch_bar.set_selection_count(count)
+
+    def _clear_transient_hide_empty(self) -> None:
+        self._transient_hide_empty = False
+        self.apply_filter(emit_if_same_id=False)
+
+    def _clear_transient_full_bottles(self) -> None:
+        self._transient_full_bottles_only = False
+        self.apply_filter(emit_if_same_id=False)
+
+    def _copy_filtered_perfumes(self, mode: str) -> None:
+        items = list(getattr(self, "_last_filtered", self._all_owned))
+        if not items:
+            return
+        copy_text_with_button_feedback(
+            self._btn_copy_filtered,
+            format_perfumes_for_clipboard(items, mode),
+            feedback_text=f"✓ Skopiowano ({len(items)})",
+            reset_text="📋 Kopiuj widoczne ▾",
+        )
+
     def _has_active_filters(self) -> bool:
         return any(
             (
@@ -363,12 +468,16 @@ class CollectionTab(QWidget):
                 str(self.kind_filter.currentData() or ""),
                 str(self.status_filter.currentData() or ""),
                 str(self.tag_filter.currentData() or ""),
+                hasattr(self, "_max_p100_spin") and self._max_p100_spin.value() > 0,
+                hasattr(self, "_max_price_spin") and self._max_price_spin.value() > 0,
+                getattr(self, "_transient_hide_empty", False),
+                getattr(self, "_transient_full_bottles_only", False),
             )
         )
 
     def _on_sort_selected(self, idx: int) -> None:
         key = str(self._sort_combo.currentData() or "")
-        if self._has_active_filters():
+        if self._has_active_filters() or self._view_sort_key:
             self._view_sort_key = key
             self.apply_filter(emit_if_same_id=False)
             return
@@ -470,6 +579,8 @@ class CollectionTab(QWidget):
         self.collection_list.update_perfume_item(perfume)
         if self._sync_dynamic_filter_options():
             self.apply_filter(keep_selected_id=perfume.id, emit_if_same_id=False)
+        elif self._has_active_filters() and not external_only and hasattr(self, "_btn_refresh_filter"):
+            self._btn_refresh_filter.show()
         elif not self._is_filter_active_for_hint():
             self._update_unfiltered_drag_hint()
         if update_detail and self.detail_panel.current_perfume_id() == perfume.id:
@@ -498,6 +609,8 @@ class CollectionTab(QWidget):
         self.collection_list.update_perfume_items(by_id.values())
         if self._sync_dynamic_filter_options():
             self.apply_filter(emit_if_same_id=False)
+        elif self._has_active_filters() and not external_only and hasattr(self, "_btn_refresh_filter"):
+            self._btn_refresh_filter.show()
         elif not self._is_filter_active_for_hint():
             self._update_unfiltered_drag_hint()
         cur_id = self.detail_panel.current_perfume_id()
@@ -530,7 +643,17 @@ class CollectionTab(QWidget):
             combo.blockSignals(True)
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
+        if hasattr(self, "_max_p100_spin"):
+            self._max_p100_spin.blockSignals(True)
+            self._max_p100_spin.setValue(0.0)
+            self._max_p100_spin.blockSignals(False)
+        if hasattr(self, "_max_price_spin"):
+            self._max_price_spin.blockSignals(True)
+            self._max_price_spin.setValue(0.0)
+            self._max_price_spin.blockSignals(False)
         self._view_sort_key = ""
+        self._transient_hide_empty = False
+        self._transient_full_bottles_only = False
         self._sort_combo.blockSignals(True)
         self._sort_combo.setCurrentIndex(0)
         self._sort_combo.blockSignals(False)
@@ -548,8 +671,14 @@ class CollectionTab(QWidget):
         status: str = "",
         tag: str = "",
         sort_key: str = "",
+        max_p100: float = 0.0,
+        max_price: float = 0.0,
+        hide_empty: bool = False,
+        full_bottles_only: bool = False,
     ) -> None:
         """Ustawia wskazany filtr/wyszukiwanie (np. po kliknięciu wykresu w Statystykach lub presetu)."""
+        self._transient_hide_empty = bool(hide_empty)
+        self._transient_full_bottles_only = bool(full_bottles_only)
         self._search_timer.stop()
         self.search_edit.blockSignals(True)
         self.search_edit.setText(query)
@@ -568,6 +697,14 @@ class CollectionTab(QWidget):
             self._set_combo_by_data(combo, val)
             combo.blockSignals(False)
 
+        if hasattr(self, "_max_p100_spin"):
+            self._max_p100_spin.blockSignals(True)
+            self._max_p100_spin.setValue(max(0.0, float(max_p100 or 0.0)))
+            self._max_p100_spin.blockSignals(False)
+        if hasattr(self, "_max_price_spin"):
+            self._max_price_spin.blockSignals(True)
+            self._max_price_spin.setValue(max(0.0, float(max_price or 0.0)))
+            self._max_price_spin.blockSignals(False)
         clean_sort = sort_key or ""
         self._view_sort_key = clean_sort
         self._sort_combo.blockSignals(True)
@@ -577,18 +714,7 @@ class CollectionTab(QWidget):
         self.apply_filter(emit_if_same_id=True)
 
     def _is_filter_active_for_hint(self) -> bool:
-        return any(
-            (
-                self.search_edit.text().strip(),
-                str(self.tier_filter.currentData() or ""),
-                str(self.season_filter.currentData() or ""),
-                str(self.time_filter.currentData() or ""),
-                str(self.gender_filter.currentData() or ""),
-                str(self.kind_filter.currentData() or ""),
-                str(self.status_filter.currentData() or ""),
-                str(self.tag_filter.currentData() or ""),
-            )
-        )
+        return self._has_active_filters()
 
     def _update_unfiltered_drag_hint(self) -> None:
         total_cnt = len(self._all_owned)
@@ -623,19 +749,33 @@ class CollectionTab(QWidget):
         kind_f = str(self.kind_filter.currentData() or "")
         status_f = str(self.status_filter.currentData() or "")
         tag_f = str(self.tag_filter.currentData() or "")
+        max_p100 = float(self._max_p100_spin.value()) if hasattr(self, "_max_p100_spin") else 0.0
+        max_price = float(self._max_price_spin.value()) if hasattr(self, "_max_price_spin") else 0.0
+        hide_empty_t = bool(getattr(self, "_transient_hide_empty", False))
+        full_bottles_t = bool(getattr(self, "_transient_full_bottles_only", False))
+        if hasattr(self, "_chip_hide_empty"):
+            self._chip_hide_empty.setVisible(hide_empty_t)
+        if hasattr(self, "_chip_full_bottles"):
+            self._chip_full_bottles.setVisible(full_bottles_t)
         active_count = sum(1 for val in (q, tier_f, season_f, time_f, gender_f, kind_f, status_f, tag_f) if val)
+        if max_p100 > 0:
+            active_count += 1
+        if max_price > 0:
+            active_count += 1
+        if hide_empty_t:
+            active_count += 1
+        if full_bottles_t:
+            active_count += 1
         is_filtered = active_count > 0
-
-        if not is_filtered and (self._was_filtered or self._view_sort_key):
-            self._view_sort_key = ""
-            self._sort_combo.blockSignals(True)
-            self._sort_combo.setCurrentIndex(0)
-            self._sort_combo.blockSignals(False)
         self._was_filtered = is_filtered
 
         if is_filtered:
             self._btn_clear_filters.setText(f"✕ Wyczyść ({active_count})")
-        self._btn_clear_filters.setVisible(is_filtered)
+        elif self._view_sort_key:
+            self._btn_clear_filters.setText("↺ Reset sort.")
+        self._btn_clear_filters.setVisible(is_filtered or bool(self._view_sort_key))
+        if hasattr(self, "_btn_refresh_filter"):
+            self._btn_refresh_filter.hide()
 
         if keep_selected_id is None:
             cur = self.collection_list.current_perfume()
@@ -669,12 +809,33 @@ class CollectionTab(QWidget):
             if is_filtered
             else list(self._all_owned)
         )
-        if is_filtered and self._view_sort_key:
+        if max_p100 > 0:
+            filtered = [
+                p
+                for p in filtered
+                if (eff := effective_offer_price_per_100ml(p)) is not None and eff <= max_p100 + 1e-6
+            ]
+        if max_price > 0:
+            filtered = [
+                p
+                for p in filtered
+                if (pr := effective_pln_price(p)) is not None and pr <= max_price + 1e-6
+            ]
+        if hide_empty_t:
+            filtered = [p for p in filtered if p.remaining_pct != 0]
+        if full_bottles_t:
+            from src.ui.layering_dialog import is_full_bottle_candidate  # noqa: PLC0415
+
+            filtered = [p for p in filtered if is_full_bottle_candidate(p)]
+        if self._view_sort_key:
             filtered = sort_perfumes_by_key(
                 filtered,
                 self._view_sort_key,
                 arena_stats_by_id=getattr(self.collection_list, "_arena_stats_by_id", None),
             )
+        self._last_filtered = list(filtered)
+        if hasattr(self, "_btn_select_visible"):
+            self._btn_select_visible.setVisible(is_filtered and len(filtered) >= 2)
 
         if is_filtered:
             self.collection_list.set_empty_state(
@@ -687,10 +848,11 @@ class CollectionTab(QWidget):
                 "Wpisz pierwszy zapach w polu powyżej [Ctrl+N] albo wklej listę w zakładce „Wklej i Dodaj”.",
             )
 
-        self.collection_list.set_reorder_enabled(not is_filtered)
-        self._btn_up.setEnabled(not is_filtered)
-        self._btn_down.setEnabled(not is_filtered)
-        self._btn_top.setEnabled(not is_filtered)
+        can_reorder = not is_filtered and not bool(self._view_sort_key)
+        self.collection_list.set_reorder_enabled(can_reorder)
+        self._btn_up.setEnabled(can_reorder)
+        self._btn_down.setEnabled(can_reorder)
+        self._btn_top.setEnabled(can_reorder)
         self._sort_combo.setEnabled(True)
         arena_idx = self._sort_combo.findData("arena")
         if arena_idx >= 0 and (m := self._sort_combo.model()) is not None and (it := m.item(arena_idx)) is not None:
@@ -705,6 +867,10 @@ class CollectionTab(QWidget):
             sort_note = " · sortowanie widoku" if self._view_sort_key else ""
             self._drag_hint.setText(
                 f"🔎 Aktywny filtr ({len(filtered)}/{len(self._all_owned)}{sort_note}). Sortowanie zmienia tylko widok — wyczyść filtry, aby przestawiać ranking."
+            )
+        elif self._view_sort_key:
+            self._drag_hint.setText(
+                "↕ Aktywne tymczasowe sortowanie widoku — przeciąganie jest wstrzymane. Kliknij „↺ Reset sort.”, aby przywrócić kolejność."
             )
         else:
             self._update_unfiltered_drag_hint()
@@ -735,12 +901,14 @@ class CollectionTab(QWidget):
             "kind": str(self.kind_filter.currentData() or ""),
             "status": str(self.status_filter.currentData() or ""),
             "tag": str(self.tag_filter.currentData() or ""),
+            "max_p100": f"{self._max_p100_spin.value():.0f}" if (hasattr(self, "_max_p100_spin") and self._max_p100_spin.value() > 0) else "",
+            "max_price": f"{self._max_price_spin.value():.0f}" if (hasattr(self, "_max_price_spin") and self._max_price_spin.value() > 0) else "",
             "sort_key": self._view_sort_key,
         }
 
     def _is_preset_active(self, cfg: dict[str, str]) -> bool:
         cur = self._current_filter_config()
-        keys = ("query", "tier", "season", "time_of_day", "gender", "kind", "status", "tag")
+        keys = ("query", "tier", "season", "time_of_day", "gender", "kind", "status", "tag", "max_p100", "max_price")
         if any(str(cur.get(k) or "") != str(cfg.get(k) or "") for k in keys):
             return False
         if not any(cur.get(k) for k in keys):
@@ -786,14 +954,7 @@ class CollectionTab(QWidget):
             btn = QPushButton(f"🔖 {escape_qt_mnemonic(name)}")
             btn.setProperty("variant", "chip")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            raw_sk = str(view.get("sort_key") or "")
-            sort_label = raw_sk
-            if raw_sk:
-                s_idx = self._sort_combo.findData(raw_sk)
-                if s_idx >= 0:
-                    sort_label = self._sort_combo.itemText(s_idx)
-            sort_tip = f" · sortowanie: {sort_label}" if raw_sk else ""
-            btn.setToolTip(f"Kliknij, aby zastosować zapisany widok{sort_tip} (PPM: edycja / nadpisanie / usunięcie)")
+            btn.setToolTip(format_saved_view_tooltip(view))
             btn.clicked.connect(lambda _=False, v=view: self._apply_preset_dict(v))
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             btn.customContextMenuRequested.connect(
@@ -814,11 +975,13 @@ class CollectionTab(QWidget):
         self._refresh_smart_chip_highlights()
 
     def _show_saved_view_menu(self, btn: QPushButton, pos, index: int, view_name: str) -> None:
-        from PySide6.QtWidgets import QMenu  # noqa: PLC0415
-
         menu = QMenu(btn)
         act_rename = menu.addAction("✎ Zmień nazwę...")
         act_overwrite = menu.addAction("💾 Nadpisz bieżącymi filtrami")
+        act_left = menu.addAction("← Przesuń w lewo")
+        act_left.setEnabled(index > 0)
+        act_right = menu.addAction("→ Przesuń w prawo")
+        act_right.setEnabled(index < len(self._saved_views) - 1)
         menu.addSeparator()
         act_del = menu.addAction(f"🗑 Usuń widok „{escape_qt_mnemonic(view_name)}”")
         chosen = menu.exec(btn.mapToGlobal(pos))
@@ -826,6 +989,14 @@ class CollectionTab(QWidget):
             self._rename_saved_view(index)
         elif chosen == act_overwrite:
             self._overwrite_saved_view(index)
+        elif chosen == act_left:
+            self._saved_views = move_saved_view(self._saved_views, index, -1)
+            self._rebuild_smart_chips()
+            self.smartViewsChanged.emit(list(self._saved_views))
+        elif chosen == act_right:
+            self._saved_views = move_saved_view(self._saved_views, index, 1)
+            self._rebuild_smart_chips()
+            self.smartViewsChanged.emit(list(self._saved_views))
         elif chosen == act_del:
             self._remove_saved_view(index)
 
@@ -833,6 +1004,8 @@ class CollectionTab(QWidget):
         if self._is_preset_active(cfg):
             self.clear_all_filters(emit_if_same_id=False)
             return
+        raw_p100 = str(cfg.get("max_p100") or "").strip()
+        raw_pr = str(cfg.get("max_price") or "").strip()
         self.apply_quick_filter(
             query=str(cfg.get("query") or ""),
             tier=str(cfg.get("tier") or ""),
@@ -843,6 +1016,8 @@ class CollectionTab(QWidget):
             status=str(cfg.get("status") or ""),
             tag=str(cfg.get("tag") or ""),
             sort_key=str(cfg.get("sort_key") or ""),
+            max_p100=float(raw_p100) if raw_p100.replace(".", "", 1).isdigit() else 0.0,
+            max_price=float(raw_pr) if raw_pr.replace(".", "", 1).isdigit() else 0.0,
         )
 
     def _on_save_current_view(self) -> None:

@@ -344,6 +344,7 @@ class ImportDatabaseMixin:
         staged_updates: list[tuple[Perfume, Perfume]] = []
         imp_sessions = 0
         imp_notes = 0
+        self.last_import_unmatched: tuple[int, int] = (0, 0)
 
         with self._conn:
             self._import_shops_meta_in_tx(shops_meta, pid)
@@ -358,6 +359,10 @@ class ImportDatabaseMixin:
                     perfumes=self._list_perfume_refs_in_tx(pid),
                     existing_sessions=self.list_ranking_sessions(profile_id=pid),
                     existing_notes=self.list_all_perfume_notes(profile_id=pid),
+                )
+                self.last_import_unmatched = (
+                    int(extras_plan.unmatched_sessions),
+                    int(extras_plan.unmatched_notes),
                 )
                 imp_sessions, imp_notes = self._import_extras_in_tx(
                     extras_plan.sessions_to_add,

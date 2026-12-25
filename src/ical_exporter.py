@@ -120,6 +120,7 @@ def build_rotation_ics(
     shuffle_order: bool = False,
     use_utc: bool = False,
     rng_seed: int | None = None,
+    role_labels_by_id: Mapping[int, str] | None = None,
     cal_name: str = "MojePerfumy — Rotacja",
 ) -> str:
     """Tworzy harmonogram rotacji wybranych zapachów w formacie RFC 5545."""
@@ -144,13 +145,17 @@ def build_rotation_ics(
             continue
         p = pool[created_cnt % len(pool)]
         dt = datetime.combine(cur_date, morning_time)
+        role_lbl = (role_labels_by_id or {}).get(int(p.id), "") if p.id is not None else ""
         desc = f"Forma: {p.item_kind or '—'} | Poj.: {p.volume or '—'}"
+        if role_lbl:
+            desc = f"Rola: {role_lbl} | {desc}"
         if p.accords:
             desc += " | Akordy: " + ", ".join(a.name for a in p.accords[:4])
         uid_seed = f"rot|{cur_date.isoformat()}|{p.id if p.id is not None else p.display_title}"
+        sum_txt = f"🧴 {p.display_title} ({role_lbl})" if role_lbl else f"🧴 {p.display_title}"
         events.append(
             _build_vevent(
-                f"🧴 {p.display_title}",
+                sum_txt,
                 dt,
                 uid_seed=uid_seed,
                 duration_minutes=duration_minutes,
@@ -177,9 +182,20 @@ def build_wear_history_ics(
     cal_name: str = "MojePerfumy — Dziennik noszenia",
 ) -> str:
     """Eksportuje przeszłe wpisy z Dziennika noszenia (opcjonalnie z pogodą) do pliku .ics."""
+    if not entry_types:
+        return _wrap_vcalendar([], cal_name)
     events: list[list[str]] = []
     w_map = weather_map or {}
-    allowed_types = {str(t) for t in entry_types} if entry_types else {"start"}
+    allowed_types = {str(t) for t in entry_types}
+    phase_labels = {
+        "start": "Start",
+        "opening": "Otwarcie",
+        "heart": "Serce",
+        "drydown": "Baza",
+        "projection": "Projekcja",
+        "fade": "Zanik",
+        "note": "Notatka",
+    }
     for n in notes:
         if n.entry_type not in allowed_types:
             continue
@@ -194,7 +210,10 @@ def build_wear_history_ics(
             continue
         p = perfumes_by_id.get(int(n.perfume_id))
         title = p.display_title if p is not None else f"Perfum #{n.perfume_id}"
+        ph_lbl = phase_labels.get(n.entry_type, n.entry_type)
         desc = (n.content or "").strip()
+        if ph_lbl:
+            desc = f"[{ph_lbl}] {desc}".strip()
         w_snap = w_map.get(int(n.id)) if n.id is not None else None
         if w_snap is not None:
             cond = f" {w_snap.condition}" if getattr(w_snap, "condition", "") else ""  # type: ignore[attr-defined]
@@ -204,7 +223,7 @@ def build_wear_history_ics(
         uid_seed = f"wear|{n.id if n.id is not None else n.created_at}|{n.perfume_id}"
         events.append(
             _build_vevent(
-                f"🧴 {title}",
+                f"🧴 [{ph_lbl}] {title}" if ph_lbl else f"🧴 {title}",
                 dt,
                 uid_seed=uid_seed,
                 duration_minutes=20,

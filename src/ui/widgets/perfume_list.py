@@ -451,7 +451,10 @@ class PerfumeCardDelegate(QStyledItemDelegate):
             color_cache = {}
             self._accord_color_cache = color_cache
         fallback_accent = self._palette.accent
-        for accord in perfume.accords[:4]:
+        accords = perfume.accords[:4]
+        extra_cnt = max(0, len(perfume.accords) - 4)
+        drawn_cnt = 0
+        for accord in accords:
             aw = self._fm_pill.horizontalAdvance(accord.name) + 14
             if pill_x + aw > content_right:
                 break
@@ -472,6 +475,18 @@ class PerfumeCardDelegate(QStyledItemDelegate):
             painter.setPen(fg)
             painter.drawText(ar, Qt.AlignmentFlag.AlignCenter, accord.name)
             pill_x += aw + 5
+            drawn_cnt += 1
+        overflow = (len(perfume.accords) - drawn_cnt) if (extra_cnt > 0 or drawn_cnt < len(perfume.accords)) else 0
+        if overflow > 0:
+            plus_lbl = f"+{overflow}"
+            pw = self._fm_pill.horizontalAdvance(plus_lbl) + 10
+            if pill_x + pw <= content_right:
+                pr = QRectF(pill_x, pills_y, pw, 19)
+                pp = QPainterPath()
+                pp.addRoundedRect(pr, 9, 9)
+                painter.fillPath(pp, QColor(self._palette.surface_alt))
+                painter.setPen(QColor(self._palette.text_muted))
+                painter.drawText(pr, Qt.AlignmentFlag.AlignCenter, plus_lbl)
 
     @staticmethod
     def _votes_suffix(votes: int) -> str:
@@ -535,9 +550,18 @@ class PerfumeCardDelegate(QStyledItemDelegate):
         ind_x = int(card_rect.right()) - 10
         min_ind_x = max(int(card_rect.left()) + 96, rx - 48)
         painter.setFont(self._ind_font)
-        for label, col, iw in reversed(indicators):
-            if ind_x - iw < min_ind_x:
+        # Najpierw wybieramy najważniejsze plakietki (Parfumo, zł/100ml, %, Notatka...),
+        # a dopiero wybrane rysujemy od prawej, żeby wąski splitter nie ucinał kluczowych danych.
+        chosen_inds: list[tuple[str, str, int]] = []
+        used_w = 0
+        avail_w = max(0, ind_x - min_ind_x)
+        for label, col, iw in indicators:
+            step_w = iw + (4 if chosen_inds else 0)
+            if used_w + step_w > avail_w:
                 break
+            chosen_inds.append((label, col, iw))
+            used_w += step_w
+        for label, col, iw in reversed(chosen_inds):
             ir = QRectF(ind_x - iw, pills_y, iw, 18)
             ip = QPainterPath()
             ip.addRoundedRect(ir, 6, 6)
@@ -613,12 +637,35 @@ class DraggablePerfumeList(QListWidget):
         self.viewport().update()
 
     def _build_item_tooltip(self, perfume: Perfume) -> str:
+        from src.models import effective_offer_price_per_100ml  # noqa: PLC0415
+
         tip_parts = [perfume.display_title]
         meta_tip = " · ".join(
-            x for x in (perfume.brand, perfume.release_year, perfume.concentration, perfume.volume, perfume.item_kind) if x
+            x
+            for x in (
+                perfume.brand,
+                perfume.release_year,
+                perfume.concentration,
+                perfume.volume,
+                perfume.item_kind,
+                f"Tier {perfume.tier}" if perfume.tier else "",
+            )
+            if x
         )
         if meta_tip:
             tip_parts.append(meta_tip)
+        comm_bits: list[str] = []
+        if perfume.price:
+            comm_bits.append(f"Cena: {perfume.price}")
+        eff_p100 = effective_offer_price_per_100ml(perfume)
+        if eff_p100 is not None:
+            comm_bits.append(f"{eff_p100:.0f} zł/100ml")
+        if perfume.list_type == "owned" and perfume.remaining_pct is not None:
+            comm_bits.append(f"Pozostało: {int(perfume.remaining_pct)}%")
+        if comm_bits:
+            tip_parts.append(" · ".join(comm_bits))
+        if perfume.user_tags:
+            tip_parts.append("Tagi: " + ", ".join(perfume.user_tags[:8]))
         st = self._arena_stats_by_id.get(int(perfume.id)) if perfume.id is not None else None
         if st is not None and st.sessions_count > 0:
             arena_bits = [
@@ -860,16 +907,68 @@ class DraggablePerfumeList(QListWidget):
         return ids
 
     def move_selected(self, delta: int) -> bool:
-        row = self.currentRow()
-        if row < 0 or not self.dragEnabled():
+        """Przesuwa aktualny element (lub cały zaznaczony blok) o `delta` pozycji."""
+        if not self.dragEnabled() or self.count() <= 1:
             return False
-        target = max(0, min(self.count() - 1, row + delta))
-        return self.move_selected_to(target)
+        sm = self.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
+        if len(rows) <= 1:
+            row = self.currentRow()
+            if row < 0:
+                return False
+            target = max(0, min(self.count() - 1, row + delta))
+            return self.move_selected_to(target)
+        if (delta < 0 and rows[0] <= 0) or (delta > 0 and rows[-1] >= self.count() - 1):
+            return False
+        target_anchor = max(0, min(self.count() - len(rows), rows[0] + delta))
+        return self.move_selected_to(target_anchor)
 
     def move_selected_to(self, target_row: int) -> bool:
-        """Przesuwa aktualny klocek bezpośrednio na wskazany indeks (0-based)."""
+        """Przesuwa aktualny klocek (lub cały zaznaczony blok) bezpośrednio na wskazany indeks (0-based)."""
+        if not self.dragEnabled() or self.count() <= 1:
+            return False
+        sm = self.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
+        if len(rows) > 1:
+            from PySide6.QtCore import QItemSelectionModel  # noqa: PLC0415
+
+            clamped_target = max(0, min(self.count() - len(rows), int(target_row)))
+            if clamped_target == rows[0] and rows == list(range(rows[0], rows[0] + len(rows))):
+                return False
+            selected_set = set(rows)
+            selected_items = [self.item(r) for r in rows]
+            all_items = [self.item(r) for r in range(self.count()) if r not in selected_set]
+            new_order = all_items[:clamped_target] + selected_items + all_items[clamped_target:]
+            self.blockSignals(True)
+            try:
+                while self.count() > 0:
+                    self.takeItem(0)
+                for it in new_order:
+                    if it is not None:
+                        self.addItem(it)
+                self.clearSelection()
+                if sm is not None:
+                    m = self.model()
+                    for offset in range(len(selected_items)):
+                        r_new = clamped_target + offset
+                        flag = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+                        if offset == 0:
+                            sm.setCurrentIndex(
+                                m.index(r_new, 0),
+                                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                            )
+                        else:
+                            sm.select(m.index(r_new, 0), flag)
+                if (first_it := self.item(clamped_target)) is not None:
+                    self.scrollToItem(first_it)
+            finally:
+                self.blockSignals(False)
+            self.selectionCountChanged.emit(len(selected_items))
+            self._refresh_ranks_and_emit()
+            return True
+
         row = self.currentRow()
-        if row < 0 or not self.dragEnabled():
+        if row < 0:
             return False
         target = max(0, min(self.count() - 1, target_row))
         if target == row:
@@ -888,6 +987,10 @@ class DraggablePerfumeList(QListWidget):
     def startDrag(self, supportedActions) -> None:
         selected = self.selectedItems()
         if len(selected) != 1:
+            if len(selected) > 1:
+                win = self.window()
+                if hasattr(win, "show_toast"):
+                    win.show_toast("ℹ Przeciąganie myszą działa dla 1 karty — zaznaczony blok przesuniesz przez ↑ / ↓ / #1")
             return
         item = selected[0]
         if item is None:

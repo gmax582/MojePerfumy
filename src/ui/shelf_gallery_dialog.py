@@ -7,8 +7,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QRect, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -50,6 +50,12 @@ def _group_perfumes(perfumes: Sequence[Perfume], mode: str) -> list[tuple[str, l
                 key = "Brak danych sezonowych"
         elif mode == "brand":
             key = p.brand.strip() or "Inna marka"
+        elif mode == "family":
+            key = p.family.strip() or "Bez rodziny"
+        elif mode == "concentration":
+            key = p.concentration.strip() or "Bez koncentracji"
+        elif mode == "perfumer":
+            key = p.perfumer.strip() or "Nieznany perfumiarz"
         elif mode == "kind":
             key = p.item_kind.strip() or "Nieokreślona forma"
         else:
@@ -108,19 +114,39 @@ def render_shelf_poster_png(
                 painter.setBrush(QColor(palette.card_bg))
                 painter.setPen(QPen(QColor(palette.border_strong), 1))
                 painter.drawRoundedRect(QRect(x, ty, tile_w, tile_h), 10, 10)
-                if p.image_local_path and Path(p.image_local_path).exists():
-                    pm = QImage(p.image_local_path)
+                p_path = Path(p.image_local_path) if p.image_local_path else None
+                if p_path is not None and p_path.is_file():
+                    reader = QImageReader(str(p_path))
+                    raw_sz = reader.size()
+                    if raw_sz.isValid():
+                        target_sz = raw_sz.scaled(QSize(tile_w - 20, 104), Qt.AspectRatioMode.KeepAspectRatio)
+                        reader.setScaledSize(target_sz)
+                    pm = reader.read()
                     if not pm.isNull():
-                        scaled = pm.scaled(tile_w - 20, 104, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                        painter.drawImage(x + (tile_w - scaled.width()) // 2, ty + 8, scaled)
+                        painter.drawImage(x + (tile_w - pm.width()) // 2, ty + 8, pm)
+                else:
+                    painter.setFont(QFont("Segoe UI", 28))
+                    painter.setPen(QColor(palette.text_muted))
+                    painter.drawText(QRect(x + 10, ty + 14, tile_w - 20, 88), Qt.AlignmentFlag.AlignCenter, "🧴")
+                if p.tier:
+                    painter.setBrush(QColor(palette.accent))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(QRect(x + tile_w - 30, ty + 6, 22, 18), 5, 5)
+                    painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+                    painter.setPen(QColor(palette.accent_text))
+                    painter.drawText(QRect(x + tile_w - 30, ty + 6, 22, 18), Qt.AlignmentFlag.AlignCenter, p.tier)
                 painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
                 painter.setPen(QColor(palette.text))
                 elided = painter.fontMetrics().elidedText(p.display_title, Qt.TextElideMode.ElideRight, tile_w - 14)
-                painter.drawText(QRect(x + 7, ty + 120, tile_w - 14, 24), Qt.AlignmentFlag.AlignCenter, elided)
+                painter.drawText(QRect(x + 7, ty + 116, tile_w - 14, 24), Qt.AlignmentFlag.AlignCenter, elided)
                 if p.remaining_pct is not None:
                     pct = max(0, min(100, int(p.remaining_pct)))
-                    painter.fillRect(QRect(x + 12, ty + 150, tile_w - 24, 6), QColor(palette.border))
-                    painter.fillRect(QRect(x + 12, ty + 150, int((tile_w - 24) * pct / 100.0), 6), QColor(palette.accent))
+                    bar_col = palette.danger if pct == 0 else (palette.warning if pct <= 20 else palette.accent)
+                    painter.fillRect(QRect(x + 12, ty + 146, tile_w - 24, 6), QColor(palette.border))
+                    painter.fillRect(QRect(x + 12, ty + 146, int((tile_w - 24) * pct / 100.0), 6), QColor(bar_col))
+                    painter.setFont(QFont("Segoe UI", 8))
+                    painter.setPen(QColor(palette.text_muted))
+                    painter.drawText(QRect(x + 12, ty + 153, tile_w - 24, 16), Qt.AlignmentFlag.AlignCenter, f"{pct}%")
             rows = max(1, (len(items) + cols - 1) // cols)
             y += rows * (tile_h + 12) + 8
     finally:
@@ -137,6 +163,9 @@ class ShelfGalleryDialog(QDialog):
         *,
         arena_stats_by_id: Mapping[int, PerfumeRatingStats] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
+        get_setting_cb: Callable[[str, str], str] | None = None,
+        set_setting_cb: Callable[[str, str], None] | None = None,
+        profile_id: int | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -146,14 +175,19 @@ class ShelfGalleryDialog(QDialog):
         self._owned = list(owned_perfumes)
         self._arena_stats = arena_stats_by_id or {}
         self._on_jump = on_jump_perfume
+        self._get_setting_cb = get_setting_cb
+        self._set_setting_cb = set_setting_cb
+        self._profile_id = profile_id
         self._palette = palette
         self._last_cols = 0
+        self._loading_prefs = False
         self._pixmap_cache: dict[tuple[str, int, int], QPixmap] = {}
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
         self._search_timer.timeout.connect(self._render_shelves)
         self._build_ui()
+        self._load_prefs()
         self._render_shelves()
 
     def _build_ui(self) -> None:
@@ -168,6 +202,9 @@ class ShelfGalleryDialog(QDialog):
         self._group_combo.addItem("Grupuj: Tier S–D", "tier")
         self._group_combo.addItem("Grupuj: Pora roku", "season")
         self._group_combo.addItem("Grupuj: Marka", "brand")
+        self._group_combo.addItem("Grupuj: Rodzina", "family")
+        self._group_combo.addItem("Grupuj: Koncentracja", "concentration")
+        self._group_combo.addItem("Grupuj: Perfumiarz", "perfumer")
         self._group_combo.addItem("Grupuj: Forma", "kind")
         self._group_combo.currentIndexChanged.connect(self._render_shelves)
         self._zoom_slider = QSlider(Qt.Orientation.Horizontal)
@@ -273,7 +310,62 @@ class ShelfGalleryDialog(QDialog):
             out.sort(key=lambda p: (p.remaining_pct is None, int(p.remaining_pct or 100)))
         return out
 
+    def _prefs_key(self) -> str:
+        from src.ui.saved_views import profile_pref_key  # noqa: PLC0415
+
+        return profile_pref_key("shelf_gallery_prefs", self._profile_id)
+
+    def _load_prefs(self) -> None:
+        import json  # noqa: PLC0415
+
+        from src.ui.saved_views import read_profile_pref  # noqa: PLC0415
+
+        if self._get_setting_cb is None:
+            return
+        raw = read_profile_pref(self._get_setting_cb, "shelf_gallery_prefs", self._profile_id, "")
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        self._loading_prefs = True
+        try:
+            if isinstance(data.get("group"), str) and (gi := self._group_combo.findData(data["group"])) >= 0:
+                self._group_combo.setCurrentIndex(gi)
+            if isinstance(data.get("zoom"), int):
+                self._zoom_slider.setValue(max(110, min(190, data["zoom"])))
+            if isinstance(data.get("hide_empty"), bool):
+                self._chk_hide_empty.setChecked(data["hide_empty"])
+            if isinstance(data.get("full_only"), bool):
+                self._chk_full_only.setChecked(data["full_only"])
+            if isinstance(data.get("sort"), str) and (si := self._sort_combo.findData(data["sort"])) >= 0:
+                self._sort_combo.setCurrentIndex(si)
+        finally:
+            self._loading_prefs = False
+
+    def _save_prefs(self) -> None:
+        import json  # noqa: PLC0415
+
+        if self._loading_prefs or self._set_setting_cb is None:
+            return
+        self._set_setting_cb(
+            self._prefs_key(),
+            json.dumps(
+                {
+                    "group": str(self._group_combo.currentData() or "tier"),
+                    "zoom": int(self._zoom_slider.value()),
+                    "hide_empty": self._chk_hide_empty.isChecked(),
+                    "full_only": self._chk_full_only.isChecked(),
+                    "sort": str(self._sort_combo.currentData() or ""),
+                }
+            ),
+        )
+
     def _render_shelves(self) -> None:
+        self._save_prefs()
         clear_layout_widgets(self._shelves_layout)
         mode = str(self._group_combo.currentData() or "tier")
         tile_w = self._zoom_slider.value()

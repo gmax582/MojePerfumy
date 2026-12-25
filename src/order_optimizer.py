@@ -51,7 +51,11 @@ class OrderPlan:
             vol = f" ({m.offer.volume})" if m.offer.volume else ""
             lines.append(f"• {m.offer.display_title}{vol} — {m.price_pln:.2f} zł")
         ship_txt = "gratis" if group.shipping_pln <= 0 else f"{group.shipping_pln:.2f} zł"
-        lines.append(f"Suma pozycji: {group.subtotal_pln:.2f} zł | Wysyłka: {ship_txt} | Razem: {group.total_pln:.2f} zł")
+        thr = group.shop.free_shipping_threshold_pln
+        gap_txt = ""
+        if group.shipping_pln > 0 and thr is not None and thr > 0 and group.subtotal_pln < thr:
+            gap_txt = f" (brakuje {thr - group.subtotal_pln:.2f} zł do darmowej wysyłki)"
+        lines.append(f"Suma pozycji: {group.subtotal_pln:.2f} zł | Wysyłka: {ship_txt}{gap_txt} | Razem: {group.total_pln:.2f} zł")
         return "\n".join(lines)
 
 
@@ -103,11 +107,17 @@ def optimize_split_order(
     prefer_same_kind: bool = True,
     allow_ph_fallback: bool = False,
     allow_decants_when_kind_unset: bool = False,
+    excluded_shop_ids: set[int] | None = None,
+    optimize_by: str = "total",
 ) -> list[OrderPlan]:
-    """Zwraca do 3 planów zakupu: najtańszy podział, najmniej paczek oraz najwyższe pokrycie u 1 sprzedawcy."""
+    """Zwraca do 3 planów zakupu: najtańszy podział (lub najlepszy zł/100ml), najmniej paczek oraz 1 sprzedawca."""
     if not targets or not shops or not shop_perfumes:
         return []
-    shop_by_id = {int(s.id): s for s in shops if s.id is not None}
+    shop_by_id = {
+        int(s.id): s
+        for s in shops
+        if s.id is not None and not (excluded_shop_ids and int(s.id) in excluded_shop_ids)
+    }
 
     # Indeks dopasowań budowany osobno per sklep, aby zachować oferty alternatywnych sprzedawców.
     offers_by_shop: dict[int, list[Perfume]] = defaultdict(list)
@@ -161,20 +171,32 @@ def optimize_split_order(
                 if src not in allowed_sources or pr is None or pr <= 0:
                     continue
                 cand = MatchedOffer(target=tgt, offer=sp, shop=shop_by_id[sid], price_pln=float(pr), per_100ml=per100)
+                def _rank_key(o: MatchedOffer) -> tuple[bool, float, float]:
+                    if optimize_by == "per_100ml":
+                        return (o.per_100ml is None, o.per_100ml if o.per_100ml is not None else float("inf"), o.price_pln)
+                    return (False, o.price_pln, o.per_100ml if o.per_100ml is not None else float("inf"))
+
                 if not tgt.item_kind and not allow_decants_when_kind_unset:
                     bucket = decant_cands if _is_decant_item(sp) else bottle_cands
                     prev_b = bucket.get(sid)
-                    if prev_b is None or cand.price_pln < prev_b.price_pln:
+                    if prev_b is None or _rank_key(cand) < _rank_key(prev_b):
                         bucket[sid] = cand
                 else:
                     prev = best_by_shop.get(sid)
-                    if prev is None or cand.price_pln < prev.price_pln:
+                    if prev is None or _rank_key(cand) < _rank_key(prev):
                         best_by_shop[sid] = cand
             if not tgt.item_kind and not allow_decants_when_kind_unset:
                 chosen_bucket = bottle_cands if bottle_cands else decant_cands
                 best_by_shop.update(chosen_bucket)
         if best_by_shop:
-            opts = sorted(best_by_shop.values(), key=lambda o: o.price_pln)
+            opts = sorted(
+                best_by_shop.values(),
+                key=(
+                    (lambda o: (o.per_100ml is None, o.per_100ml if o.per_100ml is not None else float("inf"), o.price_pln))
+                    if optimize_by == "per_100ml"
+                    else (lambda o: (o.price_pln,))
+                ),
+            )
             candidates_per_target.append((tgt, opts))
         else:
             missing.append(tgt)
@@ -185,7 +207,9 @@ def optimize_split_order(
     # Plan 1: Najtańszy podział (exact branch-and-bound dla <= 12 pozycji, greedy uwzględniający wysyłkę dla > 12)
     best_cost = float("inf")
     best_choice: list[MatchedOffer] = []
-    if len(candidates_per_target) <= 12:
+    if optimize_by == "per_100ml":
+        best_choice = [opts[0] for _tgt, opts in candidates_per_target]
+    elif len(candidates_per_target) <= 12:
         n = len(candidates_per_target)
         min_rem = [0.0] * (n + 1)
         for i in range(n - 1, -1, -1):
