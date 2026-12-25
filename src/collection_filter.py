@@ -169,7 +169,7 @@ def matches_collection_filters(
     if status_f == "no_price":
         from src.models import effective_offer_price_per_100ml  # noqa: PLC0415
 
-        if effective_offer_price_per_100ml(p) is not None:
+        if (p.price or "").strip() or effective_offer_price_per_100ml(p) is not None:
             return False
     if status_f == "no_image" and bool(p.image_local_path or p.image_url):
         return False

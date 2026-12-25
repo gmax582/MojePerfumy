@@ -210,10 +210,13 @@ class ShopTab(QWidget):
 
         layout.addWidget(shop_bar_frame)
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(8)
+        top_host = QWidget()
+        top_host.setObjectName("ShopTopHost")
+        top_host.setStyleSheet("#ShopTopHost { background: transparent; }")
+        top_row = FlowLayout(top_host, margin=0, h_spacing=8, v_spacing=6)
 
         self.quick_add_edit = QLineEdit()
+        self.quick_add_edit.setMinimumWidth(260)
         self.quick_add_edit.setPlaceholderText("＋ Dodaj pozycję do wybranego sklepu (np. „Dior Sauvage EDP”)...")
         self.quick_add_edit.returnPressed.connect(self._emit_quick_add)
 
@@ -268,7 +271,7 @@ class ShopTab(QWidget):
         self._btn_clear_offer.clicked.connect(self._on_clear_offer_clicked)
         self._btn_clear_offer.setEnabled(False)
 
-        top_row.addWidget(self.quick_add_edit, 1)
+        top_row.addWidget(self.quick_add_edit)
         top_row.addWidget(self._btn_quick_add)
         top_row.addWidget(self._btn_paste_offer)
         top_row.addWidget(self._btn_import_ph)
@@ -277,7 +280,7 @@ class ShopTab(QWidget):
         top_row.addWidget(self._btn_deals)
         top_row.addWidget(self._btn_opt)
         top_row.addWidget(self._btn_clear_offer)
-        layout.addLayout(top_row)
+        layout.addWidget(top_host)
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(8)
@@ -329,8 +332,10 @@ class ShopTab(QWidget):
         filter_row.addWidget(self.sort_combo, 1)
         layout.addLayout(filter_row)
 
-        adv_row = QHBoxLayout()
-        adv_row.setSpacing(8)
+        adv_host = QWidget()
+        adv_host.setObjectName("ShopAdvHost")
+        adv_host.setStyleSheet("#ShopAdvHost { background: transparent; }")
+        adv_row = FlowLayout(adv_host, margin=0, h_spacing=8, v_spacing=6)
 
         self.tier_filter = QComboBox()
         self.tier_filter.addItem("Tier: wszystkie", "")
@@ -362,6 +367,10 @@ class ShopTab(QWidget):
         self.status_filter.addItem("Status: wszystkie", "")
         self.status_filter.addItem("Nie mam w kolekcji", "not_owned")
         self.status_filter.addItem("🔥 Okazje tańsze niż PerfumeHub", "deals_ph")
+        self.status_filter.addItem("Z moimi notatkami", "with_notes")
+        self.status_filter.addItem("⭐ Bez oceny", "unrated")
+        self.status_filter.addItem("★ Ocenione", "rated")
+        self.status_filter.addItem("🧪 Tylko odlewki i próbki", "samples_decants")
         self.status_filter.addItem("Z ceną za 100 ml", "has_price100")
         self.status_filter.addItem("🏷 Bez ceny", "no_price")
         self.status_filter.addItem("🖼 Brak zdjęcia", "no_image")
@@ -415,18 +424,18 @@ class ShopTab(QWidget):
         self._max_price_spin.setToolTip("Pokazuje wyłącznie pozycje z ceną całkowitą ≤ podanej kwoty (zł)")
         self._max_price_spin.valueChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
 
-        adv_row.addWidget(self.tier_filter, 1)
-        adv_row.addWidget(self.season_filter, 1)
-        adv_row.addWidget(self.time_filter, 1)
-        adv_row.addWidget(self.gender_filter, 1)
-        adv_row.addWidget(self.kind_filter, 1)
-        adv_row.addWidget(self.status_filter, 1)
-        adv_row.addWidget(self.tag_filter, 1)
+        adv_row.addWidget(self.tier_filter)
+        adv_row.addWidget(self.season_filter)
+        adv_row.addWidget(self.time_filter)
+        adv_row.addWidget(self.gender_filter)
+        adv_row.addWidget(self.kind_filter)
+        adv_row.addWidget(self.status_filter)
+        adv_row.addWidget(self.tag_filter)
         adv_row.addWidget(self._max_p100_spin)
         adv_row.addWidget(self._max_price_spin)
         adv_row.addWidget(self._btn_copy_filtered)
         adv_row.addWidget(self._btn_clear_filters)
-        layout.addLayout(adv_row)
+        layout.addWidget(adv_host)
 
         self._smart_row = FlowLayout(h_spacing=6, v_spacing=5)
         self._smart_chip_btns: list[tuple[QPushButton, str]] = []
@@ -692,7 +701,14 @@ class ShopTab(QWidget):
         self._smart_row.addWidget(btn_save)
         self._refresh_shop_chip_highlights()
 
+    def _is_saved_view_active(self, view: dict[str, str]) -> bool:
+        cur_cfg = self._current_filter_config()
+        return any(cur_cfg.values()) and all(str(view.get(k) or "") == str(cur_cfg.get(k) or "") for k in cur_cfg)
+
     def _apply_saved_view(self, cfg: dict[str, str]) -> None:
+        if self._is_saved_view_active(cfg):
+            self.clear_all_filters(emit_if_same_id=False)
+            return
         self._search_timer.stop()
         self.search_edit.blockSignals(True)
         self.search_edit.setText(str(cfg.get("query") or ""))
@@ -724,11 +740,11 @@ class ShopTab(QWidget):
 
     def _on_save_current_view(self) -> None:
         cfg = self._current_filter_config()
-        if not any(cfg.values()):
+        if not any(v for k, v in cfg.items() if k != "sort_key"):
             show_plain_message(
                 self,
                 "Brak aktywnych filtrów",
-                "Ustaw wyszukiwanie, sortowanie lub filtr, aby zapisać szybki widok sklepów.",
+                "Ustaw wyszukiwanie lub przynajmniej jeden filtr (samo sortowanie nie wystarcza), aby zapisać szybki widok sklepów.",
                 icon=QMessageBox.Icon.Information,
             )
             return
@@ -787,7 +803,7 @@ class ShopTab(QWidget):
                 self.smartViewsChanged.emit(list(self._saved_views))
         elif chosen == act_ovr:
             cfg = self._current_filter_config()
-            if any(cfg.values()):
+            if any(v for k, v in cfg.items() if k != "sort_key"):
                 cfg["name"] = view_name
                 self._saved_views[index] = cfg
                 self._rebuild_smart_chips()
@@ -965,7 +981,13 @@ class ShopTab(QWidget):
 
     def _sync_dynamic_filters(self) -> None:
         all_tags = [t for p in self._all_shop for t in (p.user_tags or [])]
-        sync_dynamic_combo_items(self.tag_filter, all_tags, all_label="Tag: wszystkie", item_prefix="🏷 ")
+        sync_dynamic_combo_items(
+            self.tag_filter,
+            all_tags,
+            all_label="Tag: wszystkie",
+            item_prefix="🏷 ",
+            sort_values=True,
+        )
         all_kinds = [p.item_kind for p in self._all_shop if (p.item_kind or "").strip()]
         sync_dynamic_combo_items(self.kind_filter, all_kinds, all_label="Forma: wszystkie")
 
@@ -996,6 +1018,7 @@ class ShopTab(QWidget):
                 pid = int(p.id)
                 self._haystack_cache.pop(pid, None)
                 self._taste_score_cache.pop(pid, None)
+        self._sync_dynamic_filters()
         self.shop_list.update_perfume_items(matched)
         cur_id = self.detail_panel.current_perfume_id()
         if update_detail and cur_id is not None and int(cur_id) in by_id:

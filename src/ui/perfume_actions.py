@@ -76,8 +76,8 @@ def prompt_set_rank_position(
         lbl.setTextFormat(Qt.TextFormat.PlainText)
     if dlg.exec() == QInputDialog.DialogCode.Accepted:
         pos = dlg.intValue()
-        list_widget.move_selected_to(pos - 1)
-        show_toast(f"✓ Przeniesiono „{perfume.display_title}” na #{pos}")
+        if list_widget.move_selected_to(pos - 1):
+            show_toast(f"✓ Przeniesiono „{perfume.display_title}” na #{pos}")
 
 
 def copy_perfume_to_other_profile(
@@ -507,11 +507,14 @@ def exec_batch_context_menu(
     quick_tags: list[str],
     item_kinds: list[str],
     on_set_volume: Callable[[str], None] | None = None,
+    on_set_price: Callable[[str], None] | None = None,
     on_set_remaining_pct: Callable[[int | None], None] | None = None,
     on_remove_tag: Callable[[str], None] | None = None,
     on_compare: Callable[[], None] | None = None,
     on_send_to_arena: Callable[[], None] | None = None,
     on_send_to_cart: Callable[[], None] | None = None,
+    on_add_to_capsule: Callable[[], None] | None = None,
+    on_create_price_alerts: Callable[[], None] | None = None,
     on_move_to_target: Callable[[str], None] | None = None,
     on_copy_to_target: Callable[[str, int | None], None] | None = None,
     available_shops: list[Shop] | None = None,
@@ -519,6 +522,7 @@ def exec_batch_context_menu(
     on_move_to_shop: Callable[[int], None] | None = None,
     other_profiles: list[UserProfile] | None = None,
     on_copy_names: Callable[[], None] | None = None,
+    on_copy_by_mode: Callable[[str], None] | None = None,
 ) -> None:
     """Menu kontekstowe PPM dla wielokrotnego zaznaczenia (≥ 2 pozycji)."""
     menu = QMenu(parent)
@@ -562,6 +566,20 @@ def exec_batch_context_menu(
             vol_pre_sub.addAction(vtxt, lambda _=False, v=vtxt: on_set_volume(v))
         act_clr_vol = kind_menu.addAction("✕ Wyczyść pojemność")
         act_clr_vol.triggered.connect(lambda: on_set_volume(""))
+    if on_set_price is not None:
+        kind_menu.addSeparator()
+
+        def _prompt_price() -> None:
+            txt, ok = QInputDialog.getText(
+                parent,
+                "Ustaw cenę zbiorczo",
+                f"Podaj cenę (zł) dla {count} zaznaczonych pozycji (np. 299 zł):",
+            )
+            if ok and txt.strip():
+                on_set_price(txt.strip())
+
+        kind_menu.addAction("💰 Ustaw cenę (zł)...", _prompt_price)
+        kind_menu.addAction("✕ Wyczyść cenę", lambda: on_set_price(""))
     if on_set_remaining_pct is not None and list_type == "owned":
         kind_menu.addSeparator()
         lvl_menu = kind_menu.addMenu("💧 Poziom flakonu")
@@ -617,9 +635,20 @@ def exec_batch_context_menu(
         act_custom_rem.triggered.connect(_prompt_custom_rem_tag)
 
     menu.addSeparator()
-    if on_copy_names is not None:
+    if on_copy_by_mode is not None:
+        cp_menu = menu.addMenu(f"📋 Kopiuj zaznaczone ({count})")
+        cp_menu.addAction("Czyste nazwy", lambda: on_copy_by_mode("plain"))
+        cp_menu.addAction("Nazwa + pojemność + cena", lambda: on_copy_by_mode("details"))
+        cp_menu.addAction("Nazwa + linki", lambda: on_copy_by_mode("links"))
+    elif on_copy_names is not None:
         act_cp_sel = menu.addAction(f"📋 Kopiuj nazwy zaznaczonych ({count})")
         act_cp_sel.triggered.connect(on_copy_names)
+    if on_add_to_capsule is not None and list_type == "owned":
+        act_cap = menu.addAction(f"🧳 Dodaj zaznaczone do Kapsuły... ({count})")
+        act_cap.triggered.connect(on_add_to_capsule)
+    if on_create_price_alerts is not None and list_type in ("owned", "wishlist"):
+        act_alr = menu.addAction(f"🔔 Utwórz alerty cenowe... ({count})")
+        act_alr.triggered.connect(on_create_price_alerts)
     act_ref = menu.addAction(f"🔄 Odśwież zaznaczone z sieci ({count})")
     act_ref.triggered.connect(on_refresh)
 

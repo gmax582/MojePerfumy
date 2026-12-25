@@ -38,7 +38,7 @@ from src.ranking_engine import (
 )
 from src.ui.arena_dialogs import HeadToHeadDialog
 from src.ui.arena_slot_card import PLACE_LABELS as _PLACE_LABELS
-from src.ui.widgets import plain_tooltip, show_plain_message
+from src.ui.widgets import install_no_wheel_without_focus, plain_tooltip, show_plain_message
 
 if TYPE_CHECKING:
     from src.database import PerfumeDatabase
@@ -167,6 +167,8 @@ class RankingArenaViewsMixin:
         for t in ("S", "A", "B", "C", "D"):
             self._ranking_tier_combo.addItem(f"Tier {t}", t)
         self._ranking_tier_combo.currentIndexChanged.connect(self._apply_ranking_filters)
+        install_no_wheel_without_focus(self._ranking_filter_combo)
+        install_no_wheel_without_focus(self._ranking_tier_combo)
         rank_flt.addWidget(self._ranking_search_edit, 1)
         rank_flt.addWidget(self._ranking_filter_combo)
         rank_flt.addWidget(self._ranking_tier_combo)
@@ -278,6 +280,8 @@ class RankingArenaViewsMixin:
         for m_key, m_lbl in _MODE_LABELS.items():
             self._history_mode_combo.addItem(m_lbl, m_key)
         self._history_mode_combo.currentIndexChanged.connect(self._apply_history_filters)
+        install_no_wheel_without_focus(self._history_status_combo)
+        install_no_wheel_without_focus(self._history_mode_combo)
         hist_flt.addWidget(self._history_search_edit, 1)
         hist_flt.addWidget(self._history_status_combo)
         hist_flt.addWidget(self._history_mode_combo)
@@ -352,6 +356,8 @@ class RankingArenaViewsMixin:
         has_tested = ov.tested_perfumes >= 2
         self._btn_apply_order.setEnabled(has_tested)
         self._btn_apply_tiers.setEnabled(has_tested)
+        if hasattr(self, "_btn_share_arena_png"):
+            self._btn_share_arena_png.setEnabled(has_tested)
         self._btn_copy_report.setEnabled(bool(self._stats))
         has_rows = bool(self._stats)
         self.ranking_table.setVisible(has_rows)
@@ -844,7 +850,9 @@ class RankingArenaViewsMixin:
     def _apply_history_filters(self) -> None:
         if not hasattr(self, "_history_search_edit"):
             return
-        q = normalize_search_text(self._history_search_edit.text().strip())
+        from src.collection_filter import parse_search_query  # noqa: PLC0415
+
+        inc, exc = parse_search_query(self._history_search_edit.text().strip())
         st_f = str(self._history_status_combo.currentData() or "")
         mode_f = str(self._history_mode_combo.currentData() or "")
         by_sid = {int(s.id): s for s in self._sessions if s.id is not None}
@@ -856,18 +864,16 @@ class RankingArenaViewsMixin:
             sess = by_sid.get(int(sid)) if isinstance(sid, int) else None
             hide = False
             if sess is None:
-                hide = bool(q or st_f or mode_f)
+                hide = bool(inc or exc or st_f or mode_f)
             else:
                 if (st_f and sess.status != st_f) or (mode_f and sess.mode != mode_f):
                     hide = True
-                elif q:
-                    comp_txt = normalize_search_text(
-                        self.history_table.item(row, 3).text() if self.history_table.item(row, 3) else ""
+                elif inc or exc:
+                    hay = normalize_search_text(
+                        f"{self.history_table.item(row, 3).text() if self.history_table.item(row, 3) else ''} "
+                        f"{self.history_table.item(row, 4).text() if self.history_table.item(row, 4) else ''}"
                     )
-                    note_txt = normalize_search_text(
-                        self.history_table.item(row, 4).text() if self.history_table.item(row, 4) else ""
-                    )
-                    if q not in comp_txt and q not in note_txt:
+                    if any(t not in hay for t in inc) or any(t in hay for t in exc):
                         hide = True
             self.history_table.setRowHidden(row, hide)
             if not hide:
@@ -903,10 +909,7 @@ class RankingArenaViewsMixin:
             was_blind_active = (
                 sess.status == "active" and sess.id is not None and int(sess.id) in self._blind_session_ids()
             )
-            self.load_custom_group(pids)
-            if was_blind_active and hasattr(self, "_chk_blind"):
-                self._chk_blind.setChecked(True)
-                self._render_current_cards()
+            self.load_custom_group(pids, blind=was_blind_active)
 
     def _update_hist_undo_button(self) -> None:
         if not hasattr(self, "_btn_hist_undo_del"):

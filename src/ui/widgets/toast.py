@@ -55,6 +55,8 @@ class ToastNotification(QFrame):
     def _on_action_clicked(self) -> None:
         cb = self._action_cb
         self._action_cb = None
+        self._action_btn.hide()
+        self._pending_queue.clear()
         self._timer.stop()
         self._paused_remaining_ms = 0
         self.hide()

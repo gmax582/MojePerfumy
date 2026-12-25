@@ -73,10 +73,11 @@ def _resolve_offer_pricing_with_source(p: Perfume) -> tuple[float | None, float 
             per100 = round((float(ph_price) / ph_vol) * 100.0, 2)
         else:
             per100 = None
-        # Przeskaluj cenę PH do podanej pojemności pełnego flakonu, gdy różni się od wariantu PH
+        # Przeskaluj cenę PH do podanej pojemności pełnego flakonu (spójne price_pln i per100 z tego samego źródła!)
         if not is_decant and own_vol is not None and own_vol >= 15.0 and ph_vol is not None and abs(own_vol - ph_vol) > 0.5:
             scaled_bottle = round((float(ph_price) / ph_vol) * own_vol, 2)
-            return scaled_bottle, own_vol, per100, "perfumehub"
+            scaled_per100 = round((float(ph_price) / ph_vol) * 100.0, 2)
+            return scaled_bottle, own_vol, scaled_per100, "perfumehub"
         return float(ph_price), ph_vol, per100, "perfumehub"
 
     return None, own_vol, None, ""
@@ -207,14 +208,14 @@ def auto_fill_cart_for_budget(
             key = (per100, float(tier_rank.get(p.tier, 5)), idx)
         scored.append((key, pr, p))
 
+    from src.collection_filter import normalize_search_text  # noqa: PLC0415
+
     scored.sort(key=lambda item: item[0])
     chosen: list[Perfume] = []
-    seen_identities: set[tuple[str, str]] = set()
+    seen_identities: set[tuple[str, bool]] = set()
     spent = 0.0
     for _key, pr, p in scored:
-        from src.collection_filter import normalize_search_text  # noqa: PLC0415
-
-        ident = (normalize_search_text(p.display_title), normalize_search_text(p.item_kind))
+        ident = (normalize_search_text(p.display_title), _is_decant_item(p))
         if ident in seen_identities:
             continue
         if spent + pr <= budget_pln + 1e-6:
@@ -229,15 +230,27 @@ def format_order_text(summary: CartSummary) -> str:
     if not summary.lines:
         return ""
     out: list[str] = []
+    ph_est_cnt = 0
     for idx, line in enumerate(summary.lines, start=1):
         p = line.perfume
-        vol_txt = f"{line.volume_ml:g} ml" if (line.volume_ml is not None and line.volume_ml > 0) else p.volume.strip()
+        raw_vol = (p.volume or "").strip()
+        if "/" in raw_vol and "ml" in raw_vol.casefold():
+            vol_txt = raw_vol
+        elif line.volume_ml is not None and line.volume_ml > 0:
+            vol_txt = f"{line.volume_ml:g} ml"
+        else:
+            vol_txt = raw_vol
         vol_part = f" ({vol_txt})" if vol_txt else ""
-        pr_part = f" — {line.price_pln:.2f} zł" if line.price_pln is not None else ""
+        is_ph = line.price_source == "perfumehub"
+        if is_ph:
+            ph_est_cnt += 1
+        ph_tag = " (szac. PH)" if is_ph else ""
+        pr_part = f" — {line.price_pln:.2f} zł{ph_tag}" if line.price_pln is not None else ""
         shop_part = f" [{p.shop_name}]" if p.shop_name else ""
         out.append(f"{idx}. {p.display_title}{vol_part}{pr_part}{shop_part}")
     out.append("")
     ml_txt = f" · łącznie {summary.total_ml:g} ml" if summary.total_ml > 0 else ""
+    ph_footer = f" · w tym szac. PH: {ph_est_cnt} poz." if ph_est_cnt > 0 else ""
     unpriced_txt = (
         f" · bez ceny: {summary.unpriced_count} {pl_plural(summary.unpriced_count, 'pozycja', 'pozycje', 'pozycji')}"
         if summary.unpriced_count > 0
@@ -245,5 +258,5 @@ def format_order_text(summary: CartSummary) -> str:
     )
     if summary.extra_cost_pln > 0:
         out.append(f"+ Wysyłka / szkło: {summary.extra_cost_pln:.2f} zł")
-    out.append(f"Razem: {summary.total_pln:.2f} zł ({len(summary.lines)} poz.{ml_txt}{unpriced_txt})")
+    out.append(f"Razem: {summary.total_pln:.2f} zł ({len(summary.lines)} poz.{ml_txt}{ph_footer}{unpriced_txt})")
     return "\n".join(out)

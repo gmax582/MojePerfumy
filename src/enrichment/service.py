@@ -67,6 +67,7 @@ class EnrichmentOutcome:
     perfume: Perfume
     sources_used: list[str] = field(default_factory=list)
     fetched_sources: list[str] = field(default_factory=list)  # źródła faktycznie pobrane w TYM uruchomieniu
+    cleared_sources: list[str] = field(default_factory=list)  # źródła celowo wyczyszczone (np. zmiana zapachu)
     warnings: list[str] = field(default_factory=list)
     success: bool = False
 
@@ -302,7 +303,7 @@ class PerfumeEnricher:
             if fdata is None and not self.http.is_cancelled:
                 from src.enrichment.fragrantica import to_fragrantica_com_url  # noqa: PLC0415
 
-                en_fallback = existing_frag_en_url or to_fragrantica_com_url(res_step.frag_url)
+                en_fallback = ("" if res_step.should_clear_after_valid_fetch else existing_frag_en_url) or to_fragrantica_com_url(res_step.frag_url)
                 if en_fallback and not self.http.breaker.is_open("fragrantica.com")[0]:
                     en_data, en_reason, en_blocked, en_err = _try_fetch(en_fallback)
                     if en_data is not None:
@@ -371,10 +372,14 @@ class PerfumeEnricher:
                     perfume.clear_parfumo_fields()
                     sources[:] = [s for s in sources if s != "Parfumo"]
                     reset_other.append("Parfumo")
+                    if "Parfumo" not in outcome.cleared_sources:
+                        outcome.cleared_sources.append("Parfumo")
                 if not preserve_perfumehub and (perfume.perfumehub_url or perfume.metrics.perfumehub_price_pln is not None or perfume.metrics.perfumehub_price_per_100ml is not None):
                     perfume.clear_perfumehub_fields()
                     sources[:] = [s for s in sources if s != "PerfumeHub"]
                     reset_other.append("PerfumeHub")
+                    if "PerfumeHub" not in outcome.cleared_sources:
+                        outcome.cleared_sources.append("PerfumeHub")
                 sources[:] = [s for s in sources if not s.startswith("Fragrantica") and s != "Scento API"]
                 if reset_other:
                     outcome.warnings.append(

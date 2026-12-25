@@ -65,6 +65,12 @@ def build_price_summary(perfume: Perfume) -> PriceSummaryView:
             lines.append(f"Najbardziej opłacalny flakon na PerfumeHub: {ph_best:.2f} zł / 100 ml")
         main_text = "\n".join(lines)
         tone = "accent"
+    elif ph_per100 is not None and ph_per100 > 0:
+        main_text = f"PerfumeHub (referencja): {ph_per100:.2f} zł / 100 ml ({ph_per100 / 100:.2f} zł/ml)"
+        tone = "accent"
+    elif ph_best is not None and ph_best > 0:
+        main_text = f"Najbardziej opłacalny flakon na PerfumeHub: {ph_best:.2f} zł / 100 ml"
+        tone = "accent"
     elif perfume.perfumehub_url:
         main_text = "Zapisano link PerfumeHub — kliknij „🔄 Pobierz cenę”, aby przeliczyć cenę za 100 ml."
         tone = "muted"
@@ -85,7 +91,7 @@ def build_price_summary(perfume: Perfume) -> PriceSummaryView:
             per_100 = float(v["per_100ml"])
         except (KeyError, TypeError, ValueError):
             continue
-        if lbl and math.isfinite(price_pln) and math.isfinite(per_100):
+        if lbl and math.isfinite(price_pln) and math.isfinite(per_100) and price_pln > 0 and per_100 > 0:
             v_parts.append(f"{lbl}: {price_pln:.2f} zł ({per_100:.0f} zł/100ml)")
             v_items.append(
                 {
@@ -191,6 +197,14 @@ def compute_price_trend(
             bottles = [pt for pt in valid if pt.volume_ml >= 15.0]
             if len(bottles) >= 2:
                 valid = bottles
+            else:
+                return None
+        else:
+            decants = [pt for pt in valid if 0.0 < pt.volume_ml < 15.0]
+            if len(decants) >= 2:
+                valid = decants
+            else:
+                return None
     cur = valid[0].per_100ml
     prev = valid[1].per_100ml
     vals = [pt.per_100ml for pt in valid]

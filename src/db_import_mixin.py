@@ -177,6 +177,14 @@ class ImportDatabaseMixin:
             except ValueError:
                 continue
             clean_notes = validate_shop_notes(str(raw_shop.get("notes") or ""))
+            raw_ship = raw_shop.get("shipping_cost_pln")
+            ship_cost = 0.0
+            if isinstance(raw_ship, (int, float)) and not isinstance(raw_ship, bool):
+                ship_cost = max(0.0, min(500.0, float(raw_ship)))
+            raw_thr = raw_shop.get("free_shipping_threshold_pln")
+            free_thr: float | None = None
+            if isinstance(raw_thr, (int, float)) and not isinstance(raw_thr, bool) and float(raw_thr) >= 0.0:
+                free_thr = min(5000.0, float(raw_thr))
             cf = clean_name.casefold()
             if cf in by_name:
                 sid = by_name[cf][0]
@@ -185,10 +193,20 @@ class ImportDatabaseMixin:
                         "UPDATE shops SET notes = ?, updated_at = ? WHERE id = ? AND profile_id = ? AND notes = ''",
                         (clean_notes, now, sid, pid),
                     )
+                if ship_cost > 0.0:
+                    self._conn.execute(
+                        "UPDATE shops SET shipping_cost_pln = ?, updated_at = ? WHERE id = ? AND profile_id = ? AND shipping_cost_pln = 0.0",
+                        (ship_cost, now, sid, pid),
+                    )
+                if free_thr is not None:
+                    self._conn.execute(
+                        "UPDATE shops SET free_shipping_threshold_pln = ?, updated_at = ? WHERE id = ? AND profile_id = ? AND free_shipping_threshold_pln IS NULL",
+                        (free_thr, now, sid, pid),
+                    )
             else:
                 cur = self._conn.execute(
-                    "INSERT INTO shops (profile_id, name, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (pid, clean_name, clean_notes, now, now),
+                    "INSERT INTO shops (profile_id, name, notes, shipping_cost_pln, free_shipping_threshold_pln, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (pid, clean_name, clean_notes, ship_cost, free_thr, now, now),
                 )
                 new_sid = int(cur.lastrowid)
                 by_name[cf] = (new_sid, clean_name)

@@ -71,7 +71,7 @@ class FlowLayout(QLayout):
                 continue
             hint = item.sizeHint()
             w = min(hint.width(), max_w) if max_w > 0 else hint.width()
-            h = hint.height()
+            h = item.heightForWidth(w) if (w < hint.width() and item.hasHeightForWidth()) else hint.height()
             next_x = x + w + self._h_space
             if next_x - self._h_space > eff.right() and line_height > 0:
                 x = eff.x()

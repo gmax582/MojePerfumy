@@ -178,6 +178,10 @@ class BatchTrackerDialog(QDialog):
         flt_row.addWidget(self._flt_status)
         root.addLayout(flt_row)
 
+        self._kpi_lbl = set_plain_text_format(QLabel(""))
+        self._kpi_lbl.setProperty("muted", True)
+        root.addWidget(self._kpi_lbl)
+
         splitter = QSplitter(Qt.Orientation.Vertical)
         top_pane = QWidget()
         top_lay = QVBoxLayout(top_pane)
@@ -230,6 +234,9 @@ class BatchTrackerDialog(QDialog):
         self._btn_copy_md = QPushButton("📋 Kopiuj raport (MD)")
         self._btn_copy_md.setToolTip("Kopiuje raport Markdown z widocznych partii i ich checkpointów do schowka")
         self._btn_copy_md.clicked.connect(self._on_copy_markdown)
+        self._btn_export_file = QPushButton("💾 Zapisz CSV/MD")
+        self._btn_export_file.setToolTip("Zapisuje widoczne partie do pliku CSV lub Markdown")
+        self._btn_export_file.clicked.connect(self._on_export_file)
         b_acts.addWidget(btn_edit)
         b_acts.addWidget(self._quick_status_combo)
         b_acts.addWidget(btn_set_status)
@@ -238,6 +245,7 @@ class BatchTrackerDialog(QDialog):
         b_acts.addWidget(self._btn_jump)
         b_acts.addWidget(self._btn_labels)
         b_acts.addStretch()
+        b_acts.addWidget(self._btn_export_file)
         b_acts.addWidget(self._btn_copy_md)
         top_lay.addLayout(b_acts)
         splitter.addWidget(top_pane)
@@ -422,6 +430,13 @@ class BatchTrackerDialog(QDialog):
         self._chk_prod.setChecked(True)
         self._prod_date.setDate(qd)
         note_sfx = f" · {hint.note}" if hint.note else ""
+        open_str = self._open_date.date().toString("yyyy-MM-dd") if self._chk_open.isChecked() else ""
+        if open_str and hint.produced_date.isoformat() > open_str:
+            self._status_lbl.setText(
+                f"⚠ Zdekodowana data produkcji ({hint.produced_date.isoformat()}) jest późniejsza niż otwarcia ({open_str}) "
+                f"— sprawdź kod „{code}” ({hint.manufacturer})."
+            )
+            return
         self._status_lbl.setText(
             f"🔎 {hint.manufacturer} ({hint.confidence}): {hint.produced_date.isoformat()} [{hint.pattern_label}]{note_sfx}"
         )
@@ -590,15 +605,25 @@ class BatchTrackerDialog(QDialog):
             return
         kind, payload = self._undo_stack.pop()
         if kind == "batch" and isinstance(payload, BatchRecord):
+            old_bid = int(payload.id) if payload.id is not None else None
             restored = self._db.add_batch_record(payload)
             if restored.id is not None:
+                new_bid = int(restored.id)
                 for lg in reversed(payload.logs):
                     self._db.add_maceration_log(
-                        int(restored.id),
+                        new_bid,
                         lg.scent_note or "Checkpoint",
                         longevity_hours=lg.longevity_hours,
                         logged_at=lg.logged_at,
                     )
+                if old_bid is not None and old_bid != new_bid:
+                    remapped: list[tuple[str, object]] = []
+                    for ekind, epayload in self._undo_stack:
+                        if ekind in ("log", "status") and isinstance(epayload, tuple) and epayload[0] == old_bid:
+                            remapped.append((ekind, (new_bid, epayload[1])))
+                        else:
+                            remapped.append((ekind, epayload))
+                    self._undo_stack = remapped
             self._status_lbl.setText(f"↩ Przywrócono partię {payload.batch_code or ''} ({len(payload.logs)} logów)")
         elif kind == "log" and isinstance(payload, tuple):
             batch_id, lg = payload
@@ -624,10 +649,7 @@ class BatchTrackerDialog(QDialog):
         self._update_undo_button()
         self._refresh()
 
-    def _on_copy_markdown(self) -> None:
-        if not self._last_shown:
-            self._status_lbl.setText("⚠ Brak widocznych partii do skopiowania")
-            return
+    def _ordered_last_shown(self) -> list[tuple[BatchRecord, str, object]]:
         by_bid = {int(b.id): (b, p_title, hs) for b, p_title, hs in self._last_shown if b.id is not None}
         ordered_rows: list[tuple[BatchRecord, str, object]] = []
         for r in range(self._table.rowCount()):
@@ -635,8 +657,9 @@ class BatchTrackerDialog(QDialog):
             bid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
             if isinstance(bid, int) and bid in by_bid:
                 ordered_rows.append(by_bid[bid])
-        if not ordered_rows:
-            ordered_rows = list(self._last_shown)
+        return ordered_rows or list(self._last_shown)
+
+    def _build_markdown_report(self, ordered_rows: list[tuple[BatchRecord, str, object]]) -> str:
         lines = ["# Dziennik Maceracji i Batchy", ""]
         for b, p_title, hs in ordered_rows:
             status_lbl = _STATUS_LABELS.get(b.status, b.status)
@@ -654,9 +677,67 @@ class BatchTrackerDialog(QDialog):
                     lon_s = f" ({lg.longevity_hours:.1f} h)" if lg.longevity_hours is not None else ""
                     lines.append(f"  - `{lg.logged_at}`{lon_s}: {lg.scent_note or '—'}")
             lines.append("")
+        return "\n".join(lines).strip()
+
+    def _on_export_file(self) -> None:
+        import csv  # noqa: PLC0415
+        from pathlib import Path  # noqa: PLC0415
+
+        from PySide6.QtWidgets import QFileDialog  # noqa: PLC0415
+
+        if not self._last_shown:
+            self._status_lbl.setText("⚠ Brak widocznych partii do zapisania")
+            return
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Zapisz dziennik maceracji",
+            "partie_maceracja.csv",
+            "CSV (*.csv);;Markdown (*.md)",
+        )
+        if not path:
+            return
+        out = Path(path)
+        ordered_rows = self._ordered_last_shown()
+        try:
+            if out.suffix.lower() == ".md" or "Markdown" in selected_filter:
+                if out.suffix.lower() != ".md":
+                    out = out.with_suffix(".md")
+                out.write_text(self._build_markdown_report(ordered_rows), encoding="utf-8")
+            else:
+                if out.suffix.lower() != ".csv":
+                    out = out.with_suffix(".csv")
+                with out.open("w", encoding="utf-8-sig", newline="") as fh:
+                    writer = csv.writer(fh, delimiter=";")
+                    writer.writerow(["Perfum", "Batch", "Produkcja", "Otwarto", "Status", "Delta trwałości (h)", "Alert PAO", "Uwagi", "Checkpointy"])
+                    for b, p_title, hs in ordered_rows:
+                        delta_h = getattr(hs, "longevity_delta_h", None)
+                        logs_s = " | ".join(
+                            f"{lg.logged_at}" + (f" ({lg.longevity_hours:.1f}h)" if lg.longevity_hours is not None else "") + f": {lg.scent_note or ''}"
+                            for lg in b.logs
+                        )
+                        writer.writerow([
+                            p_title,
+                            b.batch_code,
+                            b.produced_date,
+                            b.opened_date,
+                            b.status,
+                            f"{delta_h:+.1f}" if delta_h is not None else "",
+                            getattr(hs, "age_warning", "") or "OK",
+                            b.notes,
+                            logs_s,
+                        ])
+        except OSError as exc:
+            show_plain_message(self, "Błąd zapisu", str(exc), icon=QMessageBox.Icon.Critical)
+            return
+        self._status_lbl.setText(f"✓ Zapisano {len(ordered_rows)} partii do {out.name}")
+
+    def _on_copy_markdown(self) -> None:
+        if not self._last_shown:
+            self._status_lbl.setText("⚠ Brak widocznych partii do skopiowania")
+            return
         copy_text_with_button_feedback(
             self._btn_copy_md,
-            "\n".join(lines).strip(),
+            self._build_markdown_report(self._ordered_last_shown()),
             feedback_text="✓ Skopiowano MD",
             reset_text="📋 Kopiuj raport (MD)",
         )
@@ -687,9 +768,19 @@ class BatchTrackerDialog(QDialog):
         f_st = str(self._flt_status.currentData() or "")
 
         shown: list[tuple[BatchRecord, str, object]] = []
+        total_cnt = len(batches)
+        rest_cnt = 0
+        ready_cnt = 0
+        alert_cnt = 0
         for b in batches:
             p = self._by_id.get(b.perfume_id)
             hs = evaluate_batch_health(b, p)
+            if b.status == "resting":
+                rest_cnt += 1
+            elif b.status in ("ready", "aged"):
+                ready_cnt += 1
+            if hs.age_warning:
+                alert_cnt += 1
             if f_st == "alert" and not hs.age_warning:
                 continue
             if f_st and f_st != "alert" and b.status != f_st:
@@ -702,6 +793,10 @@ class BatchTrackerDialog(QDialog):
                     continue
             shown.append((b, p_title, hs))
         self._last_shown = shown
+        if hasattr(self, "_kpi_lbl"):
+            self._kpi_lbl.setText(
+                f"Partie: {total_cnt} (widocznych: {len(shown)}) · Odpoczywa: {rest_cnt} · Gotowe/dojrzałe: {ready_cnt} · Alerty: {alert_cnt}"
+            )
 
         self._table.setSortingEnabled(False)
         self._table.setRowCount(len(shown))
@@ -719,9 +814,13 @@ class BatchTrackerDialog(QDialog):
             self._table.setItem(r, 2, _NumericSortItem(dates, sort_date))
             self._table.setItem(r, 3, QTableWidgetItem(_STATUS_LABELS.get(b.status, b.status)))
             delta_h = getattr(hs, "longevity_delta_h", None)
-            if delta_h is not None:
-                lon_txt = f"{delta_h:+.1f} h"
+            lon_vals = [float(lg.longevity_hours) for lg in reversed(b.logs) if lg.longevity_hours is not None]
+            if delta_h is not None and len(lon_vals) >= 2:
+                lon_txt = f"{lon_vals[0]:.1f}→{lon_vals[-1]:.1f} h ({delta_h:+.1f} h)"
                 lon_val: float | None = float(delta_h)
+            elif delta_h is not None:
+                lon_txt = f"{delta_h:+.1f} h"
+                lon_val = float(delta_h)
             elif b.logs and b.logs[0].longevity_hours is not None:
                 lon_txt = f"{b.logs[0].longevity_hours:.1f} h"
                 lon_val = float(b.logs[0].longevity_hours)

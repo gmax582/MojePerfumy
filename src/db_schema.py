@@ -507,13 +507,17 @@ INDEX_DDL: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_price_alerts_profile ON price_alerts(profile_id, enabled)",
     "CREATE INDEX IF NOT EXISTS idx_decant_offers_profile ON decant_offers(profile_id, active)",
     "CREATE INDEX IF NOT EXISTS idx_decant_res_offer ON decant_reservations(offer_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_decant_res_profile ON decant_reservations(profile_id, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_capsules_profile ON capsules(profile_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_capsule_items_perfume ON capsule_items(perfume_id)",
     "CREATE INDEX IF NOT EXISTS idx_tournaments_profile ON tournaments(profile_id, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_tournament_matches_tid ON tournament_matches(tournament_id, round_index, match_index)",
     "CREATE INDEX IF NOT EXISTS idx_wear_weather_profile ON wear_weather(profile_id, note_id)",
     "CREATE INDEX IF NOT EXISTS idx_batch_records_profile ON batch_records(profile_id, perfume_id)",
     "CREATE INDEX IF NOT EXISTS idx_maceration_logs_batch ON maceration_logs(batch_id, logged_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_layering_recipes_profile ON layering_recipes(profile_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_layering_items_recipe ON layering_recipe_items(recipe_id, layer_order, id)",
+    "CREATE INDEX IF NOT EXISTS idx_layering_items_perfume ON layering_recipe_items(perfume_id)",
     "CREATE INDEX IF NOT EXISTS idx_gift_recipients_profile ON gift_recipients(profile_id, id DESC)",
 )
 

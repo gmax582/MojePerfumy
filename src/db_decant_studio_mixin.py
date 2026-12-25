@@ -208,9 +208,9 @@ class DecantStudioDatabaseMixin:
             "SELECT price_per_ml FROM decant_offers WHERE id = ? AND profile_id = ?",
             (target_offer_id, pid),
         ).fetchone()
-        if offer_row is None and offer_id is not None:
+        if offer_row is None:
             raise ValueError(f"Oferta rozlewki o ID {target_offer_id} nie istnieje w tym profilu.")
-        ppm = float(offer_row["price_per_ml"]) if offer_row is not None else 0.0
+        ppm = float(offer_row["price_per_ml"])
         calc_total = round(ppm * vol + glass, 2) if total_pln is None else round(max(0.0, float(total_pln)), 2)
         clean_status = status if (status and status in VALID_RESERVATION_STATUSES) else str(existing["status"])
         clean_note = str(existing["note"] or "") if note is None else note.strip()[:200]

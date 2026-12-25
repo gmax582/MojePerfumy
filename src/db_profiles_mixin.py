@@ -561,6 +561,8 @@ class ProfilesDatabaseMixin:
         src_items = self.list_perfumes("shop", shop_id=int(shop_id), profile_id=src_pid)
         is_existing_target = target_shop_id is not None
         if target_shop_id is not None:
+            if src_pid == tgt_pid and int(target_shop_id) == int(shop_id):
+                raise ValueError("Nie można zastąpić sklepu samym sobą.")
             target_shop = self.get_shop(int(target_shop_id), profile_id=tgt_pid)
             if target_shop is None:
                 raise ValueError(f"Sklep docelowy o ID {target_shop_id} nie istnieje w profilu docelowym.")
@@ -610,17 +612,32 @@ class ProfilesDatabaseMixin:
             clones.append(clone)
 
         if is_existing_target and mode == "replace":
-            # Atomowe wyczyszczenie i wstawienie w jednej transakcji SQLite
+            # Atomowe wyczyszczenie i wstawienie przez _insert_perfumes_in_tx (uzupełnia daty i cache miniaturek)
+            now = _now_iso()
+            cached_paths: dict[str, str] = {}
+            for clone in clones:
+                if clone.image_url and not clone.image_local_path:
+                    cpath = self.cached_image_path_for_url(clone.image_url)
+                    if cpath:
+                        cached_paths[clone.image_url] = cpath
             with self._conn:
                 self._conn.execute(
                     "DELETE FROM perfumes WHERE profile_id = ? AND list_type = 'shop' AND shop_id = ?",
                     (tgt_pid, int(target_shop.id)),
                 )
-                for idx, clone in enumerate(clones):
-                    clone.rank_position = idx
-                    cur = self._conn.execute(self._INSERT_SQL, self._insert_params(clone))
-                    clone.id = int(cur.lastrowid or 0)
-            copied = clones
+                shop_cache = self._load_shop_cache_in_tx(tgt_pid)
+                next_ranks = {("shop", int(target_shop.id)): 0}
+                inserted = self._insert_perfumes_in_tx(
+                    clones,
+                    pid=tgt_pid,
+                    now=now,
+                    preserve_rank=False,
+                    shop_id=int(target_shop.id),
+                    shop_cache=shop_cache,
+                    next_ranks=next_ranks,
+                    cached_image_paths=cached_paths,
+                )
+            copied = [work for _orig, work, _rk in inserted]
         else:
             copied = (
                 self.add_perfumes_bulk(

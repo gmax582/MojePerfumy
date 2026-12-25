@@ -55,7 +55,7 @@ def validate_new_shop_name(
         clean_name = validate_shop_name(stripped)
     except ValueError as exc:
         return "", str(exc)
-    existing_cf = {s.name.strip().casefold() for s in existing_shops}
+    existing_cf = {" ".join(s.name.strip().split()).casefold() for s in existing_shops}
     if clean_name.casefold() in existing_cf:
         return "", f"Sklep „{clean_name}” już istnieje — wybierz go z listy powyżej lub podaj inną nazwę."
     return clean_name, ""

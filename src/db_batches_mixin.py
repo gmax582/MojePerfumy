@@ -48,6 +48,12 @@ class BatchesDatabaseMixin:
         st = rec.status if rec.status in VALID_BATCH_STATUSES else "resting"
         now = utc_now_iso()
         with self._conn:
+            owner = self._conn.execute(
+                "SELECT 1 FROM perfumes WHERE id = ? AND profile_id = ?",
+                (int(rec.perfume_id), pid),
+            ).fetchone()
+            if owner is None:
+                raise ValueError(f"Perfum o ID {rec.perfume_id} nie istnieje w tym profilu.")
             cur = self._conn.execute(
                 """
                 INSERT INTO batch_records (profile_id, perfume_id, batch_code, produced_date, opened_date, status, notes, created_at)
@@ -69,6 +75,7 @@ class BatchesDatabaseMixin:
 
     def _hydrate_batch(self, row: sqlite3.Row) -> BatchRecord:
         bid = int(row["id"])
+        pid = int(row["profile_id"])
         logs = [
             MacerationLog(
                 id=int(lr["id"]),
@@ -78,8 +85,8 @@ class BatchesDatabaseMixin:
                 scent_note=str(lr["scent_note"] or ""),
             )
             for lr in self._conn.execute(
-                "SELECT * FROM maceration_logs WHERE batch_id = ? ORDER BY logged_at DESC, id DESC",
-                (bid,),
+                "SELECT * FROM maceration_logs WHERE batch_id = ? AND profile_id = ? ORDER BY logged_at DESC, id DESC",
+                (bid, pid),
             ).fetchall()
         ]
         return BatchRecord(
@@ -165,9 +172,18 @@ class BatchesDatabaseMixin:
         profile_id: int | None = None,
     ) -> MacerationLog:
         pid = self._resolve_profile_id(profile_id)
+        import math  # noqa: PLC0415
+
         ts = (logged_at or datetime.now(tz=UTC).astimezone().date().isoformat()).strip()[:24]
-        lon = round(max(0.0, float(longevity_hours)), 1) if (longevity_hours is not None and longevity_hours > 0) else None
+        lon_raw = float(longevity_hours) if longevity_hours is not None else None
+        lon = round(max(0.0, lon_raw), 1) if (lon_raw is not None and math.isfinite(lon_raw) and lon_raw > 0) else None
         with self._conn:
+            b_owner = self._conn.execute(
+                "SELECT 1 FROM batch_records WHERE id = ? AND profile_id = ?",
+                (int(batch_id), pid),
+            ).fetchone()
+            if b_owner is None:
+                raise ValueError(f"Partia o ID {batch_id} nie istnieje w tym profilu.")
             cur = self._conn.execute(
                 "INSERT INTO maceration_logs (profile_id, batch_id, logged_at, longevity_hours, scent_note) VALUES (?, ?, ?, ?, ?)",
                 (pid, int(batch_id), ts, lon, (scent_note or "").strip()[:300]),

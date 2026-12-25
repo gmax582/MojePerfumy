@@ -297,8 +297,11 @@ def _extract_brand_and_official_name(
 ) -> tuple[str, str, str]:
     h1 = soup.find("h1")
     h1_text = h1.get_text(" ", strip=True) if h1 else ""
-    brand_el = soup.select_one(
-        '[itemprop="brand"] [itemprop="name"], span[itemprop="brand"], a[href*="/projektanci/"], a[href*="/designers/"]'
+    brand_el = (
+        soup.select_one('[itemprop="brand"] [itemprop="name"]')
+        or soup.select_one('span[itemprop="brand"]')
+        or soup.select_one('a[href*="/projektanci/"]')
+        or soup.select_one('a[href*="/designers/"]')
     )
     brand_txt = brand_el.get_text(" ", strip=True) if brand_el else url_brand
     if brand_txt and brand_txt.lower() in ("projektanci", "designers", "marki"):

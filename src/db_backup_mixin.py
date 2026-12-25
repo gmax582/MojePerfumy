@@ -158,6 +158,64 @@ def _validate_and_stage_restore_db(src: Path) -> sqlite3.Connection:
                 "WHERE ph.profile_id != p.profile_id",
                 "price_history → perfumes",
             ),
+            ("SELECT COUNT(*) FROM transactions WHERE profile_id NOT IN (SELECT id FROM profiles)", "transactions → profiles"),
+            (
+                "SELECT COUNT(*) FROM transactions t JOIN perfumes p ON p.id = t.perfume_id "
+                "WHERE t.perfume_id IS NOT NULL AND t.profile_id != p.profile_id",
+                "transactions → perfumes",
+            ),
+            ("SELECT COUNT(*) FROM price_alerts WHERE profile_id NOT IN (SELECT id FROM profiles)", "price_alerts → profiles"),
+            (
+                "SELECT COUNT(*) FROM price_alerts pa JOIN perfumes p ON p.id = pa.perfume_id "
+                "WHERE pa.profile_id != p.profile_id",
+                "price_alerts → perfumes",
+            ),
+            (
+                "SELECT COUNT(*) FROM decant_offers doff JOIN perfumes p ON p.id = doff.perfume_id "
+                "WHERE doff.profile_id != p.profile_id",
+                "decant_offers → perfumes",
+            ),
+            (
+                "SELECT COUNT(*) FROM decant_reservations dr JOIN decant_offers doff ON doff.id = dr.offer_id "
+                "WHERE dr.profile_id != doff.profile_id",
+                "decant_reservations → decant_offers",
+            ),
+            (
+                "SELECT COUNT(*) FROM capsule_items ci JOIN capsules c ON c.id = ci.capsule_id JOIN perfumes p ON p.id = ci.perfume_id "
+                "WHERE c.profile_id != p.profile_id",
+                "capsule_items",
+            ),
+            (
+                "SELECT COUNT(*) FROM tournament_matches tm JOIN tournaments t ON t.id = tm.tournament_id "
+                "LEFT JOIN perfumes pa ON pa.id = tm.perfume_a_id "
+                "LEFT JOIN perfumes pb ON pb.id = tm.perfume_b_id "
+                "LEFT JOIN perfumes pw ON pw.id = tm.winner_id "
+                "WHERE (pa.id IS NOT NULL AND pa.profile_id != t.profile_id) "
+                "OR (pb.id IS NOT NULL AND pb.profile_id != t.profile_id) "
+                "OR (pw.id IS NOT NULL AND pw.profile_id != t.profile_id)",
+                "tournament_matches",
+            ),
+            (
+                "SELECT COUNT(*) FROM wear_weather ww JOIN perfume_notes pn ON pn.id = ww.note_id "
+                "WHERE ww.profile_id != pn.profile_id",
+                "wear_weather → perfume_notes",
+            ),
+            (
+                "SELECT COUNT(*) FROM batch_records br JOIN perfumes p ON p.id = br.perfume_id "
+                "WHERE br.profile_id != p.profile_id",
+                "batch_records → perfumes",
+            ),
+            (
+                "SELECT COUNT(*) FROM maceration_logs ml JOIN batch_records br ON br.id = ml.batch_id "
+                "WHERE ml.profile_id != br.profile_id",
+                "maceration_logs → batch_records",
+            ),
+            (
+                "SELECT COUNT(*) FROM layering_recipe_items li JOIN layering_recipes lr ON lr.id = li.recipe_id "
+                "JOIN perfumes p ON p.id = li.perfume_id WHERE lr.profile_id != p.profile_id",
+                "layering_recipe_items",
+            ),
+            ("SELECT COUNT(*) FROM gift_recipients WHERE profile_id NOT IN (SELECT id FROM profiles)", "gift_recipients → profiles"),
         )
         for sql, label in cross_checks:
             bad_cnt = int(staging.execute(sql).fetchone()[0])

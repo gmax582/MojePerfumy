@@ -45,11 +45,18 @@ class PricesDatabaseMixin:
         """Zapisuje punkt historii cen PerfumeHub (pomija duplikat tej samej ceny w ciągu 24h)."""
         if not (math.isfinite(price_pln) and math.isfinite(per_100ml) and price_pln > 0 and per_100ml > 0):
             return False
+        from datetime import UTC  # noqa: PLC0415
+
         from src.models import parse_note_timestamp  # noqa: PLC0415
 
         pid = self._resolve_profile_id(profile_id)
         safe_vol = round(max(0.0, volume_ml), 2) if math.isfinite(volume_ml) else 0.0
-        ts = recorded_at or _now_iso()
+        raw_ts = (recorded_at or "").strip()
+        if raw_ts:
+            dt_in = parse_note_timestamp(raw_ts)
+            ts = dt_in.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00") if dt_in is not None else raw_ts
+        else:
+            ts = _now_iso()
         with self._conn:
             owner = self._conn.execute(
                 "SELECT 1 FROM perfumes WHERE id = ? AND profile_id = ?",
@@ -119,10 +126,20 @@ class PricesDatabaseMixin:
         profile_id: int | None = None,
     ) -> int | None:
         """Przywraca usunięty odczyt historii cen (bez 24h deduplikacji)."""
+        from datetime import UTC  # noqa: PLC0415
+
+        from src.models import parse_note_timestamp  # noqa: PLC0415
+
         price_pln = float(entry.get("price_pln") or 0.0)  # type: ignore[arg-type]
         per_100ml = float(entry.get("per_100ml") or 0.0)  # type: ignore[arg-type]
         volume_ml = float(entry.get("volume_ml") or 0.0)  # type: ignore[arg-type]
-        recorded_at = str(entry.get("recorded_at") or "") or _now_iso()
+        safe_vol = round(max(0.0, volume_ml), 2) if math.isfinite(volume_ml) else 0.0
+        raw_ts = str(entry.get("recorded_at") or "").strip()
+        if raw_ts:
+            dt_in = parse_note_timestamp(raw_ts)
+            recorded_at = dt_in.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00") if dt_in is not None else raw_ts
+        else:
+            recorded_at = _now_iso()
         if not (math.isfinite(price_pln) and math.isfinite(per_100ml) and price_pln > 0 and per_100ml > 0):
             return None
         pid = self._resolve_profile_id(profile_id)
@@ -136,7 +153,7 @@ class PricesDatabaseMixin:
             cur = self._conn.execute(
                 "INSERT INTO price_history (profile_id, perfume_id, price_pln, volume_ml, per_100ml, recorded_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (pid, int(perfume_id), round(price_pln, 2), round(max(0.0, volume_ml), 2), round(per_100ml, 2), recorded_at),
+                (pid, int(perfume_id), round(price_pln, 2), safe_vol, round(per_100ml, 2), recorded_at),
             )
             return int(cur.lastrowid) if cur.lastrowid else None
 

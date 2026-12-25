@@ -30,24 +30,47 @@ def yiq_luminance(color: QColor) -> float:
     return 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
 
 
+def _wcag_relative_luminance(color: QColor) -> float:
+    def _lin(ch: int) -> float:
+        s = ch / 255.0
+        return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(color.red()) + 0.7152 * _lin(color.green()) + 0.0722 * _lin(color.blue())
+
+
+def wcag_contrast_ratio(c1: QColor, c2: QColor) -> float:
+    l1 = _wcag_relative_luminance(c1)
+    l2 = _wcag_relative_luminance(c2)
+    bright, dark = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (bright + 0.05) / (dark + 0.05)
+
+
 def ensure_contrast_text_color(bg_color: QColor, preferred_fg: str | None = None) -> QColor:
-    """Zwraca czytelny kolor tekstu na tle bg_color (automatycznie poprawia słaby kontrast np. na #FFFEC0)."""
-    bg_lum = yiq_luminance(bg_color)
+    """Zwraca czytelny kolor tekstu na tle bg_color (WCAG contrast ratio)."""
     if preferred_fg:
         fg = parse_css_color(preferred_fg, "")
-        if fg.isValid() and abs(yiq_luminance(fg) - bg_lum) >= 95.0:
+        if fg.isValid() and wcag_contrast_ratio(fg, bg_color) >= 4.5:
             return fg
-    return QColor("#11151F") if bg_lum >= 155.0 else QColor("#FFFFFF")
+    dark_fg = QColor("#11151F")
+    light_fg = QColor("#FFFFFF")
+    return dark_fg if wcag_contrast_ratio(dark_fg, bg_color) >= wcag_contrast_ratio(light_fg, bg_color) else light_fg
 
 
 def readable_label_color(bar_color: QColor, palette: ThemePalette) -> str:
-    """Zwraca kolor etykiety wartości czytelny na tle aktywnego motywu (ciemnego lub jasnego)."""
-    lum = yiq_luminance(bar_color)
-    if palette.name == "light" and lum > 118.0:
-        return bar_color.darker(190).name()
-    if palette.name == "dark" and lum < 75.0:
-        return bar_color.lighter(190).name()
-    return bar_color.name()
+    """Zwraca kolor etykiety wartości czytelny na tle aktywnego motywu (WCAG >= 4.5 względem surface)."""
+    surface = QColor(palette.surface)
+    col = QColor(bar_color)
+    if not col.isValid():
+        return QColor(palette.text).name()
+    if wcag_contrast_ratio(col, surface) >= 4.5:
+        return col.name()
+    if palette.name == "dark" and col.value() == 0:
+        return "#94A3B8"
+    for _ in range(8):
+        col = col.darker(125) if palette.name == "light" else col.lighter(125)
+        if wcag_contrast_ratio(col, surface) >= 4.5:
+            return col.name()
+    return QColor(palette.text).name()
 
 
 def escape_qt_mnemonic(text: str) -> str:

@@ -222,6 +222,7 @@ class ProfileEditorDialog(QDialog):
         *,
         profile: UserProfile | None = None,
         palette: ThemePalette = DARK_PALETTE,
+        preverified_pin: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -229,6 +230,9 @@ class ProfileEditorDialog(QDialog):
         self._profile = profile
         self._palette = palette
         self._is_edit = profile is not None
+        self._preverified_pin = bool(preverified_pin)
+        self._saved_pin_hint: str = (profile.pin_hint or "") if profile else ""
+        self._change_pin_hint_draft: str = ""
         self.saved_profile: UserProfile | None = None
 
         self._selected_color = profile.avatar_color if profile else DEFAULT_AVATAR_COLOR
@@ -282,13 +286,13 @@ class ProfileEditorDialog(QDialog):
         btn_cancel = QPushButton("Anuluj")
         btn_cancel.setAutoDefault(False)
         btn_cancel.clicked.connect(self.reject)
-        btn_save = QPushButton("Zapisz zmiany" if self._is_edit else "Utwórz profil")
-        btn_save.setProperty("variant", "primary")
-        btn_save.setDefault(True)
-        btn_save.clicked.connect(self._on_save)
+        self._btn_save = QPushButton("Zapisz zmiany" if self._is_edit else "Utwórz profil")
+        self._btn_save.setProperty("variant", "primary")
+        self._btn_save.setDefault(True)
+        self._btn_save.clicked.connect(self._on_save)
         btns.addStretch()
         btns.addWidget(btn_cancel)
-        btns.addWidget(btn_save)
+        btns.addWidget(self._btn_save)
         root.addLayout(btns)
 
         self._name_edit.setFocus()
@@ -495,22 +499,23 @@ class ProfileEditorDialog(QDialog):
     def _update_pin_fields_visibility(self) -> None:
         if self._has_existing_pin:
             mode = self._pin_action_combo.currentData()
-            show_any_pin = mode in ("change", "remove")
+            show_any_pin = mode in ("change", "remove") and not self._preverified_pin
             if self._current_pin_edit is not None:
                 self._current_pin_edit.setVisible(show_any_pin)
             self._new_pin_edit.setVisible(mode == "change")
             self._confirm_pin_edit.setVisible(mode == "change")
             self._hint_edit.setVisible(mode in ("keep", "change"))
             if mode == "change":
-                self._hint_edit.setPlaceholderText("Nowa podpowiedź do nowego PIN-u (zostaw puste, by usunąć starą)...")
-                if self._profile and self._hint_edit.text() == (self._profile.pin_hint or ""):
+                if not self._hint_edit.placeholderText().startswith("Nowa "):
                     self._saved_pin_hint = self._hint_edit.text()
-                    self._hint_edit.clear()
-            else:
+                self._hint_edit.setPlaceholderText("Nowa podpowiedź do nowego PIN-u (zostaw puste, by usunąć starą)...")
+                self._hint_edit.setText(self._change_pin_hint_draft)
+            elif mode == "keep":
+                if self._hint_edit.placeholderText().startswith("Nowa "):
+                    self._change_pin_hint_draft = self._hint_edit.text()
                 self._hint_edit.setPlaceholderText("Podpowiedź do PIN-u (opcjonalnie)...")
-                if mode == "keep" and hasattr(self, "_saved_pin_hint") and not self._hint_edit.text():
-                    self._hint_edit.setText(self._saved_pin_hint)
-            self._chk_show_pin.setVisible(show_any_pin)
+                self._hint_edit.setText(self._saved_pin_hint)
+            self._chk_show_pin.setVisible(show_any_pin or mode == "change")
         else:
             enabled = self._chk_pin.isChecked()
             self._new_pin_edit.setVisible(enabled)
@@ -535,17 +540,23 @@ class ProfileEditorDialog(QDialog):
             self._lockout_timer.setInterval(500)
             self._lockout_timer.timeout.connect(self._tick_lockout_countdown)
         self._show_error(f"Zbyt wiele nieudanych prób PIN — odczekaj {max(1, math.ceil(rem))} s.")
+        if hasattr(self, "_btn_save"):
+            self._btn_save.setEnabled(False)
         self._lockout_timer.start()
 
     def _tick_lockout_countdown(self) -> None:
         pid = getattr(self, "_lockout_pid", None)
         if pid is None:
             self._lockout_timer.stop()
+            if hasattr(self, "_btn_save"):
+                self._btn_save.setEnabled(True)
             return
         rem = self._db.pin_lockout_remaining(pid)
         if rem <= 0.0:
             self._lockout_timer.stop()
             self._clear_error()
+            if hasattr(self, "_btn_save"):
+                self._btn_save.setEnabled(True)
             return
         self._show_error(f"Zbyt wiele nieudanych prób PIN — odczekaj {max(1, math.ceil(rem))} s.")
 
@@ -578,17 +589,18 @@ class ProfileEditorDialog(QDialog):
             mode = self._pin_action_combo.currentData()
             if mode == "keep":
                 return True, None, False, self._hint_edit.text()
-            rem = self._db.pin_lockout_remaining(pid)
-            if rem > 0.0:
-                self._start_lockout_countdown(pid, rem)
-                return False, None, False, None
-            if not self._db.verify_profile_pin(pid, self._current_pin_edit.text()):
-                rem_after = self._db.pin_lockout_remaining(pid)
-                if rem_after > 0.0:
-                    self._start_lockout_countdown(pid, rem_after)
-                else:
-                    self._show_error("Obecny PIN / hasło jest nieprawidłowe.")
-                return False, None, False, None
+            if not self._preverified_pin:
+                rem = self._db.pin_lockout_remaining(pid)
+                if rem > 0.0:
+                    self._start_lockout_countdown(pid, rem)
+                    return False, None, False, None
+                if not self._db.verify_profile_pin(pid, self._current_pin_edit.text()):
+                    rem_after = self._db.pin_lockout_remaining(pid)
+                    if rem_after > 0.0:
+                        self._start_lockout_countdown(pid, rem_after)
+                    else:
+                        self._show_error("Obecny PIN / hasło jest nieprawidłowe.")
+                    return False, None, False, None
             if mode == "remove":
                 return True, None, True, None
             cand = self._validate_new_pin_pair("Wpisz nowy PIN lub hasło.", "Nowe PIN-y / hasła nie są identyczne.")
@@ -930,7 +942,13 @@ class ProfilePickerDialog(QDialog):
         ):
             return
 
-        dlg = ProfileEditorDialog(self._db, profile=prof, palette=self._palette, parent=self)
+        dlg = ProfileEditorDialog(
+            self._db,
+            profile=prof,
+            palette=self._palette,
+            preverified_pin=needs_pin,
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._reload_tiles()
 

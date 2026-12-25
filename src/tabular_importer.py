@@ -173,20 +173,54 @@ def build_perfumes_from_rows(
             except ValueError:
                 rem_pct = None
         tags = [t.strip() for t in vals.get("user_tags", "").replace(";", ",").split(",") if t.strip()]
+        raw_kind = vals.get("item_kind", "").strip()
+        norm_kind = raw_kind
+        if raw_kind:
+            from src.name_cleaner import _KIND_PATTERNS  # noqa: PLC0415
+
+            for pat, label in _KIND_PATTERNS:
+                if pat.search(raw_kind):
+                    norm_kind = label
+                    break
+        raw_url = vals.get("fragrantica_url", "").strip()
+        frag_pl = frag_en = parf_url = ph_url = scento_url = ""
+        if raw_url:
+            from src.enrichment import classify_supported_url  # noqa: PLC0415
+
+            src_k, norm_u = classify_supported_url(raw_url)
+            if src_k == "fragrantica_pl":
+                frag_pl = norm_u
+            elif src_k == "fragrantica_com":
+                frag_en = norm_u
+            elif src_k == "fragrantica":
+                if "fragrantica.com" in norm_u.casefold():
+                    frag_en = norm_u
+                else:
+                    frag_pl = norm_u
+            elif src_k == "parfumo":
+                parf_url = norm_u
+            elif src_k == "perfumehub":
+                ph_url = norm_u
+            elif src_k == "scento":
+                scento_url = norm_u
         p = Perfume(
             name=display_name,
             brand=brand,
             list_type=list_type,
             shop_id=shop_id if list_type == "shop" else None,
             volume=vals.get("volume", ""),
-            item_kind=vals.get("item_kind", ""),
+            item_kind=norm_kind,
             price=vals.get("price", ""),
             user_rating=rating,
             tier=sanitize_tier(vals.get("tier", "")),
             remaining_pct=rem_pct,
             user_notes=vals.get("user_notes", ""),
             user_tags=tags,
-            fragrantica_url=vals.get("fragrantica_url", ""),
+            fragrantica_url=frag_pl,
+            fragrantica_en_url=frag_en,
+            parfumo_url=parf_url,
+            perfumehub_url=ph_url,
+            scento_url=scento_url,
         )
         tx: LedgerTransaction | None = None
         p_val = parse_price_pln(p.price)

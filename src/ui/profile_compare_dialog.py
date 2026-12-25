@@ -38,6 +38,19 @@ from src.ui.theme import DARK_PALETTE, ThemePalette
 from src.ui.widgets import copy_text_with_button_feedback, escape_qt_mnemonic, plain_tooltip, set_plain_text_format
 
 
+class _NumSortItem(QTableWidgetItem):
+    """Element tabeli sortujący po wartości liczbowej (np. pozycji w rankingu)."""
+
+    def __init__(self, text: str, sort_val: float) -> None:
+        super().__init__(text)
+        self._sort_val = float(sort_val)
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _NumSortItem):
+            return self._sort_val < other._sort_val
+        return super().__lt__(other)
+
+
 class ProfileCompareDialog(QDialog):
     """Porównuje aktywny profil z wybranym profilem domownika (wspólne, rekomendacje, prezenty)."""
 
@@ -157,6 +170,7 @@ class ProfileCompareDialog(QDialog):
         footer.addWidget(self._status_lbl, 1)
 
         self._btn_copy_summary = QPushButton("📋 Kopiuj podsumowanie")
+        self._btn_copy_summary.setEnabled(False)
         self._btn_copy_summary.clicked.connect(self._on_copy_summary)
         footer.addWidget(self._btn_copy_summary)
 
@@ -497,6 +511,8 @@ class ProfileCompareDialog(QDialog):
         self._lock_title.setText(f"🔒 Profil „{prof.name}” jest zabezpieczony PIN-em")
         self._btn_unlock.setText(f"🔓 Odblokuj profil „{escape_qt_mnemonic(prof.name)}”")
         self._stack.setCurrentIndex(0)
+        if hasattr(self, "_btn_copy_summary"):
+            self._btn_copy_summary.setEnabled(False)
 
     def _load_for_other(self, prof: UserProfile, *, prompt_pin: bool) -> bool:
         if prof.id is None:
@@ -545,6 +561,8 @@ class ProfileCompareDialog(QDialog):
         self.current_report = report
         self._render_report(report)
         self._stack.setCurrentIndex(1)
+        if hasattr(self, "_btn_copy_summary"):
+            self._btn_copy_summary.setEnabled(True)
         return True
 
     # ------------------------------------------------------------------
@@ -607,13 +625,13 @@ class ProfileCompareDialog(QDialog):
                 self.wishlist_overlap_table.setRowCount(0)
                 self.wishlist_overlap_table.setRowCount(len(overlaps))
                 for r, m in enumerate(overlaps):
-                    it0 = QTableWidgetItem(f"#{m.mine.rank_position + 1}")
+                    it0 = _NumSortItem(f"#{m.mine.rank_position + 1}", float(m.mine.rank_position + 1))
                     it0.setData(Qt.ItemDataRole.UserRole + 2, self._build_search_haystack(m.mine, m.other))
                     self.wishlist_overlap_table.setItem(r, 0, it0)
                     self.wishlist_overlap_table.setItem(r, 1, QTableWidgetItem(m.mine.display_title))
                     other_meta = " · ".join(x for x in (m.other.item_kind, m.other.volume) if x) or "w kolekcji"
                     self.wishlist_overlap_table.setItem(
-                        r, 2, QTableWidgetItem(f"#{m.other.rank_position + 1} ({other_meta})")
+                        r, 2, _NumSortItem(f"#{m.other.rank_position + 1} ({other_meta})", float(m.other.rank_position + 1))
                     )
                     rating_str = self._fmt_rating_tier(m.other)
                     self.wishlist_overlap_table.setItem(r, 3, QTableWidgetItem(rating_str))
@@ -646,8 +664,8 @@ class ProfileCompareDialog(QDialog):
                 it0 = QTableWidgetItem(m.mine.display_title)
                 it0.setData(Qt.ItemDataRole.UserRole + 2, self._build_search_haystack(m.mine, m.other))
                 self.shared_table.setItem(r, 0, it0)
-                self.shared_table.setItem(r, 1, QTableWidgetItem(self._fmt_rank_rating(m.mine)))
-                self.shared_table.setItem(r, 2, QTableWidgetItem(self._fmt_rank_rating(m.other)))
+                self.shared_table.setItem(r, 1, _NumSortItem(self._fmt_rank_rating(m.mine), float(m.mine.rank_position + 1)))
+                self.shared_table.setItem(r, 2, _NumSortItem(self._fmt_rank_rating(m.other), float(m.other.rank_position + 1)))
                 tiers = f"{m.mine.tier or '—'} / {m.other.tier or '—'}"
                 t_item = QTableWidgetItem(tiers)
                 t_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -773,6 +791,7 @@ class ProfileCompareDialog(QDialog):
                 )
                 btn_wl = QPushButton("✓" if already_added else "⭐")
                 btn_wl.setProperty("variant", "icon")
+                btn_wl.setProperty("compact", True)
                 btn_wl.setFixedSize(28, 26)
                 btn_wl.setEnabled(not already_added)
                 btn_wl.setToolTip(
@@ -801,17 +820,22 @@ class ProfileCompareDialog(QDialog):
         if self._on_add_wishlist_cb is not None:
             added = bool(self._on_add_wishlist_cb(perfume))
             if not added:
-                button.setText("ℹ Jest" if button.width() <= 40 else "ℹ Już na Życzeniach")
+                is_compact = bool(button.property("compact"))
+                button.setText("ℹ" if is_compact else "ℹ Już na Życzeniach")
                 button.setEnabled(False)
                 self._status_lbl.setText(f"ℹ „{perfume.display_title}” znajduje się już na Twojej Liście Życzeń.")
                 return
             if perfume.id is not None:
                 self._added_perfume_ids.add(int(perfume.id))
-            button.setText("✓" if button.width() <= 40 else "✓ Na Życzeniach")
+            is_compact = bool(button.property("compact"))
+            button.setText("✓" if is_compact else "✓ Na Życzeniach")
             button.setEnabled(False)
             if self.current_report is not None and self.current_report.other_profile.id is not None:
                 other_pid = int(self.current_report.other_profile.id)
                 self._report_cache.pop(other_pid, None)
+                if any(m.id == perfume.id for m in self.current_report.other_owned):
+                    cur_try = int(self._kpi_try_val.text()) if self._kpi_try_val.text().isdigit() else 0
+                    self._kpi_try_val.setText(str(cur_try + 1))
             self._status_lbl.setText(f"✓ Dodano „{perfume.display_title}” na Twoją Listę Życzeń.")
             return
         if perfume.id is not None:

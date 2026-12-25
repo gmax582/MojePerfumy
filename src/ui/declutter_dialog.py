@@ -151,6 +151,7 @@ class DeclutterDialog(QDialog):
             sc.setWidget(w)
             self._boxes[key] = bl
             self._tabs.addTab(sc, title)
+        self._tabs.currentChanged.connect(lambda _i: self._sync_bulk_button_labels())
         root.addWidget(self._tabs, 1)
 
         btn_row = QHBoxLayout()
@@ -288,7 +289,17 @@ class DeclutterDialog(QDialog):
         self._tabs.setTabText(0, f"🧬 Zdublowane DNA ({_cnt_lbl(len(vis_red), len(report.redundant))})")
         self._tabs.setTabText(1, f"🕰️ Zapomniane ({_cnt_lbl(len(vis_for), len(report.forgotten))})")
         self._tabs.setTabText(2, f"📉 Nisko w Arenie ({_cnt_lbl(len(vis_low), len(report.low_arena))})")
+        self._sync_bulk_button_labels()
         self._update_copy_sell_button()
+
+    def _sync_bulk_button_labels(self) -> None:
+        if not hasattr(self, "_btn_bulk_tag"):
+            return
+        sec_key = self._active_section_key()
+        vis = self._visible_by_key.get(sec_key, [])
+        cnt = len({int(c.perfume.id) for c in vis if c.perfume.id is not None})
+        self._btn_bulk_tag.setText(f"🏷️ Oznacz dopasowane ({cnt})" if cnt else "🏷️ Oznacz dopasowane")
+        self._btn_bulk_untag.setText(f"Zdejmij z dopasowanych ({cnt})" if cnt else "Zdejmij z dopasowanych")
 
     def _filter_candidates(self, items: Sequence[DeclutterCandidate]) -> list[DeclutterCandidate]:
         raw_q = self._search_edit.text() if hasattr(self, "_search_edit") else ""
@@ -416,7 +427,7 @@ class DeclutterDialog(QDialog):
         if not to_change:
             return
         hidden_extra = 0 if sec_key in self._expanded_sections else max(0, len(vis) - 40)
-        if confirm and hidden_extra > 0:
+        if confirm and (hidden_extra > 0 or not target_tagged):
             action_txt = "oznaczyć jako „Do sprzedaży”" if target_tagged else "zdjąć tag „Do sprzedaży” z"
             reply = show_plain_message(
                 self,

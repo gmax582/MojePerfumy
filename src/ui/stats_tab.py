@@ -53,6 +53,7 @@ class StatsTab(QWidget):
     tasteMapRequested = Signal()
     yearReviewRequested = Signal()
     scentAtlasRequested = Signal()
+    perfumeUpdated = Signal(int)
     toastRequested = Signal(str)
 
     def __init__(
@@ -128,9 +129,6 @@ class StatsTab(QWidget):
         btn_declutter = QPushButton("🧹 Przegląd kolekcji (Do sprzedaży)")
         btn_declutter.setToolTip("Wskazuje zdublowane DNA, zapomniane flakony i najsłabsze wyniki Areny")
         btn_declutter.clicked.connect(self.declutterRequested.emit)
-        hdr_row.addWidget(self._chk_exclude_empty)
-        hdr_row.addWidget(self._chk_bottles_only)
-        hdr_row.addWidget(self._btn_copy_summary)
         hdr_row.addWidget(btn_ledger)
         hdr_row.addWidget(btn_taste)
         hdr_row.addWidget(btn_wrapped)
@@ -148,6 +146,15 @@ class StatsTab(QWidget):
         self._body_layout.setContentsMargins(0, 0, 6, 12)
         self._body_layout.setSpacing(14)
 
+        analytics_flt_host = QWidget()
+        analytics_flt_host.setObjectName("StatsAnalyticsFltHost")
+        analytics_flt_host.setStyleSheet("#StatsAnalyticsFltHost { background: transparent; }")
+        analytics_flt_row = FlowLayout(analytics_flt_host, margin=0, h_spacing=10, v_spacing=6)
+        analytics_flt_row.addWidget(self._chk_exclude_empty)
+        analytics_flt_row.addWidget(self._chk_bottles_only)
+        analytics_flt_row.addWidget(self._btn_copy_summary)
+        self._body_layout.addWidget(analytics_flt_host)
+
         self._kpi_grid = QGridLayout()
         self._kpi_grid.setSpacing(10)
         self._kpi_labels: dict[str, QLabel] = {}
@@ -157,7 +164,7 @@ class StatsTab(QWidget):
             ("avg_user", "Średnia moja ocena", "success"),
             ("avg_frag", "Średnia Fragrantica", "warning"),
             ("avg_long", "Średnia trwałość (/10)", "purple"),
-            ("with_notes", "Z moimi notatkami", "pink"),
+            ("with_notes", "Z notatkami stałymi", "pink"),
         ]
         for i, (key, label, _ckey) in enumerate(self._kpi_color_keys):
             card = QFrame()
@@ -265,6 +272,7 @@ class StatsTab(QWidget):
         )
         self.wear_log_tab.jumpToPerfumeRequested.connect(self.jumpToPerfumeRequested.emit)
         self.wear_log_tab.toastRequested.connect(self.toastRequested.emit)
+        self.wear_log_tab.perfumeUpdated.connect(self.perfumeUpdated.emit)
         self._subtabs.addTab(self.wear_log_tab, "📅 Dziennik noszenia")
         self._subtabs.currentChanged.connect(self._on_subtab_changed)
         root.addWidget(self._subtabs, 1)
@@ -846,11 +854,7 @@ class StatsTab(QWidget):
         forgotten_cnt = sum(1 for pid in by_id if pid not in wear_counts)
         filtered_wear_total = sum(cnt for pid, cnt in wear_counts.items() if pid in by_id)
         filtered_avg_long = [avg_long[pid] for pid in by_id if pid in avg_long]
-        info_parts = [
-            f"Aplikacje (filtr): {filtered_wear_total}"
-            if filtered_wear_total != total_notes
-            else f"Wpisy w dzienniku: {total_notes}"
-        ]
+        info_parts = [f"Aplikacje (filtr): {filtered_wear_total} · Wpisy w dzienniku: {total_notes}"]
         if filtered_avg_long:
             mean_h = sum(filtered_avg_long) / len(filtered_avg_long)
             info_parts.append(f"Śr. Twoja trwałość: ~{mean_h:.1f} h")

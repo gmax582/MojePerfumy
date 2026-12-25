@@ -146,7 +146,9 @@ class LayeringLabDialog(QDialog):
         self._table.setHorizontalHeaderLabels(["Przepis", "Skład (psiki)", "Ocena", "Trwałość", "Okazja / Notatka"])
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSortingEnabled(True)
         self._table.verticalHeader().setVisible(False)
+        self._table.itemSelectionChanged.connect(self._sync_row_buttons)
         self._table.itemDoubleClicked.connect(lambda _it: self._on_edit_selected())
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -154,29 +156,32 @@ class LayeringLabDialog(QDialog):
         root.addWidget(self._table, 1)
 
         btns = QHBoxLayout()
-        btn_edit = QPushButton("✏️ Edytuj")
-        btn_edit.clicked.connect(self._on_edit_selected)
-        btn_jump = QPushButton("👁 Pokaż bazę")
-        btn_jump.setEnabled(self._on_jump is not None)
-        btn_jump.clicked.connect(self._on_jump_base)
-        btn_apply = QPushButton("🧴 Zastosuj przepis dziś!")
-        btn_apply.setProperty("variant", "primary")
-        btn_apply.clicked.connect(self._on_apply_today)
+        self._btn_edit = QPushButton("✏️ Edytuj")
+        self._btn_edit.setEnabled(False)
+        self._btn_edit.clicked.connect(self._on_edit_selected)
+        self._btn_jump = QPushButton("👁 Pokaż bazę")
+        self._btn_jump.setEnabled(False)
+        self._btn_jump.clicked.connect(self._on_jump_base)
+        self._btn_apply = QPushButton("🧴 Zastosuj przepis dziś!")
+        self._btn_apply.setProperty("variant", "primary")
+        self._btn_apply.setEnabled(False)
+        self._btn_apply.clicked.connect(self._on_apply_today)
         self._btn_copy_md = QPushButton("📋 Kopiuj księgę (MD)")
         self._btn_copy_md.clicked.connect(self._on_copy_md)
-        btn_del = QPushButton("🗑 Usuń")
-        btn_del.setProperty("variant", "danger")
-        btn_del.clicked.connect(self._on_delete)
+        self._btn_del = QPushButton("🗑 Usuń")
+        self._btn_del.setProperty("variant", "danger")
+        self._btn_del.setEnabled(False)
+        self._btn_del.clicked.connect(self._on_delete)
         self._btn_undo_del = QPushButton("↩ Cofnij")
         self._btn_undo_del.setEnabled(False)
         self._btn_undo_del.clicked.connect(self._on_undo_delete)
         self._status_lbl = set_plain_text_format(QLabel(""))
         self._status_lbl.setProperty("muted", True)
-        btns.addWidget(btn_edit)
-        btns.addWidget(btn_jump)
-        btns.addWidget(btn_apply)
+        btns.addWidget(self._btn_edit)
+        btns.addWidget(self._btn_jump)
+        btns.addWidget(self._btn_apply)
         btns.addWidget(self._btn_copy_md)
-        btns.addWidget(btn_del)
+        btns.addWidget(self._btn_del)
         btns.addWidget(self._btn_undo_del)
         btns.addWidget(self._status_lbl, 1)
         btn_close = QPushButton("Zamknij")
@@ -205,11 +210,28 @@ class LayeringLabDialog(QDialog):
         self._btn_save.setText("💾 Zapisz przepis")
         self._btn_cancel_edit.hide()
 
+    def _resolve_combo_pid(self, combo: QComboBox) -> int | None:
+        cur_txt = combo.currentText().strip()
+        cur_idx = combo.currentIndex()
+        pid = combo.currentData()
+        if isinstance(pid, int) and (not cur_txt or (cur_idx >= 0 and combo.itemText(cur_idx).strip() == cur_txt)):
+            return pid
+        if cur_txt:
+            matched = next(
+                (i for i in range(combo.count()) if combo.itemText(i).strip().casefold() == cur_txt.casefold()),
+                -1,
+            )
+            if matched >= 0:
+                combo.setCurrentIndex(matched)
+                val = combo.itemData(matched)
+                return int(val) if isinstance(val, int) else None
+        return None
+
     def _on_save(self) -> None:
-        bid = self._base_combo.currentData()
-        tid = self._top_combo.currentData()
+        bid = self._resolve_combo_pid(self._base_combo)
+        tid = self._resolve_combo_pid(self._top_combo)
         if not isinstance(bid, int) or not isinstance(tid, int):
-            self._status_lbl.setText("⚠ Wybierz oba zapachy.")
+            self._status_lbl.setText("⚠ Wybierz oba istniejące zapachy z listy rozwijanej.")
             return
         if bid == tid:
             self._status_lbl.setText("⚠ Wybierz dwa różne zapachy (baza ≠ wierzch).")
@@ -256,6 +278,14 @@ class LayeringLabDialog(QDialog):
         val = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
         return int(val) if isinstance(val, int) else None
 
+    def _sync_row_buttons(self) -> None:
+        has_sel = self._selected_recipe_id() is not None
+        for attr in ("_btn_edit", "_btn_apply", "_btn_del"):
+            if (b := getattr(self, attr, None)) is not None:
+                b.setEnabled(has_sel)
+        if hasattr(self, "_btn_jump"):
+            self._btn_jump.setEnabled(has_sel and self._on_jump is not None)
+
     def _on_edit_selected(self) -> None:
         rid = self._selected_recipe_id()
         rec = self._recipes_by_id.get(rid) if rid is not None else None
@@ -267,21 +297,34 @@ class LayeringLabDialog(QDialog):
         self._hours_spin.setValue(float(rec.measured_hours or 0.0))
         self._occasion_edit.setText(rec.occasion_tag)
         self._notes_edit.setText(rec.notes)
+        missing_labels: list[str] = []
         if len(rec.items) >= 1:
             b_idx = self._base_combo.findData(int(rec.items[0].perfume_id))
             if b_idx >= 0:
                 self._base_combo.setCurrentIndex(b_idx)
+            else:
+                self._base_combo.setCurrentIndex(-1)
+                self._base_combo.setEditText("")
+                missing_labels.append(f"baza #{rec.items[0].perfume_id}")
             self._base_sprays.setValue(max(1, int(rec.items[0].sprays)))
         if len(rec.items) >= 2:
             t_idx = self._top_combo.findData(int(rec.items[1].perfume_id))
             if t_idx >= 0:
                 self._top_combo.setCurrentIndex(t_idx)
+            else:
+                self._top_combo.setCurrentIndex(-1)
+                self._top_combo.setEditText("")
+                missing_labels.append(f"wierzch #{rec.items[1].perfume_id}")
             self._top_sprays.setValue(max(1, int(rec.items[1].sprays)))
         z0 = rec.items[0].zone_label if len(rec.items) >= 1 and rec.items[0].zone_label else "baza"
         z1 = rec.items[1].zone_label if len(rec.items) >= 2 and rec.items[1].zone_label else "wierzch"
         self._editing_zones = (z0, z1)
         self._editing_extra_items = list(rec.items[2:])
-        if self._editing_extra_items:
+        if missing_labels:
+            self._status_lbl.setText(
+                f"⚠ Usunięto z Kolekcji: {', '.join(missing_labels)} — wybierz zamiennik przed zapisem."
+            )
+        elif self._editing_extra_items:
             self._status_lbl.setText(
                 f"Edycja przepisu „{rec.name}” — dodatkowe warstwy ({len(self._editing_extra_items)}) zostaną zachowane."
             )
@@ -298,7 +341,12 @@ class LayeringLabDialog(QDialog):
             return
         for it in rec.items:
             if it.perfume_id in self._by_id:
-                self._db.add_perfume_note(it.perfume_id, f"Layering: {rec.name} ({it.sprays} psik)", entry_type="start")
+                z_part = f" [{it.zone_label}]" if (it.zone_label or "").strip() else ""
+                self._db.add_perfume_note(
+                    it.perfume_id,
+                    f"Layering: {rec.name} ({it.sprays} psik){z_part}",
+                    entry_type="start",
+                )
         self._status_lbl.setText(f"✓ Zalogowano aplikację przepisu „{rec.name}”")
         if self._on_applied is not None:
             self._on_applied(rec.name)
@@ -377,9 +425,21 @@ class LayeringLabDialog(QDialog):
             it_n = QTableWidgetItem(rec.name)
             if rec.id is not None:
                 it_n.setData(Qt.ItemDataRole.UserRole, int(rec.id))
+            class _NumItem(QTableWidgetItem):
+                def __init__(self, text: str, val: float) -> None:
+                    super().__init__(text)
+                    self._val = val
+
+                def __lt__(self, other: QTableWidgetItem) -> bool:
+                    return self._val < other._val if isinstance(other, _NumItem) else super().__lt__(other)
+
             self._table.setItem(r, 0, it_n)
             self._table.setItem(r, 1, QTableWidgetItem(" → ".join(parts)))
-            self._table.setItem(r, 2, QTableWidgetItem(f"{rec.rating:.1f}/10"))
-            self._table.setItem(r, 3, QTableWidgetItem(f"{rec.measured_hours:.1f} h" if rec.measured_hours else "—"))
+            self._table.setItem(r, 2, _NumItem(f"{rec.rating:.1f}/10", float(rec.rating)))
+            self._table.setItem(
+                r,
+                3,
+                _NumItem(f"{rec.measured_hours:.1f} h" if rec.measured_hours else "—", float(rec.measured_hours or -1.0)),
+            )
             extra = " · ".join(x for x in (rec.occasion_tag, rec.notes) if x)
             self._table.setItem(r, 4, QTableWidgetItem(extra or "—"))

@@ -56,6 +56,7 @@ def sync_dynamic_combo_items(
     *,
     all_label: str,
     item_prefix: str = "",
+    sort_values: bool = False,
 ) -> bool:
     """Odświeża pozycje QComboBox z dynamicznych wartości, zachowując aktualny wybór.
 
@@ -70,7 +71,9 @@ def sync_dynamic_combo_items(
         norm = normalize_search_text(clean)
         if norm and norm not in seen:
             seen[norm] = clean
-    sorted_vals = list(seen.values())
+    sorted_vals = (
+        sorted(seen.values(), key=normalize_search_text) if sort_values else list(seen.values())
+    )
     existing = [str(combo.itemData(i) or "") for i in range(combo.count())]
     target = ["", *sorted_vals]
     if existing == target:

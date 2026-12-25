@@ -302,6 +302,7 @@ class EnrichmentWorker(QThread):
             return True, False
         max_wait_sec = 600.0 if single_source else 60.0
         waited = 0.0
+        any_released = False
         for host in watched:
             while waited < max_wait_sec:
                 rem, _reason, code = enricher.http.breaker.remaining_seconds(host)
@@ -310,13 +311,15 @@ class EnrichmentWorker(QThread):
                 with self._lock:
                     valid = self._is_job_still_current(job, pid)
                 if not valid:
-                    return False, waited > 0
+                    return False, False
                 emit_progress(f"⏳ Limit zapytań {host} (HTTP 429) — czekam {int(rem) + 1}s...")
                 step = min(1.0, rem + 0.05)
                 if job.cancel_event.wait(step) or self._stop_event.is_set():
-                    return False, waited > 0
+                    return False, False
                 waited += step
-        return True, waited > 0
+            if enricher.http.breaker.remaining_seconds(host)[0] <= 0:
+                any_released = True
+        return True, (waited > 0 and any_released)
 
     def run(self) -> None:
         enricher = PerfumeEnricher(
@@ -436,6 +439,7 @@ class EnrichmentWorker(QThread):
                         "profile_id": job.profile_id,
                         "generation": job.generation,
                         "fetched_sources": set(outcome.fetched_sources),
+                        "cleared_sources": set(outcome.cleared_sources),
                         "manual_source": manual_source,
                         "initial_urls": dict(job.initial_urls),
                     }

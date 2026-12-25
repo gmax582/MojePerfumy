@@ -24,12 +24,17 @@ class DupeCandidate:
     reasons: list[str] = field(default_factory=list)
 
 
-def _best_per_100ml(p: Perfume) -> float | None:
+def best_per_100ml(p: Perfume) -> float | None:
+    """Zwraca najlepszą dostępną cenę za 100 ml (spójnie dla nagłówka i silnika porównań)."""
     _pr, _vol, per100, src = _resolve_offer_pricing_with_source(p)
     if src == "own" and per100 is not None and per100 > 0:
         return round(float(per100), 2)
     ph = p.metrics.perfumehub_best_per_100ml or p.metrics.perfumehub_price_per_100ml
     return round(float(ph), 2) if (ph is not None and ph > 0) else None
+
+
+def _best_per_100ml(p: Perfume) -> float | None:
+    return best_per_100ml(p)
 
 
 def _explicit_name_match(a: str, b: str) -> bool:

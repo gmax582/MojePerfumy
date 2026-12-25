@@ -145,6 +145,8 @@ class ScentAtlasDialog(QDialog):
         self._current_dossier: object | None = None
         self._palette = palette
         self._term_limit: int | None = 80
+        self._nav_history: list[tuple[str, str, int | None]] = []
+        self._in_history_nav = False
         self._build_ui()
         self._refresh_terms()
 
@@ -154,6 +156,10 @@ class ScentAtlasDialog(QDialog):
         root.setSpacing(10)
 
         top = QHBoxLayout()
+        self._btn_back = QPushButton("← Wróć")
+        self._btn_back.setEnabled(False)
+        self._btn_back.setToolTip("Wróć do poprzedniego pojęcia w Atlasie")
+        self._btn_back.clicked.connect(self._on_back_clicked)
         self._kind_combo = QComboBox()
         self._kind_combo.addItem("Wszystkie pojęcia", "")
         self._kind_combo.addItem("Nuty", "note")
@@ -165,6 +171,7 @@ class ScentAtlasDialog(QDialog):
         self._search_edit.setClearButtonEnabled(True)
         self._search_edit.setPlaceholderText("🔎 Szukaj nuty, materiału lub perfumiarza...")
         self._search_edit.textChanged.connect(self._on_filter_changed)
+        top.addWidget(self._btn_back)
         top.addWidget(self._kind_combo)
         top.addWidget(self._search_edit, 1)
         root.addLayout(top)
@@ -230,10 +237,40 @@ class ScentAtlasDialog(QDialog):
         self._term_limit = None
         self._refresh_terms()
 
+    def _on_back_clicked(self) -> None:
+        if not self._nav_history:
+            return
+        prev_kind, prev_q, prev_limit = self._nav_history.pop()
+        self._in_history_nav = True
+        try:
+            k_idx = self._kind_combo.findData(prev_kind)
+            self._kind_combo.blockSignals(True)
+            self._kind_combo.setCurrentIndex(k_idx if k_idx >= 0 else 0)
+            self._kind_combo.blockSignals(False)
+            self._term_limit = prev_limit
+            self._search_edit.blockSignals(True)
+            self._search_edit.setText(prev_q)
+            self._search_edit.blockSignals(False)
+            self._refresh_terms()
+        finally:
+            self._in_history_nav = False
+        self._btn_back.setEnabled(bool(self._nav_history))
+
     def _on_companion_clicked(self, label: str) -> None:
+        if not self._in_history_nav:
+            self._nav_history.append(
+                (str(self._kind_combo.currentData() or ""), self._search_edit.text(), self._term_limit)
+            )
+            self._nav_history = self._nav_history[-25:]
+            self._btn_back.setEnabled(True)
+        self._kind_combo.blockSignals(True)
         self._kind_combo.setCurrentIndex(0)
+        self._kind_combo.blockSignals(False)
         self._term_limit = None
+        self._search_edit.blockSignals(True)
         self._search_edit.setText(label)
+        self._search_edit.blockSignals(False)
+        self._refresh_terms()
         target_cf = label.casefold()
         for row in range(self._terms_list.count()):
             it = self._terms_list.item(row)
@@ -329,7 +366,11 @@ class ScentAtlasDialog(QDialog):
         if comps:
             lines.append("Najczęściej współwystępuje z: " + ", ".join(f"{c[0]} ({c[1]})" for c in comps))
         lines.append("")
-        lines.extend(f"- {p.display_title}" + (f" (Tier {p.tier})" if p.tier else "") for p in perfs)
+        lines.extend(
+            f"- {p.display_title} [{LIST_TYPE_LABELS.get(p.list_type, p.list_type)}]"
+            + (f" (Tier {p.tier})" if p.tier else "")
+            for p in perfs
+        )
         copy_text_with_button_feedback(
             self._btn_copy_md,
             "\n".join(lines),

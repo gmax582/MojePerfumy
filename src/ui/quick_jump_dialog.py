@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 _MAX_PERFUME_RESULTS = 100
 _DEFAULT_HINT = (
-    "↑↓ Nawigacja · Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔ Arena / 🛒 Koszyk · > = komendy · @mam / @wl / @sklep"
+    "↑↓ Nawigacja · Enter = Otwórz · Shift+Enter = 🧴 Noszenie · Alt+Enter = ⚔/🛒 · Ctrl+D = Zamienniki · Ctrl+C = Kopiuj · > = komendy · @mam/@wl/@sklep"
 )
 _FEATURED_CMD_KEYS = frozenset(
     {
@@ -361,6 +361,7 @@ class QuickJumpDialog(QDialog):
         elif scope_filter:
             overflow = _add_perfumes()
         elif not inc_tokens and not exc_tokens:
+            shown_recent_cmd_keys: set[str] = set()
             if self._recent_cmd_keys:
                 cmd_map = dict(matched_cmds)
                 for rck in self._recent_cmd_keys[:5]:
@@ -368,6 +369,7 @@ class QuickJumpDialog(QDialog):
                         it = QListWidgetItem(f"⏱ {cmd_map[rck]}")
                         it.setData(Qt.ItemDataRole.UserRole, ("cmd", rck))
                         self.list_widget.addItem(it)
+                        shown_recent_cmd_keys.add(rck)
             recent_only = [t for t in ranked_perfumes if t[0] == 0]
             shown_recent = recent_only[:8]
             shown_recent_ids = {t[3].id for t in shown_recent if t[3].id is not None}
@@ -376,8 +378,8 @@ class QuickJumpDialog(QDialog):
                     it = QListWidgetItem(label)
                     it.setData(Qt.ItemDataRole.UserRole, ("perfume", p))
                     self.list_widget.addItem(it)
-            featured = [(ck, lbl) for ck, lbl in matched_cmds if ck in _FEATURED_CMD_KEYS]
-            rest_cmds = [(ck, lbl) for ck, lbl in matched_cmds if ck not in _FEATURED_CMD_KEYS]
+            featured = [(ck, lbl) for ck, lbl in matched_cmds if ck in _FEATURED_CMD_KEYS and ck not in shown_recent_cmd_keys]
+            rest_cmds = [(ck, lbl) for ck, lbl in matched_cmds if ck not in _FEATURED_CMD_KEYS and ck not in shown_recent_cmd_keys]
             _add_cmds(featured)
             _add_cmds(rest_cmds)
             if shown_recent:

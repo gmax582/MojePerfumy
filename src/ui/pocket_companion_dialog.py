@@ -102,6 +102,10 @@ class PocketCompanionDialog(QDialog):
         scope_row.addWidget(self._scope_count_lbl)
         l1.addLayout(scope_row)
 
+        self._chk_include_private = QCheckBox("Dołącz prywatne notatki, oceny i Tier (odznacz do udostępnienia)")
+        self._chk_include_private.setChecked(True)
+        l1.addWidget(self._chk_include_private)
+
         export_row = QHBoxLayout()
         self._btn_export = QPushButton(self._export_btn_label)
         self._btn_export.setProperty("variant", "primary")
@@ -199,15 +203,20 @@ class PocketCompanionDialog(QDialog):
             self._export_status_lbl.setText("⚠ Brak pozycji w wybranym zakresie do eksportu.")
             return
         scope = str(self._scope_combo.currentData() or "all")
-        default_name = "moje_perfumy_kieszonkowy.html" if scope == "all" else f"moje_perfumy_{scope}.html"
+        fname = "moje_perfumy_kieszonkowy.html" if scope == "all" else f"moje_perfumy_{scope}.html"
+        last_dir = str(self._get_setting_cb("export_last_dir", "") or "") if self._get_setting_cb is not None else ""
+        default_name = str(Path(last_dir) / fname) if last_dir and Path(last_dir).is_dir() else fname
         path, _ = QFileDialog.getSaveFileName(self, "Zapisz kieszonkowy katalog HTML", default_name, "HTML (*.html)")
         if not path:
             return
         if not path.lower().endswith((".html", ".htm")):
             path = f"{path}.html"
+        if self._set_setting_cb is not None:
+            self._set_setting_cb("export_last_dir", str(Path(path).parent))
         title = f"MojePerfumy — {self._profile_name}" if self._profile_name else "MojePerfumy — Kieszonkowy Katalog"
+        incl_priv = self._chk_include_private.isChecked() if hasattr(self, "_chk_include_private") else True
         try:
-            saved = save_pocket_html(items, path, title=title)
+            saved = save_pocket_html(items, path, title=title, include_private_notes=incl_priv)
         except OSError as exc:
             self._export_status_lbl.setText(f"⚠ Nie udało się zapisać pliku HTML: {exc}")
             return
@@ -228,7 +237,7 @@ class PocketCompanionDialog(QDialog):
             self._perfumes = list(self._refresh_items_cb())
         self._companion.set_items_snapshot(self._perfumes)
         count = len(self._companion.snapshot_items())
-        self._status_lbl.setText(f"Status: aktywny · odświeżono dane ({count} pozycji z Kolekcji)")
+        self._status_lbl.setText(f"Status: aktywny · odświeżono dane ({count} pozycji)")
 
     def _on_toggle_server(self) -> None:
         if self._companion.is_running:
@@ -257,6 +266,6 @@ class PocketCompanionDialog(QDialog):
         self._btn_toggle_srv.setText("⏹ Zatrzymaj serwer" if running else "▶ Uruchom serwer")
         if running:
             count = len(self._companion.snapshot_items())
-            self._status_lbl.setText(f"Status: aktywny ({count} pozycji z Kolekcji) — otwórz adres powyżej w przeglądarce")
+            self._status_lbl.setText(f"Status: aktywny ({count} pozycji) — otwórz adres powyżej w przeglądarce")
         else:
             self._status_lbl.setText("Status: wyłączony")

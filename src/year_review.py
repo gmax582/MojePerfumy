@@ -109,6 +109,7 @@ def build_year_review(
 
     wear_counter: Counter[int] = Counter()
     accord_counter: Counter[str] = Counter()
+    accord_labels: dict[str, str] = {}
     active_days: set[date] = set()
     for n in notes:
         if n.entry_type != "start":
@@ -121,8 +122,13 @@ def build_year_review(
         p = by_id.get(int(n.perfume_id))
         if p is not None:
             for a in p.accords[:3]:
-                if a.name.strip():
-                    accord_counter[a.name.strip()] += 1
+                raw_a = a.name.strip()
+                if raw_a:
+                    from src.text_utils import normalize_key  # noqa: PLC0415
+
+                    ak = normalize_key(raw_a) or raw_a.casefold()
+                    accord_labels.setdefault(ak, raw_a)
+                    accord_counter[ak] += 1
 
     arena_cnt = sum(
         1
@@ -164,7 +170,7 @@ def build_year_review(
         arena_sessions_count=arena_cnt,
         new_additions_count=len(added),
         top_worn=top_worn,
-        top_accords=accord_counter.most_common(5),
+        top_accords=[(accord_labels.get(k, k), cnt) for k, cnt in accord_counter.most_common(5)],
         top_discovery=top_disc,
         spent_pln=round(spent, 2),
         recovered_pln=round(recovered, 2),

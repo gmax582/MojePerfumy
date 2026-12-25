@@ -743,6 +743,10 @@ class PerfumeDatabase(
         user_tags: list[str] | None = None,
         metrics: PerformanceMetrics | None = None,
         parfumo_url: str | None = None,
+        perfumehub_url: str | None = None,
+        enrichment_sources: list[str] | None = None,
+        enrichment_status: str | None = None,
+        enrichment_error: str | None = None,
         brand: str | None = None,
         release_year: str | None = None,
         gender: str | None = None,
@@ -804,6 +808,25 @@ class PerfumeDatabase(
                 if safe_url:
                     fields.append("parfumo_url = ?")
                     values.append(safe_url)
+        if perfumehub_url is not None:
+            raw_ph = perfumehub_url.strip()
+            if not raw_ph:
+                fields.append("perfumehub_url = ?")
+                values.append("")
+            else:
+                safe_ph = normalize_http_url(raw_ph)
+                if safe_ph:
+                    fields.append("perfumehub_url = ?")
+                    values.append(safe_ph)
+        if enrichment_sources is not None:
+            fields.append("enrichment_sources_json = ?")
+            values.append(json.dumps(enrichment_sources, ensure_ascii=False))
+        if enrichment_status is not None and enrichment_status in ("pending", "fetching", "done", "partial", "not_found", "error"):
+            fields.append("enrichment_status = ?")
+            values.append(enrichment_status)
+        if enrichment_error is not None:
+            fields.append("enrichment_error = ?")
+            values.append(enrichment_error)
         for col_name, raw_val in (
             ("brand", brand),
             ("release_year", release_year),

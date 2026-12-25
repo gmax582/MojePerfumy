@@ -114,13 +114,15 @@ def build_rotation_ics(
     morning_time: time = time(8, 0),
     duration_minutes: int = 30,
     arena_alarms: bool = False,
+    alarm_offsets_minutes: Sequence[int] | None = None,
+    weekdays_only: bool = False,
     skip_empty: bool = False,
     shuffle_order: bool = False,
     use_utc: bool = False,
     rng_seed: int | None = None,
     cal_name: str = "MojePerfumy — Rotacja",
 ) -> str:
-    """Tworzy harmonogram codziennej rotacji wybranych zapachów w formacie RFC 5545."""
+    """Tworzy harmonogram rotacji wybranych zapachów w formacie RFC 5545."""
     pool = [p for p in perfumes if not (skip_empty and p.remaining_pct == 0)]
     if not pool:
         return _wrap_vcalendar([], cal_name)
@@ -128,11 +130,19 @@ def build_rotation_ics(
         pool = list(pool)
         random.Random(rng_seed).shuffle(pool)
     start = start_date or datetime.now(tz=UTC).astimezone().date()
-    alarms = (180, 480) if arena_alarms else ()
+    if alarm_offsets_minutes is not None:
+        alarms = tuple(int(m) for m in alarm_offsets_minutes if int(m) > 0)
+    else:
+        alarms = (180, 480) if arena_alarms else ()
     events: list[list[str]] = []
-    for i in range(max(1, int(days))):
-        p = pool[i % len(pool)]
-        cur_date = start + timedelta(days=i)
+    cur_date = start
+    created_cnt = 0
+    target_days = max(1, int(days))
+    while created_cnt < target_days:
+        if weekdays_only and cur_date.weekday() >= 5:
+            cur_date += timedelta(days=1)
+            continue
+        p = pool[created_cnt % len(pool)]
         dt = datetime.combine(cur_date, morning_time)
         desc = f"Forma: {p.item_kind or '—'} | Poj.: {p.volume or '—'}"
         if p.accords:
@@ -149,6 +159,8 @@ def build_rotation_ics(
                 use_utc=use_utc,
             )
         )
+        created_cnt += 1
+        cur_date += timedelta(days=1)
     return _wrap_vcalendar(events, cal_name)
 
 
@@ -159,14 +171,19 @@ def build_wear_history_ics(
     weather_map: Mapping[int, object] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
+    entry_types: Sequence[str] = ("start",),
+    perfume_id_filter: int | None = None,
     use_utc: bool = False,
     cal_name: str = "MojePerfumy — Dziennik noszenia",
 ) -> str:
-    """Eksportuje przeszłe aplikacje (`start`) z Dziennika noszenia (opcjonalnie z pogodą) do pliku .ics."""
+    """Eksportuje przeszłe wpisy z Dziennika noszenia (opcjonalnie z pogodą) do pliku .ics."""
     events: list[list[str]] = []
     w_map = weather_map or {}
+    allowed_types = {str(t) for t in entry_types} if entry_types else {"start"}
     for n in notes:
-        if n.entry_type != "start":
+        if n.entry_type not in allowed_types:
+            continue
+        if perfume_id_filter is not None and int(n.perfume_id) != int(perfume_id_filter):
             continue
         dt = parse_note_timestamp(n.created_at)
         if dt is None:

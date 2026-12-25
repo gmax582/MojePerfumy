@@ -62,6 +62,7 @@ def recommend_gifts(
     liked_keywords: str = "",
     avoided_keywords: str = "",
     gender_pref: str = "",  # "" | "kobiety" | "mężczyźni" | "unisex"
+    strict_gender: bool = False,
     budget_pln: float | None = None,
     include_unpriced: bool = False,
     limit: int = 12,
@@ -105,6 +106,8 @@ def recommend_gifts(
                 sc += 15
                 reasons.append(f"Płeć: {p.gender}")
             elif cand_cat:
+                if strict_gender:
+                    continue
                 sc -= 20
 
         matched_likes = [lk for lk in liked if _term_in_haystack(lk, hay)]

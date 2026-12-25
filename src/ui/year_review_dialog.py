@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -71,9 +72,10 @@ class YearReviewDialog(QDialog):
         top = QHBoxLayout()
         hdr = QLabel("✨ Perfume Wrapped — Podsumowanie okresu")
         hdr.setProperty("sectionTitle", True)
+        cur_y = datetime.now(tz=UTC).astimezone().year
         self._year_spin = QSpinBox()
-        self._year_spin.setRange(2015, 2035)
-        self._year_spin.setValue(datetime.now(tz=UTC).astimezone().year)
+        self._year_spin.setRange(min(2015, cur_y - 10), max(2035, cur_y + 10))
+        self._year_spin.setValue(cur_y)
         self._year_spin.valueChanged.connect(self._refresh)
         self._q_combo = QComboBox()
         self._q_combo.addItem("Cały rok", ("year", None))
@@ -106,7 +108,8 @@ class YearReviewDialog(QDialog):
         self._card_theme_combo = QComboBox()
         self._card_theme_combo.addItem("PNG: Ciemny", "dark")
         self._card_theme_combo.addItem("PNG: Jasny", "light")
-        self._card_theme_combo.setCurrentIndex(0 if self._palette is DARK_PALETTE else 1)
+        is_dark = QColor(self._palette.bg).lightness() < 128
+        self._card_theme_combo.setCurrentIndex(0 if is_dark else 1)
         self._btn_copy = QPushButton("📋 Kopiuj Markdown")
         self._btn_copy.clicked.connect(self._on_copy)
         btn_copy_png = QPushButton("🖼️ Kopiuj kartę")

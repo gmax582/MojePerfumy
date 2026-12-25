@@ -530,6 +530,8 @@ def _signature_index_keys(tokens: tuple[str, ...]) -> set[str]:
     if len(joined) >= 6:
         keys.add(f"jp:{joined[:3]}")
         keys.add(f"js:{joined[-3:]}")
+    elif len(joined) >= 2:
+        keys.add(f"j:{joined}")
     return keys
 
 

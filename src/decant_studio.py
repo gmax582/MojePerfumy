@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -32,9 +34,13 @@ def compute_offer_availability(
     perfume: Perfume,
     reservations: Sequence[DecantReservation],
 ) -> OfferAvailability:
-    vol = parse_volume_ml(perfume.volume) or 0.0
-    pct = 100 if perfume.remaining_pct is None else max(0, min(100, int(perfume.remaining_pct)))
-    cur_ml = round(vol * (pct / 100.0), 1)
+    raw_vol = (perfume.volume or "").strip()
+    vol = parse_volume_ml(raw_vol) or 0.0
+    if "/" in raw_vol:
+        cur_ml = 0.0 if perfume.remaining_pct == 0 else round(vol, 1)
+    else:
+        pct = 100 if perfume.remaining_pct is None else max(0, min(100, int(perfume.remaining_pct)))
+        cur_ml = round(vol * (pct / 100.0), 1)
     reserved = round(
         sum(float(r.volume_ml) for r in reservations if r.offer_id == offer.id and r.status in ("reserved", "paid")),
         1,
@@ -64,15 +70,23 @@ def format_stragan_listing(
     if not active:
         return ""
     if fmt == "csv":
-        size_hdr = ";".join(f"{s} ml" for s in clean_sizes)
-        lines = [f"Nazwa;Stawka za ml (PLN);Dostepne ml;{size_hdr}"]
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=";", lineterminator="\n")
+        writer.writerow(["Nazwa", "Stawka za ml (PLN)", "Dostepne ml", *(f"{s} ml" for s in clean_sizes)])
         for it in active:
-            size_vals = ";".join(f"{it.offer.price_per_ml * s:.2f}" for s in clean_sizes)
-            lines.append(f"{it.perfume.display_title};{it.offer.price_per_ml:.2f};{it.available_ml:g};{size_vals}")
-        return "\n".join(lines)
+            safe_name = it.perfume.display_title
+            if safe_name and safe_name[0] in ("=", "+", "-", "@", "\t", "\r"):
+                safe_name = f"'{safe_name}"
+            size_vals = [f"{it.offer.price_per_ml * s:.2f}" if it.available_ml >= s else "—" for s in clean_sizes]
+            writer.writerow([safe_name, f"{it.offer.price_per_ml:.2f}", f"{it.available_ml:g}", *size_vals])
+        return buf.getvalue().rstrip("\n")
+
+    def _fmt_pln_short(amount: float) -> str:
+        rounded = round(amount, 2)
+        return f"{rounded:.0f}" if abs(rounded - round(rounded)) < 0.005 else f"{rounded:.2f}"
 
     def _prices_hint(price_per_ml: float, avail_ml: float) -> str:
-        parts = [f"{s}ml: {price_per_ml * s:.0f} zł" for s in clean_sizes if avail_ml >= s]
+        parts = [f"{s}ml: {_fmt_pln_short(price_per_ml * s)} zł" for s in clean_sizes if avail_ml >= s]
         return f" [{', '.join(parts)}]" if parts else ""
 
     if fmt == "bbcode":
@@ -109,7 +123,9 @@ def render_decant_pricelist_card(
     palette: ThemePalette = DARK_PALETTE,
 ) -> QImage:
     """Renderuje graficzny cennik rozlewek PNG (QPainter)."""
-    rows = [it for it in items if it.offer.active and it.available_ml > 0][:24]
+    all_rows = [it for it in items if it.offer.active and it.available_ml > 0]
+    rows = all_rows[:24]
+    hidden_count = max(0, len(all_rows) - len(rows))
     w, hdr_h, row_h, ftr_h = 840, 100, 44, 42
     h = hdr_h + max(1, len(rows)) * row_h + ftr_h
     img = QImage(w, h, QImage.Format.Format_ARGB32)
@@ -122,10 +138,21 @@ def render_decant_pricelist_card(
 
         p.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
         p.setPen(QColor(palette.accent))
-        p.drawText(QRect(28, 22, w - 56, 36), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+        t_txt = p.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, w - 56)
+        p.drawText(QRect(28, 22, w - 56, 36), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, t_txt)
         p.setFont(QFont("Segoe UI", 11))
         p.setPen(QColor(palette.text_muted))
-        p.drawText(QRect(28, 58, w - 56, 26), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, subtitle)
+        s_txt = p.fontMetrics().elidedText(subtitle, Qt.TextElideMode.ElideRight, w - 56)
+        p.drawText(QRect(28, 58, w - 56, 26), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, s_txt)
+
+        if not rows:
+            p.setFont(QFont("Segoe UI", 11))
+            p.setPen(QColor(palette.text_muted))
+            p.drawText(
+                QRect(28, hdr_h, w - 56, row_h),
+                Qt.AlignmentFlag.AlignCenter,
+                "Brak aktywnych ofert z dostępnym płynem.",
+            )
 
         y = hdr_h
         for i, it in enumerate(rows):
@@ -148,6 +175,14 @@ def render_decant_pricelist_card(
                 f"zost.: {it.available_ml:g} ml",
             )
             y += row_h
+        if hidden_count > 0:
+            p.setFont(QFont("Segoe UI", 10))
+            p.setPen(QColor(palette.text_muted))
+            p.drawText(
+                QRect(28, h - ftr_h + 6, w - 56, 26),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"… i {hidden_count} kolejnych ofert",
+            )
     finally:
         p.end()
     return img

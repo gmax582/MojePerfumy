@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from src.models import Perfume
-from src.text_utils import normalize_key
+from src.text_utils import canonicalize_scent_token
 
 
 def build_accord_vector(
@@ -16,29 +16,35 @@ def build_accord_vector(
     min_pct: float = 0.0,
     scale_100: bool = False,
 ) -> dict[str, float]:
-    """Buduje znormalizowany (bez diakrytyków) wektor akordów perfuma."""
-    accords = perfume.accords[:max_accords] if max_accords is not None else perfume.accords
+    """Buduje znormalizowany (kanoniczny PL↔EN) wektor akordów perfuma posortowany malejąco wg wagi."""
+    ordered = sorted(
+        perfume.accords,
+        key=lambda a: (
+            -(float(a.percentage) if (a.percentage is not None and math.isfinite(float(a.percentage))) else default_pct),
+        ),
+    )
+    accords = ordered[:max_accords] if max_accords is not None else ordered
     vec: dict[str, float] = {}
     for acc in accords:
-        key = normalize_key(acc.name)
+        key = canonicalize_scent_token(acc.name)
         if not key:
             continue
         raw_val = float(acc.percentage) if acc.percentage is not None else default_pct
-        if not math.isfinite(raw_val) or (raw_val <= 0.0 and default_pct > 0.0):
+        if not math.isfinite(raw_val) or raw_val < 0.0:
             raw_val = default_pct
         val = max(min_pct, raw_val)
         if scale_100:
             val /= 100.0
-        if val > vec.get(key, 0.0):
+        if val > vec.get(key, -1.0):
             vec[key] = val
     return vec
 
 
 def build_note_set(perfume: Perfume) -> set[str]:
-    """Zwraca zbiór znormalizowanych (bez diakrytyków) nazw nut zapachowych perfuma."""
+    """Zwraca zbiór kanonicznych (PL↔EN) nazw nut zapachowych perfuma."""
     out: set[str] = set()
     for note in perfume.notes.all_notes():
-        key = normalize_key(note)
+        key = canonicalize_scent_token(note)
         if key:
             out.add(key)
     return out

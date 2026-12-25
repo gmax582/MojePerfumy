@@ -50,6 +50,7 @@ class NoseTrainerDialog(QDialog):
         self._streak = 0
         self._recent_titles: list[str] = []
         self._current_q: QuizQuestion | None = None
+        self._last_quiz_perfume_id: int | None = None
         self._option_buttons: list[QPushButton] = []
         self._current_card: BlindGuessCard | None = None
         self._revealed_clues = 0
@@ -80,6 +81,23 @@ class NoseTrainerDialog(QDialog):
         streak_txt = f" · 🔥 {self._streak}" if self._streak >= 2 else ""
         return f"Wynik łączny: {self._hits} / {self._total}{pct}{streak_txt}"
 
+    def _cat_stats_text(self) -> str:
+        labels = (
+            ("note", "Nuty"),
+            ("accord", "Akordy"),
+            ("perfumer", "Perfumiarze"),
+            ("year", "Rok"),
+            ("blind", "Blotter"),
+        )
+        parts = []
+        for k, lbl in labels:
+            bucket = self._cat_stats.get(k)
+            if bucket and bucket[1] > 0:
+                parts.append(f"{lbl}: {bucket[0]}/{bucket[1]}")
+            else:
+                parts.append(f"{lbl}: —")
+        return "Skuteczność wg kategorii: " + " · ".join(parts)
+
     def _save_stats(self) -> None:
         if self._set_setting is not None:
             self._set_setting(
@@ -87,6 +105,8 @@ class NoseTrainerDialog(QDialog):
                 json.dumps({"hits": self._hits, "total": self._total, "cats": self._cat_stats}),
             )
         self._score_lbl.setText(self._score_summary_text())
+        if hasattr(self, "_cat_stats_lbl"):
+            self._cat_stats_lbl.setText(self._cat_stats_text())
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -105,6 +125,10 @@ class NoseTrainerDialog(QDialog):
         top.addWidget(self._score_lbl)
         top.addWidget(btn_reset)
         root.addLayout(top)
+
+        self._cat_stats_lbl = set_plain_text_format(QLabel(self._cat_stats_text()))
+        self._cat_stats_lbl.setProperty("muted", True)
+        root.addWidget(self._cat_stats_lbl)
 
         self._tabs = QTabWidget()
 
@@ -133,11 +157,18 @@ class NoseTrainerDialog(QDialog):
         self._feedback_lbl.setWordWrap(True)
         ql.addWidget(self._feedback_lbl)
         ql.addStretch()
+        q_btns = QHBoxLayout()
+        self._btn_quiz_jump = QPushButton("👁 Pokaż zapach")
+        self._btn_quiz_jump.setAutoDefault(False)
+        self._btn_quiz_jump.clicked.connect(self._jump_quiz_perfume)
+        self._btn_quiz_jump.hide()
         btn_next = QPushButton("➡ Następne pytanie (Enter)")
         btn_next.setProperty("variant", "primary")
         btn_next.setAutoDefault(False)
         btn_next.clicked.connect(self._next_question)
-        ql.addWidget(btn_next)
+        q_btns.addWidget(self._btn_quiz_jump)
+        q_btns.addWidget(btn_next, 1)
+        ql.addLayout(q_btns)
         self._tabs.addTab(t_quiz, "❓ Quiz kolekcji")
 
         # Tab 2: Zgadnij z blottera
@@ -188,6 +219,8 @@ class NoseTrainerDialog(QDialog):
             sc.activated.connect(lambda i=num - 1: self._on_number_shortcut(i))
         sc_enter = QShortcut(QKeySequence("Return"), self)
         sc_enter.activated.connect(self._on_enter_shortcut)
+        sc_num_enter = QShortcut(QKeySequence("Enter"), self)
+        sc_num_enter.activated.connect(self._on_enter_shortcut)
         sc_space = QShortcut(QKeySequence("Space"), self)
         sc_space.activated.connect(self._on_space_shortcut)
         btns = QHBoxLayout()
@@ -220,6 +253,11 @@ class NoseTrainerDialog(QDialog):
     def _on_number_shortcut(self, idx: int) -> None:
         if self._tabs.currentIndex() == 0 and self._current_q is not None and 0 <= idx < len(self._current_q.options):
             self._answer(idx)
+        elif self._tabs.currentIndex() == 1 and self._answer_revealed and not self._blind_graded:
+            if idx == 0:
+                self._grade_blind(True)
+            elif idx == 1:
+                self._grade_blind(False)
 
     def _on_space_shortcut(self) -> None:
         if self._tabs.currentIndex() == 1 and self._current_card is not None and not self._answer_revealed:
@@ -227,15 +265,26 @@ class NoseTrainerDialog(QDialog):
 
     def _on_enter_shortcut(self) -> None:
         if self._tabs.currentIndex() == 0:
+            if self._current_q is not None:
+                self._feedback_lbl.setText("Wybierz odpowiedź (1–4), zanim przejdziesz dalej.")
+                return
             self._next_question()
         elif not self._answer_revealed and self._current_card is not None:
             self._reveal_answer()
         else:
             self._next_blind_card()
 
+    def _jump_quiz_perfume(self) -> None:
+        if self._on_jump_perfume is not None and self._last_quiz_perfume_id is not None:
+            self._on_jump_perfume(int(self._last_quiz_perfume_id))
+            self.accept()
+
     def _next_question(self) -> None:
         clear_layout_widgets(self._opts_box)
         self._option_buttons = []
+        self._last_quiz_perfume_id = None
+        if hasattr(self, "_btn_quiz_jump"):
+            self._btn_quiz_jump.hide()
         self._feedback_lbl.clear()
         self._feedback_lbl.setStyleSheet("")
         cat = str(self._cat_combo.currentData() or "") if hasattr(self, "_cat_combo") else ""
@@ -286,6 +335,9 @@ class NoseTrainerDialog(QDialog):
             self._feedback_lbl.setStyleSheet(f"color: {pal.danger}; font-weight: 600;")
             self._feedback_lbl.setText(f"✕ Nie tym razem. {q.explanation}")
         self._save_stats()
+        self._last_quiz_perfume_id = q.perfume_id
+        if hasattr(self, "_btn_quiz_jump") and self._on_jump_perfume is not None and self._last_quiz_perfume_id is not None:
+            self._btn_quiz_jump.show()
         self._current_q = None
 
     def _grade_blind(self, hit: bool) -> None:

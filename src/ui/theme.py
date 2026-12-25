@@ -180,7 +180,7 @@ def build_stylesheet(palette: ThemePalette) -> str:
     }}
     QPushButton[nav="true"][active="true"] {{
         background-color: {p.surface_alt};
-        color: {p.accent};
+        color: {p.accent_hover if p.name == "light" else p.accent};
         border-left: 3px solid {p.accent};
     }}
 
@@ -259,8 +259,8 @@ def build_stylesheet(palette: ThemePalette) -> str:
         border-radius: 5px;
     }}
     QMenu::item:selected {{
-        background-color: {p.surface_hover};
-        color: {p.accent};
+        background-color: {p.card_selected if p.name == "light" else p.surface_hover};
+        color: {p.accent_hover if p.name == "light" else p.accent};
     }}
     QMenu::separator {{
         height: 1px;

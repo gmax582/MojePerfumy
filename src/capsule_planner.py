@@ -24,9 +24,12 @@ class CapsulePick:
 
 
 def _available_ml(p: Perfume) -> float | None:
-    vol = parse_volume_ml(p.volume)
+    raw_vol = (p.volume or "").strip()
+    vol = parse_volume_ml(raw_vol)
     if vol is None or vol <= 0:
         return None
+    if "/" in raw_vol:
+        return round(float(vol), 1)
     pct = 100 if p.remaining_pct is None else max(0, min(100, int(p.remaining_pct)))
     return round(vol * (pct / 100.0), 1)
 
@@ -50,6 +53,7 @@ def generate_capsule_plan(
         return []
     target_n = max(1, min(len(pool), int(count)))
     min_needed_ml = max(0.5, float(days) * _ML_PER_DAY_ESTIMATE) if kind == "travel" else 0.0
+    per_pick_min_ml = max(0.5, min_needed_ml / target_n) if kind == "travel" else 0.0
     stats_map = arena_stats_by_id or {}
     worn_map = last_worn_at or {}
 
@@ -93,7 +97,7 @@ def generate_capsule_plan(
             if kind == "travel":
                 if exclude_unknown_volume and av is None:
                     continue
-                if av is not None and av < min_needed_ml:
+                if av is not None and av < per_pick_min_ml:
                     continue
             if max_total_ml is not None and max_total_ml > 0:
                 if exclude_unknown_volume and av is None:

@@ -36,7 +36,16 @@ def estimate_perfume_value_pln(p: Perfume, *, include_remaining_pct: bool = True
     """Szacuje wartość flakonu/odlewki z bezpiecznym skalowaniem ceny PerfumeHub i uwzględnieniem zużycia."""
     own_price = parse_price_pln(p.price)
     own_vol = parse_volume_ml(p.volume)
-    is_decant = p.item_kind in ("Odlewka", "Próbka", "Miniatura")
+    is_decant = (p.item_kind or "").strip().casefold() in (
+        "odlewka",
+        "próbka",
+        "probka",
+        "miniatura",
+        "dekant",
+        "decant",
+        "fiolka",
+        "sample",
+    )
     if own_price is not None and own_price > 0:
         base_pln: float | None = own_price
     else:

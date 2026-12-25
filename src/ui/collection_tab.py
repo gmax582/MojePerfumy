@@ -212,7 +212,9 @@ class CollectionTab(QWidget):
         self._sort_combo.currentIndexChanged.connect(self._on_sort_selected)
 
         self.btn_undo_sort = QPushButton("↩ Cofnij sortowanie")
-        self.btn_undo_sort.setToolTip("Przywraca kolejność rankingu sprzed ostatniego auto-sortowania [Ctrl+Z]")
+        self.btn_undo_sort.setToolTip(
+            "Przywraca kolejność rankingu sprzed ostatniego auto-sortowania (Ctrl+Z bezpośrednio po sortowaniu)"
+        )
         self.btn_undo_sort.clicked.connect(self.undoSortRequested.emit)
         self.btn_undo_sort.hide()
 
@@ -416,7 +418,13 @@ class CollectionTab(QWidget):
         kinds = [k for k in ITEM_KINDS if k] + [p.item_kind for p in self._all_owned if p.item_kind]
         reset_kind = sync_dynamic_combo_items(self.kind_filter, kinds, all_label="Forma: wszystkie")
         all_tags = [t for p in self._all_owned for t in (p.user_tags or [])]
-        reset_tag = sync_dynamic_combo_items(self.tag_filter, all_tags, all_label="Tag: wszystkie", item_prefix="🏷 ")
+        reset_tag = sync_dynamic_combo_items(
+            self.tag_filter,
+            all_tags,
+            all_label="Tag: wszystkie",
+            item_prefix="🏷 ",
+            sort_values=True,
+        )
         return reset_kind or reset_tag
 
     def load_collection(
@@ -778,7 +786,13 @@ class CollectionTab(QWidget):
             btn = QPushButton(f"🔖 {escape_qt_mnemonic(name)}")
             btn.setProperty("variant", "chip")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            sort_tip = f" · sortowanie: {view['sort_key']}" if view.get("sort_key") else ""
+            raw_sk = str(view.get("sort_key") or "")
+            sort_label = raw_sk
+            if raw_sk:
+                s_idx = self._sort_combo.findData(raw_sk)
+                if s_idx >= 0:
+                    sort_label = self._sort_combo.itemText(s_idx)
+            sort_tip = f" · sortowanie: {sort_label}" if raw_sk else ""
             btn.setToolTip(f"Kliknij, aby zastosować zapisany widok{sort_tip} (PPM: edycja / nadpisanie / usunięcie)")
             btn.clicked.connect(lambda _=False, v=view: self._apply_preset_dict(v))
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -845,15 +859,33 @@ class CollectionTab(QWidget):
                 icon=QMessageBox.Icon.Information,
             )
             return
-        name, ok = QInputDialog.getText(self, "Zapisz widok filtrów", "Nazwa szybkiego widoku (np. Biuro wiosna):")
+        name, ok = QInputDialog.getText(
+            self,
+            "Zapisz widok filtrów",
+            "Nazwa szybkiego widoku (maks. 28 zn., np. Biuro wiosna):",
+        )
         clean_name = name.strip()[:28]
         if not ok or not clean_name:
             return
-        if any(v.get("name") == clean_name for v in self._saved_views):
+        clean_cf = clean_name.casefold()
+        existing_dup = next((v for v in self._saved_views if str(v.get("name") or "").casefold() == clean_cf), None)
+        if existing_dup is not None:
             reply = show_plain_message(
                 self,
                 "Nadpisać istniejący widok?",
-                f"Widok „{clean_name}” już istnieje. Zastąpić go bieżącymi filtrami?",
+                f"Widok „{existing_dup.get('name')}” już istnieje. Zastąpić go bieżącymi filtrami?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        elif len(self._saved_views) >= 16:
+            oldest_name = str(self._saved_views[0].get("name") or "najstarszy")
+            reply = show_plain_message(
+                self,
+                "Limit 16 zapisanych widoków",
+                f"Osiągnięto limit 16 widoków. Zapisanie „{clean_name}” usunie najstarszy widok „{oldest_name}”.\nKontynuować?",
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 default_button=QMessageBox.StandardButton.No,
@@ -861,7 +893,7 @@ class CollectionTab(QWidget):
             if reply != QMessageBox.StandardButton.Yes:
                 return
         cfg["name"] = clean_name
-        self._saved_views = [v for v in self._saved_views if v.get("name") != clean_name]
+        self._saved_views = [v for v in self._saved_views if str(v.get("name") or "").casefold() != clean_cf]
         self._saved_views.append(cfg)
         self._saved_views = self._saved_views[-16:]
         self._rebuild_smart_chips()
@@ -875,11 +907,17 @@ class CollectionTab(QWidget):
         if not (0 <= index < len(self._saved_views)):
             return
         old_name = str(self._saved_views[index].get("name") or "")
-        new_name, ok = QInputDialog.getText(self, "Zmień nazwę widoku", "Nowa nazwa widoku:", text=old_name)
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Zmień nazwę widoku",
+            "Nowa nazwa widoku (maks. 28 zn.):",
+            text=old_name,
+        )
         clean_name = new_name.strip()[:28]
         if not ok or not clean_name or clean_name == old_name:
             return
-        if any(i != index and v.get("name") == clean_name for i, v in enumerate(self._saved_views)):
+        clean_cf = clean_name.casefold()
+        if any(i != index and str(v.get("name") or "").casefold() == clean_cf for i, v in enumerate(self._saved_views)):
             reply = show_plain_message(
                 self,
                 "Nadpisać istniejący widok?",
@@ -890,7 +928,9 @@ class CollectionTab(QWidget):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        self._saved_views = [v for i, v in enumerate(self._saved_views) if i == index or v.get("name") != clean_name]
+        self._saved_views = [
+            v for i, v in enumerate(self._saved_views) if i == index or str(v.get("name") or "").casefold() != clean_cf
+        ]
         for v in self._saved_views:
             if v.get("name") == old_name:
                 v["name"] = clean_name

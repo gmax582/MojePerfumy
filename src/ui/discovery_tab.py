@@ -414,6 +414,7 @@ class DiscoveryTab(QWidget):
         self._exclude_shop_cb = QCheckBox("Pomiń też ze Sklepów")
         self._exclude_shop_cb.setChecked(False)
         self._exclude_shop_cb.setToolTip("Pomija również zapachy obecne już na listach zapisanych sklepów")
+        self._exclude_existing_cb.toggled.connect(self._exclude_shop_cb.setEnabled)
         row4.addWidget(self._exclude_shop_cb)
 
         self._auto_download_covers_cb = QCheckBox("Pobierz okładki po dodaniu")
@@ -637,6 +638,7 @@ class DiscoveryTab(QWidget):
         self._max_price_100ml_spin.valueChanged.connect(self._schedule_save_criteria)
         self._max_price_spin.valueChanged.connect(self._schedule_save_criteria)
         self._exclude_existing_cb.toggled.connect(self._schedule_save_criteria)
+        self._exclude_shop_cb.toggled.connect(self._schedule_save_criteria)
         self._auto_download_covers_cb.toggled.connect(self._schedule_save_criteria)
         self._max_results_spin.valueChanged.connect(self._schedule_save_criteria)
         self._max_checked_spin.valueChanged.connect(self._schedule_save_criteria)
@@ -663,6 +665,7 @@ class DiscoveryTab(QWidget):
             "max_decant_price": float(self._max_price_spin.value()),
             "accords": self._accords_edit.text().strip(),
             "exclude_existing": bool(self._exclude_existing_cb.isChecked()),
+            "exclude_shop": bool(self._exclude_shop_cb.isChecked()),
             "auto_download_covers": bool(self._auto_download_covers_cb.isChecked()),
             "max_results": int(self._max_results_spin.value()),
             "max_checked": int(self._max_checked_spin.value()),
@@ -725,6 +728,9 @@ class DiscoveryTab(QWidget):
                 self._accords_edit.setText(data["accords"])
             if isinstance(data.get("exclude_existing"), bool):
                 self._exclude_existing_cb.setChecked(data["exclude_existing"])
+            if isinstance(data.get("exclude_shop"), bool):
+                self._exclude_shop_cb.setChecked(data["exclude_shop"])
+            self._exclude_shop_cb.setEnabled(self._exclude_existing_cb.isChecked())
             if isinstance(data.get("auto_download_covers"), bool):
                 self._auto_download_covers_cb.setChecked(data["auto_download_covers"])
             if isinstance(data.get("max_results"), (int, float)):
@@ -968,6 +974,7 @@ class DiscoveryTab(QWidget):
         self._max_price_100ml_spin.setEnabled((not running) and self._require_bottle_cb.isChecked())
         self._accords_edit.setEnabled(not running)
         self._exclude_existing_cb.setEnabled(not running)
+        self._exclude_shop_cb.setEnabled((not running) and self._exclude_existing_cb.isChecked())
         self._auto_download_covers_cb.setEnabled(not running)
         self._max_results_spin.setEnabled(not running)
         self._max_checked_spin.setEnabled(not running)
@@ -1126,6 +1133,12 @@ class DiscoveryTab(QWidget):
             self._table.setItem(row, col, item)
 
         self._style_row(row, rating_val)
+        if hasattr(self, "_results_search_edit") and self._results_search_edit.text().strip():
+            inc, exc = parse_search_query(self._results_search_edit.text().strip())
+            if inc or exc:
+                hay = normalize_search_text(f"{name_txt} {result.gender_label} {accords_txt}")
+                hide = any(tok not in hay for tok in inc) or any(tok in hay for tok in exc)
+                self._table.setRowHidden(row, hide)
         if was_sorting and not streaming:
             self._table.setSortingEnabled(True)
         if not streaming:
@@ -1138,11 +1151,31 @@ class DiscoveryTab(QWidget):
 
     def _refresh_row_colors(self) -> None:
         for row in range(self._table.rowCount()):
+            it_name = self._table.item(row, 0)
+            if it_name is not None:
+                nt = it_name.text()
+                if nt.startswith("[Masz] "):
+                    it_name.setForeground(QColor(self._palette.text_muted))
+                elif nt.startswith("[Życzenia] "):
+                    it_name.setForeground(QColor(self._palette.warning))
+                elif nt.startswith("[Sklep] "):
+                    it_name.setForeground(QColor(self._palette.accent))
+                else:
+                    it_name.setForeground(QColor(self._palette.text))
             it_rating = self._table.item(row, 1)
             if it_rating is not None:
                 val = it_rating.data(Qt.ItemDataRole.UserRole)
                 if isinstance(val, (int, float)) and val >= 4.25:
                     it_rating.setForeground(QColor(self._palette.success))
+                else:
+                    it_rating.setForeground(QColor(self._palette.text))
+            it_dna = self._table.item(row, 2)
+            if it_dna is not None:
+                dval = it_dna.data(Qt.ItemDataRole.UserRole)
+                if isinstance(dval, (int, float)) and dval >= 70:
+                    it_dna.setForeground(QColor(self._palette.success))
+                else:
+                    it_dna.setForeground(QColor(self._palette.text))
 
     def _selected_results(self) -> list[DiscoveryResult]:
         rows = sorted({idx.row() for idx in self._table.selectionModel().selectedRows()})

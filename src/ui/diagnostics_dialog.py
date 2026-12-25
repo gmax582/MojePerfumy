@@ -2,30 +2,39 @@
 
 from __future__ import annotations
 
+import platform
 import re
+import sqlite3
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import PySide6
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+from src import __version__
 from src.db_backup_mixin import cleanup_orphan_images_from_file, vacuum_database_file
 from src.logging_config import get_log_file_path
 from src.models import UserProfile
 from src.text_utils import pl_plural
 from src.ui.async_tasks import run_in_thread_pool
-from src.ui.widgets import set_plain_text_format
+from src.ui.widgets import set_plain_text_format, show_plain_message
 
 if TYPE_CHECKING:
     from src.database import PerfumeDatabase
@@ -41,8 +50,15 @@ def _fmt_size(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
-def read_log_tail(log_path: Path, *, max_lines: int = 150, max_bytes: int = 65_536) -> str:
-    """Czyta wyłącznie końcówkę pliku logu (bez ładowania całego pliku do pamięci RAM)."""
+def read_log_tail(
+    log_path: Path,
+    *,
+    max_lines: int = 150,
+    max_bytes: int = 524_288,
+    min_level: str = "",
+    query: str = "",
+) -> str:
+    """Czyta końcówkę logu, filtrując poziom/frazę PRZED przycięciem do ``max_lines``."""
     if not log_path.is_file():
         return "Brak wpisów w logu — aplikacja nie odnotowała jeszcze ostrzeżeń ani błędów."
     try:
@@ -53,8 +69,32 @@ def read_log_tail(log_path: Path, *, max_lines: int = 150, max_bytes: int = 65_5
             raw = fh.read()
         lines = raw.decode("utf-8", errors="replace").splitlines()
         if size > max_bytes and lines:
-            lines = lines[1:]  # odrzuć potencjalnie uciętą pierwszą linię po seek
-        return "\n".join(lines[-max_lines:]) or "(plik logu jest pusty)"
+            lines = lines[1:]
+        want_levels: set[str] | None = None
+        if min_level == "WARNING":
+            want_levels = {"WARNING", "ERROR", "CRITICAL"}
+        elif min_level == "ERROR":
+            want_levels = {"ERROR", "CRITICAL"}
+        if want_levels is not None:
+            kept: list[str] = []
+            keep_cur = False
+            for ln in lines:
+                m_hdr = _LOG_HDR_RE.match(ln)
+                if m_hdr is not None:
+                    keep_cur = m_hdr.group(1) in want_levels
+                elif not kept and any(f"[{lv}]" in ln for lv in want_levels):
+                    keep_cur = True
+                if keep_cur:
+                    kept.append(ln)
+            lines = kept
+        q_cf = (query or "").strip().casefold()
+        if q_cf:
+            lines = [ln for ln in lines if q_cf in ln.casefold()]
+        if not lines:
+            if want_levels is not None or q_cf:
+                return "(brak dopasowanych wpisów w przejrzanej końcówce logu)"
+            return "(plik logu jest pusty)"
+        return "\n".join(lines[-max_lines:])
     except OSError as exc:
         return f"Nie udało się odczytać pliku logu: {exc}"
 
@@ -132,15 +172,36 @@ class DiagnosticsDialog(QDialog):
         log_bar = QHBoxLayout()
         self._chk_warn_only = QCheckBox("Tylko ostrzeżenia i błędy (WARNING / ERROR)")
         self._chk_warn_only.toggled.connect(self._reload_log_view)
+        self._level_combo = QComboBox()
+        self._level_combo.addItem("Poziom: wszystkie", "")
+        self._level_combo.addItem("WARNING+", "WARNING")
+        self._level_combo.addItem("ERROR+", "ERROR")
+        self._level_combo.currentIndexChanged.connect(self._on_level_combo_changed)
+        self._tail_combo = QComboBox()
+        for n in (150, 500, 2000):
+            self._tail_combo.addItem(f"Ostatnie {n}", n)
+        self._tail_combo.currentIndexChanged.connect(self._reload_log_view)
+        self._log_search = QLineEdit()
+        self._log_search.setClearButtonEnabled(True)
+        self._log_search.setMaximumWidth(200)
+        self._log_search.setPlaceholderText("🔎 Filtruj log...")
+        self._log_search.textChanged.connect(self._reload_log_view)
         btn_refresh_log = QPushButton("🔄 Odśwież log")
         btn_refresh_log.setAutoDefault(False)
         btn_refresh_log.clicked.connect(self._refresh_all)
+        btn_save_log = QPushButton("💾 Zapisz log...")
+        btn_save_log.setAutoDefault(False)
+        btn_save_log.clicked.connect(self._on_save_log_file)
         self._btn_copy_diag = QPushButton("📋 Kopiuj raport")
         self._btn_copy_diag.setAutoDefault(False)
         self._btn_copy_diag.clicked.connect(self._copy_diagnostic_report)
         log_bar.addWidget(self._chk_warn_only)
+        log_bar.addWidget(self._level_combo)
+        log_bar.addWidget(self._tail_combo)
+        log_bar.addWidget(self._log_search)
         log_bar.addStretch()
         log_bar.addWidget(btn_refresh_log)
+        log_bar.addWidget(btn_save_log)
         log_bar.addWidget(self._btn_copy_diag)
         vl.addLayout(log_bar)
 
@@ -165,6 +226,15 @@ class DiagnosticsDialog(QDialog):
             lambda: log_path.parent.is_dir() and QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path.parent)))
         )
         btns.addWidget(btn_folder)
+        if self._db is not None and str(self._db.db_path) != ":memory:" and self._db.db_path.parent != log_path.parent:
+            btn_db_folder = QPushButton("📂 Folder bazy")
+            btn_db_folder.setAutoDefault(False)
+            btn_db_folder.clicked.connect(
+                lambda: self._db is not None
+                and self._db.db_path.parent.is_dir()
+                and QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._db.db_path.parent)))
+            )
+            btns.addWidget(btn_db_folder)
 
         if self._reset_circuit_cb is not None:
             self._btn_reset_cb = QPushButton("🔓 Resetuj blokady sieci")
@@ -220,30 +290,55 @@ class DiagnosticsDialog(QDialog):
         self._refresh_storage_label(self._maintenance_note if self._maintenance_busy else "")
         self._refresh_circuit_label()
 
+    def _on_level_combo_changed(self) -> None:
+        lvl = str(self._level_combo.currentData() or "")
+        self._chk_warn_only.blockSignals(True)
+        self._chk_warn_only.setChecked(lvl in ("WARNING", "ERROR"))
+        self._chk_warn_only.blockSignals(False)
+        self._reload_log_view()
+
     def _reload_log_view(self) -> None:
-        raw = read_log_tail(self._log_path)
-        if self._chk_warn_only.isChecked():
-            kept: list[str] = []
-            keep_current = False
-            for ln in raw.splitlines():
-                m_hdr = _LOG_HDR_RE.match(ln)
-                if m_hdr is not None:
-                    keep_current = m_hdr.group(1) in ("WARNING", "ERROR", "CRITICAL")
-                elif not kept and any(lvl in ln for lvl in ("[WARNING]", "[ERROR]", "[CRITICAL]")):
-                    keep_current = True
-                if keep_current:
-                    kept.append(ln)
-            self._viewer.setPlainText("\n".join(kept) or "(brak ostrzeżeń i błędów w końcówce logu)")
-        else:
-            self._viewer.setPlainText(raw)
+        lvl = str(self._level_combo.currentData() or "") if hasattr(self, "_level_combo") else ""
+        if self._chk_warn_only.isChecked() and not lvl:
+            lvl = "WARNING"
+        max_lines = int(self._tail_combo.currentData() or 150) if hasattr(self, "_tail_combo") else 150
+        query = self._log_search.text() if hasattr(self, "_log_search") else ""
+        raw = read_log_tail(self._log_path, max_lines=max_lines, min_level=lvl, query=query)
+        self._viewer.setPlainText(raw)
         sb = self._viewer.verticalScrollBar()
         if sb is not None:
             sb.setValue(sb.maximum())
 
+    def _on_save_log_file(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Zapisz widok logu", "moje_perfumy_log.txt", "Pliki tekstowe (*.txt *.log)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(self._viewer.toPlainText(), encoding="utf-8")
+            self._refresh_storage_label(f"✓ zapisano log: {Path(path).name}")
+        except OSError as exc:
+            self._refresh_storage_label(f"⚠ Błąd zapisu logu: {exc}")
+
     def _copy_diagnostic_report(self) -> None:
         from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
 
-        report = f"{self._info_lbl.text()}\n{self._storage_lbl.text()}\n\n--- LOG ---\n{self._viewer.toPlainText()}"
+        env_bits = [
+            f"MojePerfumy v{__version__}",
+            f"Python {sys.version.split()[0]}",
+            f"PySide6 {PySide6.__version__}",
+            f"SQLite {sqlite3.sqlite_version}",
+            f"OS {platform.platform()}",
+        ]
+        if self._db is not None:
+            try:
+                uv = int(self._db._conn.execute("PRAGMA user_version").fetchone()[0])
+                env_bits.append(f"Schema v{uv}")
+            except Exception:  # noqa: BLE001
+                pass
+        report = (
+            "Środowisko: " + " · ".join(env_bits)
+            + f"\n{self._info_lbl.text()}\n{self._storage_lbl.text()}\n\n--- LOG ---\n{self._viewer.toPlainText()}"
+        )
         copy_text_with_button_feedback(
             self._btn_copy_diag,
             report,
@@ -287,10 +382,47 @@ class DiagnosticsDialog(QDialog):
             return
         db_path = self._db.db_path
         images_dir = self._db.images_dir
+        protected = set(self._protected_images_cb()) if self._protected_images_cb is not None else set()
+        if str(db_path) != ":memory:" and images_dir.is_dir():
+            import time as _time  # noqa: PLC0415
+
+            referenced = {
+                Path(p.image_local_path).name
+                for lt in ("owned", "wishlist", "shop")
+                for p in self._db.list_perfumes(lt)
+                if p.image_local_path
+            } | protected
+            now_ts = _time.time()
+            cand_cnt = 0
+            cand_bytes = 0
+            for fp in images_dir.iterdir():
+                if not fp.is_file() or fp.is_symlink() or fp.name in referenced:
+                    continue
+                try:
+                    st = fp.stat()
+                    if now_ts - st.st_mtime >= 3600:
+                        cand_cnt += 1
+                        cand_bytes += st.st_size
+                except OSError:
+                    continue
+            if cand_cnt == 0:
+                self._refresh_storage_label("✓ brak osieroconych zdjęć do usunięcia")
+                return
+            word = pl_plural(cand_cnt, "osierocone zdjęcie", "osierocone zdjęcia", "osieroconych zdjęć")
+            reply = show_plain_message(
+                self,
+                "Wyczyścić nieużywane zdjęcia?",
+                f"Znaleziono {cand_cnt} {word} (łącznie {_fmt_size(cand_bytes)}).\n"
+                "Pliki te nie są powiązane z żadnym perfumem i mają co najmniej 1 godzinę. Usunąć?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         busy_note = "⏳ trwa wyszukiwanie osieroconych zdjęć…"
         self._set_maintenance_busy(True, busy_note)
         self._refresh_storage_label(busy_note)
-        protected = set(self._protected_images_cb()) if self._protected_images_cb is not None else set()
         if str(db_path) == ":memory:":
             try:
                 removed = self._db.cleanup_orphan_images(protected_names=protected, min_age_seconds=3600)

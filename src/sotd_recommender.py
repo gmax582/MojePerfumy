@@ -184,17 +184,31 @@ def recommend_sotd(
             score += 5.0
             reasons.append("jeszcze nielogowany")
 
-        # 6. Miękkie uwzględnienie wilgotności / deszczu / wiatru (jeśli pobrano pogodę Open-Meteo)
+        # 6. Miękkie uwzględnienie wilgotności / deszczu / wiatru (spójne z CurrentWeather.advisory_text)
         if weather is not None:
+            temp_c = getattr(weather, "temp_c", None)
             hum = getattr(weather, "humidity_pct", None)
             precip = float(getattr(weather, "precipitation_mm", 0.0) or 0.0)
+            wind = float(getattr(weather, "wind_kmh", 0.0) or 0.0)
             sil = p.metrics.effective_sillage_10()
-            if (precip >= 0.5 or (hum is not None and float(hum) >= 75.0)) and sil is not None:
+            lon = p.metrics.effective_longevity_10()
+            warm_hum = hum is not None and float(hum) >= 75.0 and (temp_c is None or float(temp_c) >= 18.0)
+            if warm_hum and sil is not None:
                 if sil <= 6.5:
                     score += 4.0
-                    reasons.append("komfortowy przy wilgoci")
+                    reasons.append("komfortowy przy ciepłej wilgoci")
                 elif sil >= 8.5:
                     score -= 3.5
+            if wind >= 25.0 and ((lon is not None and lon >= 7.0) or (sil is not None and sil >= 7.0)):
+                score += 3.5
+                reasons.append("trzyma bazę na wietrze")
+            if precip >= 0.5:
+                acc_low = {a.name.strip().casefold() for a in p.accords[:5]}
+                if acc_low & {"woody", "drzewny", "amber", "ambrowy", "warm spicy", "ciepły korzenny", "vanilla", "waniliowy"}:
+                    score += 3.0
+                    reasons.append("ciepły / drzewny na deszcz")
+                elif acc_low & {"citrus", "cytrusowy"} and len(acc_low & {"woody", "drzewny", "amber", "ambrowy"}) == 0:
+                    score -= 2.0
 
         score += rng_obj.uniform(0.0, 4.5)
         final_reasons = [*priority_reasons, *reasons][:3]

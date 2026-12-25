@@ -295,28 +295,35 @@ class TournamentDialog(QDialog):
             self._render_bracket()
 
     def _on_reset_bracket(self) -> None:
-        if self._active is None or self._active.id is None:
+        sel_tid = self._saved_combo.currentData()
+        if isinstance(sel_tid, int) and (self._active is None or self._active.id != sel_tid):
+            target = self._db.get_tournament(int(sel_tid))
+        else:
+            target = self._active
+        if target is None or target.id is None:
             return
         reply = show_plain_message(
             self,
             "Resetuj drabinkę",
-            f"Wyczyścić wszystkie wyniki turnieju „{self._active.name}”?",
+            f"Wyczyścić wszystkie wyniki turnieju „{target.name}”?",
             icon=QMessageBox.Icon.Question,
             buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             default_button=QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        reset_matches = reset_bracket_matches(self._active.matches)
-        self._active.matches = reset_matches
-        self._active.champion_id = None
-        self._db.save_tournament_state(self._active.id, reset_matches, champion_id=None)
-        if self._active.feed_arena:
-            self._delete_arena_sessions_for_matches(int(self._active.id))
+        reset_matches = reset_bracket_matches(target.matches)
+        target.matches = reset_matches
+        target.champion_id = None
+        self._db.save_tournament_state(target.id, reset_matches, champion_id=None)
+        if target.feed_arena:
+            self._delete_arena_sessions_for_matches(int(target.id))
             self.arena_sessions_created = True
-        self._move_stack.clear()
-        self._btn_undo_match.setEnabled(False)
-        self._reload_saved_list(select_id=self._active.id)
+        if self._active is not None and self._active.id == target.id:
+            self._active = target
+            self._move_stack.clear()
+            self._btn_undo_match.setEnabled(False)
+        self._reload_saved_list(select_id=target.id)
         self._render_bracket()
 
     def _on_delete_selected(self, *, confirm: bool = True) -> None:
@@ -404,6 +411,8 @@ class TournamentDialog(QDialog):
         ]
         self._active.champion_id = champ_id
         self._db.save_tournament_state(self._active.id, matches, champion_id=champ_id)
+        invalid_set = set(invalidated_pairs) | {(r, mi)}
+        self._move_stack = [pair for pair in self._move_stack if pair not in invalid_set]
         self._move_stack.append((r, mi))
         self._btn_undo_match.setEnabled(True)
         if self._active.feed_arena:

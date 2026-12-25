@@ -20,6 +20,7 @@ class AuditIssue:
     perfume_id: int | None
     message: str
     autofix_kind: str = ""  # "clear_broken_image" | "extract_raw_links" | "deactivate_empty_offer" | ""
+    related_perfume_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,22 +48,53 @@ def run_collection_health_audit(
             seen_groups[(p.list_type, k)].append(p)
             if p.list_type in ("owned", "wishlist"):
                 by_norm_key[k][p.list_type].append(p)
+    def _meta_tag(item: Perfume) -> str:
+        bits = [b for b in (item.item_kind, item.volume) if b]
+        return f" ({', '.join(bits)})" if bits else ""
+
     for (lt, _k), grp in seen_groups.items():
         if len(grp) > 1 and lt != "shop":
-            names = ", ".join(x.display_title for x in grp[:3])
-            issues.append(AuditIssue("duplicate", "high", grp[0].id, f"Potencjalny duplikat na liście {lt}: {names}"))
-    for buckets in by_norm_key.values():
-        if buckets.get("owned") and buckets.get("wishlist"):
-            w_p = buckets["wishlist"][0]
+            names = ", ".join(f"{x.display_title}{_meta_tag(x)}" for x in grp[:3])
+            rel_ids = tuple(int(x.id) for x in grp if x.id is not None)
             issues.append(
                 AuditIssue(
                     "duplicate",
-                    "medium",
-                    w_p.id,
-                    f"Pozycja z Listy Życzeń jest już w Kolekcji: {w_p.display_title}",
-                    autofix_kind="remove_wishlist_owned_dup",
+                    "high",
+                    grp[0].id,
+                    f"Potencjalny duplikat na liście {lt}: {names}",
+                    related_perfume_ids=rel_ids,
                 )
             )
+    _sample_kinds = {"odlewka", "probka", "próbka", "miniatura"}
+    for buckets in by_norm_key.values():
+        if buckets.get("owned") and buckets.get("wishlist"):
+            w_p = buckets["wishlist"][0]
+            o_p = buckets["owned"][0]
+            o_is_sample = (o_p.item_kind or "").strip().casefold() in _sample_kinds
+            w_is_sample = (w_p.item_kind or "").strip().casefold() in _sample_kinds
+            rel_ids = tuple(int(x.id) for x in (w_p, o_p) if x.id is not None)
+            if o_is_sample and not w_is_sample:
+                issues.append(
+                    AuditIssue(
+                        "duplicate",
+                        "low",
+                        w_p.id,
+                        f"Na Życzeniach masz flakon{ _meta_tag(w_p) }, a w Kolekcji próbkę/odlewkę{_meta_tag(o_p)}: {w_p.display_title}",
+                        autofix_kind="",
+                        related_perfume_ids=rel_ids,
+                    )
+                )
+            else:
+                issues.append(
+                    AuditIssue(
+                        "duplicate",
+                        "medium",
+                        w_p.id,
+                        f"Pozycja z Listy Życzeń{_meta_tag(w_p)} jest już w Kolekcji{_meta_tag(o_p)}: {w_p.display_title}",
+                        autofix_kind="remove_wishlist_owned_dup",
+                        related_perfume_ids=rel_ids,
+                    )
+                )
 
     for p in perfumes:
         # 2. Uszkodzona ścieżka miniatury (wymagany realny plik, nie katalog)
@@ -76,7 +108,7 @@ def run_collection_health_audit(
                     autofix_kind="clear_broken_image",
                 )
             )
-        # 3. Link ukryty w raw_input
+        # 3. Link ukryty w raw_input lub brak jakichkolwiek linków w Kolekcji
         if p.raw_input and not p.primary_link:
             found = extract_supported_urls_from_text(p.raw_input)
             if found:
@@ -87,6 +119,17 @@ def run_collection_health_audit(
                         p.id,
                         f"Link ukryty w raw_input do odzyskania: {p.display_title}",
                         autofix_kind="extract_raw_links",
+                    )
+                )
+        if p.list_type == "owned" and not p.primary_link:
+            raw_has_links = bool(p.raw_input and extract_supported_urls_from_text(p.raw_input))
+            if not raw_has_links:
+                issues.append(
+                    AuditIssue(
+                        "links",
+                        "low",
+                        p.id,
+                        f"{p.display_title} — brak przypisanego linku źródłowego",
                     )
                 )
         # 4. Braki podstawowych metadanych dla posiadanej kolekcji

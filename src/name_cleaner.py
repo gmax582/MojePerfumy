@@ -43,7 +43,7 @@ _PRICE_PER_ML_RE = re.compile(
 _PRICE_AMOUNT = (
     r"(?<![\d.,])(?:"
     r"(?<!\bno\s)(?<!\bno\.\s)(?<!\bno\.)(?<!\bnr\s)(?<!\bnr\.\s)(?<!\bnr\.)"
-    r"(?:(?<=^)|(?<=[\-–—:|(\[]\s)|(?<=[\-–—:|(\[])|(?<=\bcena\s)|(?<=\bprice\s)|(?<=\bkoszt\s))"
+    r"(?:(?<=^)|(?<=[\-–—:|(\[]\s)|(?<=[\-–—:|(\[])|(?<=[€$£])|(?<=\bcena\s)|(?<=\bprice\s)|(?<=\bkoszt\s)|(?<=ml\s)|(?<=oz\s)|(?<=oz\.\s))"
     r"[1-9]\d{0,2}(?:[\s\u00a0]\d{3})+(?:[.,]\d{1,2})?"
     r"|[1-9]\d{0,2}(?:\u00a0\d{3})+(?:[.,]\d{1,2})?"
     r"|\d{1,3},\d{3}(?:\.\d{1,2})?"
@@ -123,7 +123,7 @@ _NOISE_PHRASES_RE = re.compile(
     r"|odlewk[aię]?|dekant(?:y|u)?|decant(?:s)?|próbk[aię]?|probk[aię]?|sample(?:s)?|vial(?:s)?|fiolk[aię]?"
     r"|tester(?:y|a|em)?|flakon(?:ik)?|butelk[aię]?|full\s+bottle|fb|travel\s+size|travel\s+spray"
     r"|atomizer|miniatur(?:k[aię]|a|y|ę)?|zestaw|gift\s*set|coffret|no\s+box|nib|bnib"
-    r"|kod\s*[:#]?\s*[a-z0-9\-]+|sku\s*[:#]?\s*[a-z0-9\-]+|batch\s*[:#]?\s*[a-z0-9\-]+"
+    r"|(?:kod|sku|batch)(?:\s*[:#]\s*|\s+)[a-z0-9\-]+"
     r")\b",
     re.IGNORECASE,
 )
@@ -156,7 +156,9 @@ _HEADER_LINE_RE = re.compile(
 )
 _INFO_LINE_RE = re.compile(
     r"^\s*(?:[-*•>]\s*)?(?:"
-    r"kontakt|wysylk[ai]|szklo|szkla|fiolk[ai]|atomizer(?:y|ki)?|platnosc(?:i)?|blik|"
+    r"kontakt|wysylk[ai]|szklo|szkla|"
+    r"fiolk[ai](?!\s*\d+(?:[.,]\d+)?\s*(?:ml|fl\.?\s*oz|oz)\b)|"
+    r"atomizer(?:y|ki)?(?!\s*\d+(?:[.,]\d+)?\s*(?:ml|fl\.?\s*oz|oz)\b)|platnosc(?:i)?|blik|"
     r"przelew|inpost|paczkomat(?:y)?|orlen(?:\s+paczka)?|dpd|poczta|kurier|"
     r"minimaln[aeo]|minimum|min\.?\s*zamowieni|zamowieni[ae]|regulamin|zasady|"
     r"uwaga|info|informacj[ae]|legenda|koszt\s+wysylki|odbior\s+osobisty|"

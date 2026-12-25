@@ -59,8 +59,10 @@ def evaluate_watchlist_deals(
         if p.id is None:
             continue
         pid = int(p.id)
+        from src.models import effective_perfumehub_price_per_100ml, parse_volume_ml  # noqa: PLC0415
+
         alert = alert_by_pid.get(pid)
-        cur_p100 = p.metrics.perfumehub_best_per_100ml or p.metrics.perfumehub_price_per_100ml
+        cur_p100 = effective_perfumehub_price_per_100ml(p.metrics)
         drop_pct = drops_vs_avg.get(pid)
         reasons: list[str] = []
         is_atl = False
@@ -74,17 +76,29 @@ def evaluate_watchlist_deals(
 
         if list_history_cb is not None and cur_p100 is not None and cur_p100 > 0:
             hist = list_history_cb(pid)
-            vals = [float(r.get("per_100ml") or 0.0) for r in hist if float(r.get("per_100ml") or 0.0) > 0]
-            if len(vals) >= 2 and cur_p100 <= min(vals) + 0.5 and (drop_pct is None or drop_pct <= -2.0):
-                is_atl = True
-                reasons.append("Historyczne minimum (ATL)")
+            p_vol_ml = float(p.metrics.perfumehub_volume_ml or 0.0) or (parse_volume_ml(p.volume) or 0.0)
+            p_is_small = 0.0 < p_vol_ml < 15.0
+            vals: list[float] = []
+            for r in hist:
+                r_p100 = float(r.get("per_100ml") or 0.0)
+                if r_p100 <= 0:
+                    continue
+                r_vol = float(r.get("volume_ml") or 0.0)
+                if p_vol_ml > 0 and r_vol > 0 and ((r_vol < 15.0) != p_is_small):
+                    continue
+                vals.append(r_p100)
+            if len(vals) >= 2:
+                hist_avg = sum(vals) / len(vals)
+                real_drop_pct = ((cur_p100 - hist_avg) / hist_avg) * 100.0 if hist_avg > 0 else 0.0
+                if cur_p100 <= min(vals) + 0.5 and real_drop_pct <= -2.0:
+                    is_atl = True
+                    reasons.append("Historyczne minimum (ATL)")
 
         cheaper_hint = ""
         cheaper_shop_pid: int | None = None
         if shop_indexes:
             best_sp: Perfume | None = None
             best_sp_p100: float | None = None
-            p_is_decant = _is_decant_item(p)
             p_variants = [v for v in dict.fromkeys([*candidate_names_for_perfume(p), p.display_title]) if v]
             for s_idx in shop_indexes.values():
                 matched_id: int | None = None
@@ -98,7 +112,9 @@ def evaluate_watchlist_deals(
                 cand = shop_by_id.get(matched_id)
                 if cand is None:
                     continue
-                if p.item_kind and cand.item_kind and _is_decant_item(cand) != p_is_decant:
+                p_eff_decant = _is_decant_item(p) or (0.0 < (parse_volume_ml(p.volume) or 0.0) < 15.0)
+                cand_eff_decant = _is_decant_item(cand) or (0.0 < (parse_volume_ml(cand.volume) or 0.0) < 15.0)
+                if (p.item_kind or p_eff_decant) and (cand.item_kind or cand_eff_decant) and cand_eff_decant != p_eff_decant:
                     continue
                 _pr, _vol, sp_p100, src = _resolve_offer_pricing_with_source(cand)
                 if src != "own" or sp_p100 is None or sp_p100 <= 0:

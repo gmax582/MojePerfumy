@@ -19,6 +19,7 @@ class QuizQuestion:
     options: list[str]
     correct_index: int
     explanation: str
+    perfume_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ def _build_note_q(pool: Sequence[Perfume], r: random.Random) -> QuizQuestion | N
         options=[p.display_title for p in chosen],
         correct_index=chosen.index(target),
         explanation=f"{target.display_title} zawiera w składzie nutę „{note}”.",
+        perfume_id=int(target.id) if target.id is not None else None,
     )
 
 
@@ -95,6 +97,7 @@ def _build_accord_q(pool: Sequence[Perfume], r: random.Random) -> QuizQuestion |
         options=[p.display_title for p in chosen],
         correct_index=chosen.index(target),
         explanation=f"Główny akord {target.display_title} to „{top_acc}”.",
+        perfume_id=int(target.id) if target.id is not None else None,
     )
 
 
@@ -114,6 +117,7 @@ def _build_perfumer_q(pool: Sequence[Perfume], r: random.Random) -> QuizQuestion
         options=opts,
         correct_index=opts.index(correct),
         explanation=f"Autorem „{target.display_title}” jest {correct}.",
+        perfume_id=int(target.id) if target.id is not None else None,
     )
 
 
@@ -133,6 +137,7 @@ def _build_year_q(pool: Sequence[Perfume], r: random.Random) -> QuizQuestion | N
         options=opts,
         correct_index=opts.index(correct),
         explanation=f"Premiera „{target.display_title}”: {correct}.",
+        perfume_id=int(target.id) if target.id is not None else None,
     )
 
 

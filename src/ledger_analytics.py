@@ -162,3 +162,62 @@ def compute_ledger_summary(
         avg_cost_per_wear_pln=avg_cpw,
         cpw_rows=cpw_rows,
     )
+
+
+def apply_spray_deduction(db: object, perfume_id: int, sprays: int) -> tuple[bool, str]:
+    """Odlicza zużyte ml z akumulacją ułamków w ``app_settings``, aby 0.4 ml na 100 ml nie utknęło na 100%."""
+    import json  # noqa: PLC0415
+
+    p_cur = db.get_perfume(int(perfume_id))  # type: ignore[attr-defined]
+    if p_cur is None:
+        return False, ""
+    raw_vol = (p_cur.volume or "").strip()
+    vol_ml = parse_volume_ml(raw_vol)
+    if vol_ml is None or vol_ml <= 0:
+        return False, ""
+    used_ml = max(1, min(30, int(sprays))) / 10.0
+    # Jeśli volume jest ułamkowe (np. "30/100ml"), startuj od bieżącego pozostałego ml
+    if "/" in raw_vol:
+        cur_ml = float(vol_ml)
+        cap_ml = parse_volume_ml(raw_vol.split("/", 1)[1]) or float(vol_ml)
+        if cap_ml <= 0:
+            cap_ml = float(vol_ml)
+    else:
+        cap_ml = float(vol_ml)
+        cur_pct = 100.0 if p_cur.remaining_pct is None else float(p_cur.remaining_pct)
+        cur_ml = (cur_pct / 100.0) * cap_ml
+
+    pid_prof = getattr(db, "active_profile_id", None)
+    acc_key = f"worn_ml_acc_p{int(pid_prof)}" if pid_prof is not None else "worn_ml_acc"
+    acc_map: dict[str, float] = {}
+    try:
+        raw_acc = db.get_setting(acc_key, "")  # type: ignore[attr-defined]
+        if raw_acc:
+            parsed = json.loads(raw_acc)
+            if isinstance(parsed, dict):
+                acc_map = {str(k): float(v) for k, v in parsed.items() if isinstance(v, (int, float))}
+    except (ValueError, TypeError):
+        acc_map = {}
+
+    k = str(int(perfume_id))
+    prev_acc = max(0.0, acc_map.get(k, 0.0))
+    total_acc = prev_acc + used_ml
+    one_pct_ml = cap_ml / 100.0
+    prev_pct_int = 100 if p_cur.remaining_pct is None else int(p_cur.remaining_pct)
+    target_ml = max(0.0, cur_ml - total_acc)
+    new_pct = max(0, min(100, round((target_ml / cap_ml) * 100.0)))
+
+    if new_pct < prev_pct_int or target_ml <= 0.0:
+        acc_map.pop(k, None)
+        p_cur.remaining_pct = new_pct
+        db.update_perfume(p_cur)  # type: ignore[attr-defined]
+        if acc_map:
+            db.set_setting(acc_key, json.dumps(acc_map))  # type: ignore[attr-defined]
+        else:
+            db.set_setting(acc_key, "")  # type: ignore[attr-defined]
+        return True, f"−{used_ml:.1f} ml → {new_pct}%"
+
+    acc_map[k] = round(total_acc, 3)
+    db.set_setting(acc_key, json.dumps(acc_map))  # type: ignore[attr-defined]
+    needed_hint = f"skumulowano {total_acc:.1f} ml" if total_acc < one_pct_ml * 2 else f"odłożono {total_acc:.1f} ml"
+    return False, f"−{used_ml:.1f} ml ({needed_hint}, nadal ~{prev_pct_int}%)"

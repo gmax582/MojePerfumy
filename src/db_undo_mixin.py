@@ -26,13 +26,14 @@ class DeletedPerfumeSnapshot:
     ranking_items: list[tuple[int, int, str, int | None, str]] = field(default_factory=list)
     price_history: list[tuple[float, float, float, str]] = field(default_factory=list)
     price_alerts: list[tuple[float | None, float, int, str]] = field(default_factory=list)
-    decant_offers: list[tuple[float, float, int, str, list[tuple[str, float, float, float, str, str, str]]]] = field(default_factory=list)
+    decant_offers: list[tuple[float, float, int, str, list[tuple[int, str, float, float, float, str, str, str]]]] = field(default_factory=list)
     capsule_items: list[tuple[int, str]] = field(default_factory=list)
     batch_records: list[tuple[str, str, str, str, str, str, list[tuple[str, float | None, str]]]] = field(default_factory=list)
     layering_items: list[tuple[int, int, int, str]] = field(default_factory=list)
     wear_weather: list[tuple[int, float, float | None, str, str]] = field(default_factory=list)
     tx_ids: list[int] = field(default_factory=list)
-    tournament_refs: list[tuple[int, str]] = field(default_factory=list)
+    tournament_refs: list[tuple[int, int, int, str]] = field(default_factory=list)
+    tournament_champions: list[int] = field(default_factory=list)
 
 
 class UndoDatabaseMixin:
@@ -70,13 +71,14 @@ class UndoDatabaseMixin:
         arena_by_pid: dict[int, list[tuple[int, int, str, int | None, str]]] = {pid: [] for pid in valid_ids}
         price_hist_by_pid: dict[int, list[tuple[float, float, float, str]]] = {pid: [] for pid in valid_ids}
         alerts_by_pid: dict[int, list[tuple[float | None, float, int, str]]] = {pid: [] for pid in valid_ids}
-        decant_by_pid: dict[int, list[tuple[float, float, int, str, list[tuple[str, float, float, float, str, str, str]]]]] = {pid: [] for pid in valid_ids}
+        decant_by_pid: dict[int, list[tuple[float, float, int, str, list[tuple[int, str, float, float, float, str, str, str]]]]] = {pid: [] for pid in valid_ids}
         capsule_by_pid: dict[int, list[tuple[int, str]]] = {pid: [] for pid in valid_ids}
         batches_by_pid: dict[int, list[tuple[str, str, str, str, str, str, list[tuple[str, float | None, str]]]]] = {pid: [] for pid in valid_ids}
         layering_by_pid: dict[int, list[tuple[int, int, int, str]]] = {pid: [] for pid in valid_ids}
         weather_by_pid: dict[int, list[tuple[int, float, float | None, str, str]]] = {pid: [] for pid in valid_ids}
         tx_by_pid: dict[int, list[int]] = {pid: [] for pid in valid_ids}
-        tourn_by_pid: dict[int, list[tuple[int, str]]] = {pid: [] for pid in valid_ids}
+        tourn_by_pid: dict[int, list[tuple[int, int, int, str]]] = {pid: [] for pid in valid_ids}
+        tourn_champs_by_pid: dict[int, list[int]] = {pid: [] for pid in valid_ids}
 
         for chunk in iter_chunks(valid_ids):
             ph = ",".join("?" for _ in chunk)
@@ -173,12 +175,13 @@ class UndoDatabaseMixin:
             ).fetchall()
             for off in off_rows:
                 res_rows = self._conn.execute(
-                    "SELECT buyer_name, volume_ml, glass_cost_pln, total_pln, status, note, created_at "
+                    "SELECT id, buyer_name, volume_ml, glass_cost_pln, total_pln, status, note, created_at "
                     "FROM decant_reservations WHERE profile_id = ? AND offer_id = ? ORDER BY id ASC",
                     (prof_id, int(off["id"])),
                 ).fetchall()
                 res_list = [
                     (
+                        int(rr["id"]),
                         str(rr["buyer_name"] or ""),
                         float(rr["volume_ml"]),
                         float(rr["glass_cost_pln"]),
@@ -253,13 +256,23 @@ class UndoDatabaseMixin:
 
             for col_name in ("perfume_a_id", "perfume_b_id", "winner_id"):
                 tm_rows = self._conn.execute(
-                    f"SELECT tm.id, tm.{col_name} AS ref_pid FROM tournament_matches tm "
+                    f"SELECT tm.tournament_id, tm.round_index, tm.match_index, tm.{col_name} AS ref_pid "
+                    f"FROM tournament_matches tm "
                     f"JOIN tournaments t ON t.id = tm.tournament_id "
                     f"WHERE t.profile_id = ? AND tm.{col_name} IN ({ph})",
                     [prof_id, *chunk],
                 ).fetchall()
                 for tmr in tm_rows:
-                    tourn_by_pid[int(tmr["ref_pid"])].append((int(tmr["id"]), col_name))
+                    tourn_by_pid[int(tmr["ref_pid"])].append(
+                        (int(tmr["tournament_id"]), int(tmr["round_index"]), int(tmr["match_index"]), col_name)
+                    )
+
+            tc_rows = self._conn.execute(
+                f"SELECT id, champion_id FROM tournaments WHERE profile_id = ? AND champion_id IN ({ph})",
+                [prof_id, *chunk],
+            ).fetchall()
+            for tcr in tc_rows:
+                tourn_champs_by_pid[int(tcr["champion_id"])].append(int(tcr["id"]))
 
         snapshots = [
             DeletedPerfumeSnapshot(
@@ -275,6 +288,7 @@ class UndoDatabaseMixin:
                 wear_weather=weather_by_pid[pid],
                 tx_ids=tx_by_pid[pid],
                 tournament_refs=tourn_by_pid[pid],
+                tournament_champions=tourn_champs_by_pid[pid],
             )
             for pid in valid_ids
         ]
@@ -484,15 +498,22 @@ class UndoDatabaseMixin:
                         )
                         new_oid = int(ocur.lastrowid or 0)
                         if new_oid > 0 and res_list:
-                            self._conn.executemany(
-                                "INSERT INTO decant_reservations "
-                                "(profile_id, offer_id, buyer_name, volume_ml, glass_cost_pln, total_pln, status, note, created_at) "
-                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                [
-                                    (prof_id, new_oid, buyer, vol, glass, total, st, rnote, cat)
-                                    for buyer, vol, glass, total, st, rnote, cat in res_list
-                                ],
-                            )
+                            for old_rid, buyer, vol, glass, total, st, rnote, cat in res_list:
+                                rcur = self._conn.execute(
+                                    "INSERT INTO decant_reservations "
+                                    "(profile_id, offer_id, buyer_name, volume_ml, glass_cost_pln, total_pln, status, note, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                    (prof_id, new_oid, buyer, vol, glass, total, st, rnote, cat),
+                                )
+                                new_rid = int(rcur.lastrowid or 0)
+                                if old_rid > 0 and new_rid > 0 and old_rid != new_rid:
+                                    old_tok = f"[rez#{old_rid}]"
+                                    new_tok = f"[rez#{new_rid}]"
+                                    self._conn.execute(
+                                        "UPDATE transactions SET tracking_note = REPLACE(tracking_note, ?, ?) "
+                                        "WHERE profile_id = ? AND tx_type = 'sell' AND INSTR(tracking_note, ?) > 0",
+                                        (old_tok, new_tok, prof_id, old_tok),
+                                    )
 
                     valid_caps = [
                         (cid, new_pid, role) for cid, role in snap.capsule_items if cid in existing_capsule_ids
@@ -536,12 +557,19 @@ class UndoDatabaseMixin:
                             [(new_pid, tx_id, prof_id) for tx_id in snap.tx_ids],
                         )
 
-                    for match_id, col_name in snap.tournament_refs:
+                    for tid, r_idx, m_idx, col_name in snap.tournament_refs:
                         if col_name in ("perfume_a_id", "perfume_b_id", "winner_id"):
                             self._conn.execute(
-                                f"UPDATE tournament_matches SET {col_name} = ? WHERE id = ? AND {col_name} IS NULL",
-                                (new_pid, match_id),
+                                f"UPDATE tournament_matches SET {col_name} = ? "
+                                f"WHERE tournament_id = ? AND round_index = ? AND match_index = ? AND {col_name} IS NULL",
+                                (new_pid, tid, r_idx, m_idx),
                             )
+
+                    for champ_tid in snap.tournament_champions:
+                        self._conn.execute(
+                            "UPDATE tournaments SET champion_id = ? WHERE id = ? AND profile_id = ? AND champion_id IS NULL",
+                            (new_pid, champ_tid, prof_id),
+                        )
 
             # Przemapuj wykluczenia Areny (ranking_excluded_ids_{prof_id}) ze starego ID na nowe ID
             if id_remap:

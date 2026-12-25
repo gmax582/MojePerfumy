@@ -105,24 +105,37 @@ def seed_participants(
     return ordered[:target]
 
 
+def _seed_order(size: int) -> list[int]:
+    """Zwraca standardową kolejność rozstawienia dla potęgi dwójki (np. 8 -> [0, 7, 3, 4, 1, 6, 2, 5])."""
+    order = [0, 1]
+    while len(order) < size:
+        nxt_size = len(order) * 2
+        nxt: list[int] = []
+        for s in order:
+            nxt.append(s)
+            nxt.append(nxt_size - 1 - s)
+        order = nxt
+    return order[:size]
+
+
 def build_bracket_matches(participants: Sequence[Perfume]) -> list[TournamentMatch]:
-    """Buduje pełną drabinkę pucharową z automatycznym przejściem (bye) dla wolnych miejsc."""
+    """Buduje pełną drabinkę pucharową z automatycznym przejściem (bye) i poprawnym rozstawieniem faworytów."""
     n = len(participants)
     if n < 2:
         return []
     bracket_size = 1 << math.ceil(math.log2(n))
     rounds_count = int(math.log2(bracket_size))
 
-    # Układ par: 1 vs N, 2 vs N-1...
     slots: list[int | None] = [int(p.id) for p in participants if p.id is not None]
     while len(slots) < bracket_size:
         slots.append(None)
 
+    seed_order = _seed_order(bracket_size)
     matches: list[TournamentMatch] = []
     first_count = bracket_size // 2
     for mi in range(first_count):
-        a = slots[mi]
-        b = slots[bracket_size - 1 - mi]
+        a = slots[seed_order[mi * 2]]
+        b = slots[seed_order[mi * 2 + 1]]
         winner = a if (a is not None and b is None) else (b if (b is not None and a is None) else None)
         matches.append(TournamentMatch(round_index=0, match_index=mi, perfume_a_id=a, perfume_b_id=b, winner_id=winner))
 
@@ -219,7 +232,8 @@ def render_champion_card(
         p.drawRoundedRect(QRect(12, 12, w - 24, h - 24), 16, 16)
         p.setFont(QFont("Segoe UI", 14, QFont.Weight.DemiBold))
         p.setPen(QColor(palette.text_muted))
-        p.drawText(QRect(32, 34, w - 64, 32), Qt.AlignmentFlag.AlignCenter, f"🏆 Mistrz Turnieju: {tournament_name}")
+        hdr_txt = p.fontMetrics().elidedText(f"🏆 Mistrz Turnieju: {tournament_name}", Qt.TextElideMode.ElideRight, w - 64)
+        p.drawText(QRect(32, 34, w - 64, 32), Qt.AlignmentFlag.AlignCenter, hdr_txt)
         p.setFont(QFont("Segoe UI", 26, QFont.Weight.Bold))
         p.setPen(QColor(palette.accent))
         name = p.fontMetrics().elidedText(champion.display_title, Qt.TextElideMode.ElideRight, w - 80)
@@ -227,7 +241,8 @@ def render_champion_card(
         acc_txt = " · ".join(a.name for a in champion.accords[:4])
         p.setFont(QFont("Segoe UI", 12))
         p.setPen(QColor(palette.text))
-        p.drawText(QRect(32, 164, w - 64, 32), Qt.AlignmentFlag.AlignCenter, acc_txt or champion.brand)
+        sub_txt = p.fontMetrics().elidedText(acc_txt or champion.brand, Qt.TextElideMode.ElideRight, w - 64)
+        p.drawText(QRect(32, 164, w - 64, 32), Qt.AlignmentFlag.AlignCenter, sub_txt)
         p.setFont(QFont("Segoe UI", 11))
         p.setPen(QColor(palette.text_muted))
         p.drawText(QRect(32, 214, w - 64, 28), Qt.AlignmentFlag.AlignCenter, "MojePerfumy — Turniej Pucharowy")

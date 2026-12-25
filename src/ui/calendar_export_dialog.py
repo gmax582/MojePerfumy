@@ -88,7 +88,7 @@ class CalendarExportDialog(QDialog):
         for cap in self._capsules:
             self._src_combo.addItem(f"Kapsuła: {cap.name}", ("capsule", cap.id))
         self._src_combo.addItem("Historia Dziennika noszenia", ("history", None))
-        self._src_combo.currentIndexChanged.connect(lambda _i: (self._on_source_changed(), self._on_prefs_changed()))
+        self._src_combo.currentIndexChanged.connect(self._on_source_changed)
         self._start_date = QDateEdit(QDate.currentDate())
         self._start_date.setCalendarPopup(True)
         self._start_date.setDisplayFormat("yyyy-MM-dd")
@@ -110,8 +110,22 @@ class CalendarExportDialog(QDialog):
         root.addLayout(row)
 
         opt_row = QHBoxLayout()
-        self._chk_alarms = QCheckBox("Alarmy +3h / +8h")
+        self._chk_alarms = QCheckBox("Alarmy:")
         self._chk_alarms.toggled.connect(self._on_prefs_changed)
+        self._alarm1_h = QSpinBox()
+        self._alarm1_h.setRange(0, 24)
+        self._alarm1_h.setValue(3)
+        self._alarm1_h.setPrefix("+")
+        self._alarm1_h.setSuffix("h")
+        self._alarm1_h.valueChanged.connect(self._on_prefs_changed)
+        self._alarm2_h = QSpinBox()
+        self._alarm2_h.setRange(0, 24)
+        self._alarm2_h.setValue(8)
+        self._alarm2_h.setPrefix("+")
+        self._alarm2_h.setSuffix("h")
+        self._alarm2_h.valueChanged.connect(self._on_prefs_changed)
+        self._chk_weekdays_only = QCheckBox("Tylko dni robocze (Pn–Pt)")
+        self._chk_weekdays_only.toggled.connect(self._on_prefs_changed)
         self._chk_skip_empty = QCheckBox("Pomiń puste flakony (0%)")
         self._chk_skip_empty.setChecked(True)
         self._chk_skip_empty.toggled.connect(self._on_prefs_changed)
@@ -122,10 +136,43 @@ class CalendarExportDialog(QDialog):
         self._btn_reroll.clicked.connect(self._on_reroll_seed)
         self._chk_utc = QCheckBox("Eksportuj czas jako UTC (Z)")
         self._chk_utc.toggled.connect(self._on_prefs_changed)
-        for w in (self._chk_alarms, self._chk_skip_empty, self._chk_shuffle, self._btn_reroll, self._chk_utc):
+        for w in (self._chk_alarms, self._alarm1_h, self._alarm2_h, self._chk_weekdays_only, self._chk_skip_empty, self._chk_shuffle, self._btn_reroll, self._chk_utc):
             opt_row.addWidget(w)
         opt_row.addStretch()
         root.addLayout(opt_row)
+
+        self._hist_row_widget = QWidget()
+        hr = QHBoxLayout(self._hist_row_widget)
+        hr.setContentsMargins(0, 0, 0, 0)
+        hr.setSpacing(6)
+        self._chk_hist_range = QCheckBox("Zakres dat:")
+        self._chk_hist_range.toggled.connect(self._refresh_preview)
+        self._hist_from = QDateEdit(QDate.currentDate().addDays(-30))
+        self._hist_from.setCalendarPopup(True)
+        self._hist_from.setDisplayFormat("yyyy-MM-dd")
+        self._hist_from.dateChanged.connect(self._refresh_preview)
+        self._hist_to = QDateEdit(QDate.currentDate())
+        self._hist_to.setCalendarPopup(True)
+        self._hist_to.setDisplayFormat("yyyy-MM-dd")
+        self._hist_to.dateChanged.connect(self._refresh_preview)
+        self._hist_perf_combo = QComboBox()
+        self._hist_perf_combo.addItem("Wszystkie zapachy", None)
+        for p in self._owned:
+            if p.id is not None:
+                self._hist_perf_combo.addItem(p.display_title, int(p.id))
+        self._hist_perf_combo.currentIndexChanged.connect(self._refresh_preview)
+        self._chk_ht_start = QCheckBox("Start")
+        self._chk_ht_start.setChecked(True)
+        self._chk_ht_proj = QCheckBox("Projekcja")
+        self._chk_ht_fade = QCheckBox("Zanik")
+        self._chk_ht_note = QCheckBox("Notatki")
+        for c_ht in (self._chk_ht_start, self._chk_ht_proj, self._chk_ht_fade, self._chk_ht_note):
+            c_ht.toggled.connect(self._refresh_preview)
+        for w in (self._chk_hist_range, self._hist_from, self._hist_to, self._hist_perf_combo, self._chk_ht_start, self._chk_ht_proj, self._chk_ht_fade, self._chk_ht_note):
+            hr.addWidget(w)
+        hr.addStretch()
+        self._hist_row_widget.hide()
+        root.addWidget(self._hist_row_widget)
 
         self._summary_lbl = set_plain_text_format(QLabel(""))
         self._summary_lbl.setProperty("muted", True)
@@ -229,13 +276,26 @@ class CalendarExportDialog(QDialog):
 
     def _on_source_changed(self) -> None:
         self._sync_mode_controls()
-        self._refresh_preview()
+        self._on_prefs_changed()
 
     def _sync_mode_controls(self) -> None:
         mode, _cap_id = self._src_combo.currentData() or ("owned", None)
         is_rot = mode != "history"
-        for w in (self._start_date, self._days_spin, self._time_edit, self._dur_spin, self._chk_alarms, self._chk_skip_empty, self._chk_shuffle):
+        for w in (
+            self._start_date,
+            self._days_spin,
+            self._time_edit,
+            self._dur_spin,
+            self._chk_alarms,
+            self._alarm1_h,
+            self._alarm2_h,
+            self._chk_weekdays_only,
+            self._chk_skip_empty,
+            self._chk_shuffle,
+        ):
             w.setEnabled(is_rot)
+        if hasattr(self, "_hist_row_widget"):
+            self._hist_row_widget.setVisible(not is_rot)
         if hasattr(self, "_btn_reroll"):
             self._btn_reroll.setEnabled(is_rot and self._chk_shuffle.isChecked())
 
@@ -243,10 +303,30 @@ class CalendarExportDialog(QDialog):
         mode, cap_id = self._src_combo.currentData() or ("owned", None)
         use_utc = self._chk_utc.isChecked()
         if mode == "history":
+            d_from = d_to = None
+            if hasattr(self, "_chk_hist_range") and self._chk_hist_range.isChecked():
+                qf = self._hist_from.date()
+                qt = self._hist_to.date()
+                d_from = date(qf.year(), qf.month(), qf.day())
+                d_to = date(qt.year(), qt.month(), qt.day())
+            types: list[str] = []
+            if not hasattr(self, "_chk_ht_start") or self._chk_ht_start.isChecked():
+                types.append("start")
+            if hasattr(self, "_chk_ht_proj") and self._chk_ht_proj.isChecked():
+                types.append("projection")
+            if hasattr(self, "_chk_ht_fade") and self._chk_ht_fade.isChecked():
+                types.append("fade")
+            if hasattr(self, "_chk_ht_note") and self._chk_ht_note.isChecked():
+                types.append("note")
+            perf_flt = self._hist_perf_combo.currentData() if hasattr(self, "_hist_perf_combo") else None
             return build_wear_history_ics(
                 self._notes,
                 self._by_id,
                 weather_map=self._weather_map,
+                date_from=d_from,
+                date_to=d_to,
+                entry_types=tuple(types) or ("start",),
+                perfume_id_filter=int(perf_flt) if isinstance(perf_flt, int) else None,
                 use_utc=use_utc,
             )
         pool = self._owned
@@ -258,6 +338,11 @@ class CalendarExportDialog(QDialog):
         qt_t = self._time_edit.time()
         if self._chk_shuffle.isChecked() and self._shuffle_seed is None:
             self._shuffle_seed = self._rng.randint(1, 10_000_000)
+        alarm_mins: tuple[int, ...] = ()
+        if self._chk_alarms.isChecked():
+            a1 = int(self._alarm1_h.value()) * 60 if hasattr(self, "_alarm1_h") else 180
+            a2 = int(self._alarm2_h.value()) * 60 if hasattr(self, "_alarm2_h") else 480
+            alarm_mins = tuple(dict.fromkeys(m for m in (a1, a2) if m > 0))
         return build_rotation_ics(
             pool,
             start_date=date(qd.year(), qd.month(), qd.day()),
@@ -265,6 +350,8 @@ class CalendarExportDialog(QDialog):
             morning_time=time(qt_t.hour(), qt_t.minute()),
             duration_minutes=self._dur_spin.value(),
             arena_alarms=self._chk_alarms.isChecked(),
+            alarm_offsets_minutes=alarm_mins,
+            weekdays_only=self._chk_weekdays_only.isChecked() if hasattr(self, "_chk_weekdays_only") else False,
             skip_empty=self._chk_skip_empty.isChecked(),
             shuffle_order=self._chk_shuffle.isChecked(),
             use_utc=use_utc,
@@ -308,6 +395,17 @@ class CalendarExportDialog(QDialog):
         out_path = Path(path)
         if out_path.suffix.lower() != ".ics":
             out_path = out_path.with_suffix(".ics")
+        if out_path.exists() and not str(path).lower().endswith(".ics"):
+            ov = show_plain_message(
+                self,
+                "Plik już istnieje",
+                f"Plik „{out_path.name}” już istnieje. Nadpisać go?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if ov != QMessageBox.StandardButton.Yes:
+                return
         try:
             saved = save_ics_file(ics, out_path)
         except OSError as exc:

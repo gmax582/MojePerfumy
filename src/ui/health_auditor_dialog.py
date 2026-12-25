@@ -101,6 +101,7 @@ class HealthAuditorDialog(QDialog):
         self._table.setHorizontalHeaderLabels(["Waga", "Kategoria", "Problem", "Autofix"])
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSortingEnabled(True)
         self._table.verticalHeader().setVisible(False)
         self._table.itemSelectionChanged.connect(self._update_detail_preview)
         self._table.itemChanged.connect(lambda _it: self._update_fix_button_label())
@@ -117,8 +118,8 @@ class HealthAuditorDialog(QDialog):
         self._btn_fix_sel = QPushButton("🔧 Napraw zaznaczone")
         self._btn_fix_sel.setProperty("variant", "primary")
         self._btn_fix_sel.clicked.connect(self._on_autofix_checked)
-        btn_fix_all = QPushButton("Napraw wszystkie bezpieczne")
-        btn_fix_all.clicked.connect(self._on_autofix_all)
+        self._btn_fix_all = QPushButton("Napraw wszystkie bezpieczne")
+        self._btn_fix_all.clicked.connect(self._on_autofix_all)
         self._btn_undo = QPushButton("↩ Cofnij naprawy")
         self._btn_undo.setEnabled(False)
         self._btn_undo.clicked.connect(self._on_undo_last_fix)
@@ -126,14 +127,14 @@ class HealthAuditorDialog(QDialog):
         self._btn_enrich_missing.setToolTip("Wysyła pozycje z brakującymi porami roku lub linkami do kolejki pobierania danych")
         self._btn_enrich_missing.setVisible(self._on_enrich is not None)
         self._btn_enrich_missing.clicked.connect(self._on_enrich_missing_clicked)
-        btn_jump = QPushButton("👁 Pokaż pozycję")
-        btn_jump.setEnabled(self._on_jump is not None)
-        btn_jump.clicked.connect(self._on_jump_clicked)
+        self._btn_jump = QPushButton("👁 Pokaż pozycję")
+        self._btn_jump.setEnabled(False)
+        self._btn_jump.clicked.connect(self._on_jump_clicked)
         btns.addWidget(self._btn_fix_sel)
-        btns.addWidget(btn_fix_all)
+        btns.addWidget(self._btn_fix_all)
         btns.addWidget(self._btn_enrich_missing)
         btns.addWidget(self._btn_undo)
-        btns.addWidget(btn_jump)
+        btns.addWidget(self._btn_jump)
         btns.addStretch()
         btn_close = QPushButton("Zamknij")
         btn_close.clicked.connect(self.accept)
@@ -150,6 +151,9 @@ class HealthAuditorDialog(QDialog):
         if hasattr(self, "_btn_enrich_missing"):
             self._btn_enrich_missing.setText(f"🔄 Pobierz dane z sieci dla braków ({len(missing_pids)})")
             self._btn_enrich_missing.setEnabled(self._on_enrich is not None and bool(missing_pids))
+        if hasattr(self, "_btn_fix_all"):
+            has_safe_fix = any(iss.autofix_kind and iss.autofix_kind != "remove_wishlist_owned_dup" for iss in self._issues)
+            self._btn_fix_all.setEnabled(has_safe_fix)
         self._render_table()
 
     def _missing_enrich_perfume_ids(self) -> list[int]:
@@ -190,6 +194,8 @@ class HealthAuditorDialog(QDialog):
                 or q in f"{iss.category} {_CATEGORY_LABELS.get(iss.category, '')} {_SEVERITY_LABELS.get(iss.severity, '')} {iss.message}".casefold()
             )
         ]
+        was_sort = self._table.isSortingEnabled()
+        self._table.setSortingEnabled(False)
         self._table.blockSignals(True)
         try:
             self._table.setRowCount(len(shown))
@@ -219,6 +225,7 @@ class HealthAuditorDialog(QDialog):
                 self._table.setItem(r, 3, QTableWidgetItem(fix_lbl))
         finally:
             self._table.blockSignals(False)
+            self._table.setSortingEnabled(was_sort)
         self._update_fix_button_label()
         self._update_detail_preview()
 
@@ -245,6 +252,8 @@ class HealthAuditorDialog(QDialog):
 
     def _update_detail_preview(self) -> None:
         row = self._table.currentRow()
+        if hasattr(self, "_btn_jump"):
+            self._btn_jump.setEnabled(row >= 0 and self._on_jump is not None)
         if row < 0:
             self._detail_lbl.setText("Zaznacz wiersz, aby podejrzeć szczegóły.")
             return
@@ -264,19 +273,26 @@ class HealthAuditorDialog(QDialog):
             preview = ", ".join(f"{k}={v}" for k, v in urls.items() if v)
             self._detail_lbl.setText(f"Wykryte linki w raw_input: {preview or 'brak'}")
         elif iss.category == "duplicate":
-            meta = " · ".join(
-                x
-                for x in (
-                    LIST_TYPE_LABELS.get(p.list_type, p.list_type),
-                    p.brand,
-                    p.item_kind,
-                    p.volume,
-                    f"Ocena: {p.user_rating:.1f}" if p.user_rating > 0 else "",
-                    f"Tier {p.tier}" if p.tier else "",
+            ids_to_show = list(iss.related_perfume_ids) if iss.related_perfume_ids else [int(p.id)]
+            lines_d = [iss.message]
+            for rid in ids_to_show[:4]:
+                rp = self._db.get_perfume(int(rid))
+                if rp is None:
+                    continue
+                meta = " · ".join(
+                    x
+                    for x in (
+                        LIST_TYPE_LABELS.get(rp.list_type, rp.list_type),
+                        rp.brand,
+                        rp.item_kind,
+                        rp.volume,
+                        f"Ocena: {rp.user_rating:.1f}" if rp.user_rating > 0 else "",
+                        f"Tier {rp.tier}" if rp.tier else "",
+                    )
+                    if x
                 )
-                if x
-            )
-            self._detail_lbl.setText(f"{iss.message}\nWybrany rekord (#{p.id}): {p.display_title} ({meta})")
+                lines_d.append(f"• #{rp.id}: {rp.display_title} ({meta})")
+            self._detail_lbl.setText("\n".join(lines_d))
         else:
             self._detail_lbl.setText(iss.message)
 

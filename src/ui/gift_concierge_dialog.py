@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import Qt, QTimer
@@ -31,6 +32,27 @@ from src.gift_concierge import GiftSuggestion, recommend_gifts
 from src.models import LIST_TYPE_LABELS, Perfume
 from src.ui.widgets import set_plain_text_format, show_plain_message
 
+_PREFS_SETTING_KEY = "gift_concierge_prefs"
+
+
+class _NumSortItem(QTableWidgetItem):
+    """Komórka tabeli sortowana numerycznie."""
+
+    def __init__(self, text: str, val: float | None) -> None:
+        super().__init__(text)
+        self._val = val
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _NumSortItem):
+            if self._val is None and other._val is None:
+                return False
+            if self._val is None:
+                return False
+            if other._val is None:
+                return True
+            return self._val < other._val
+        return super().__lt__(other)
+
 
 class GiftConciergeDialog(QDialog):
     """Dobiera prezenty na podstawie gustu, twardych wykluczeń nut, płci i budżetu PLN."""
@@ -42,15 +64,19 @@ class GiftConciergeDialog(QDialog):
         *,
         on_jump_perfume: Callable[[int], None] | None = None,
         on_add_wishlist: Callable[[Perfume], None] | None = None,
+        get_setting_cb: Callable[[str, str], str] | None = None,
+        set_setting_cb: Callable[[str, str], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("🎁 Asystent Prezentowy (Gift Concierge)")
-        self.resize(920, 600)
+        self.resize(960, 620)
         self._db = db
         self._candidates = list(candidates)
         self._on_jump_perfume = on_jump_perfume
         self._on_add_wishlist = on_add_wishlist
+        self._get_setting_cb = get_setting_cb or (getattr(db, "get_setting", None) if db is not None else None)
+        self._set_setting_cb = set_setting_cb or (getattr(db, "set_setting", None) if db is not None else None)
         self._editing_recipient_id: int | None = None
         self._loading_recipient = False
         self._added_wl_keys: set[int] = set()
@@ -61,6 +87,7 @@ class GiftConciergeDialog(QDialog):
         self._filter_timer.setInterval(180)
         self._filter_timer.timeout.connect(self._recompute)
         self._build_ui()
+        self._load_filter_prefs()
         self._refresh_saved()
         self._recompute()
 
@@ -103,31 +130,41 @@ class GiftConciergeDialog(QDialog):
         self._gender_combo.addItem("Kobiety", "kobiety")
         self._gender_combo.addItem("Mężczyźni", "mężczyźni")
         self._gender_combo.addItem("Unisex", "unisex")
-        self._gender_combo.currentIndexChanged.connect(self._recompute)
+        self._gender_combo.currentIndexChanged.connect(self._on_gender_changed)
+        self._chk_strict_gender = QCheckBox("Ścisły filtr płci")
+        self._chk_strict_gender.setEnabled(False)
+        self._chk_strict_gender.setToolTip("Ukrywa zapachy o przeciwnej płci zamiast obniżać ich wynik")
+        self._chk_strict_gender.toggled.connect(self._on_pref_changed)
         self._budget_spin = QDoubleSpinBox()
         self._budget_spin.setRange(0.0, 5000.0)
         self._budget_spin.setValue(350.0)
         self._budget_spin.setSpecialValueText("bez limitu")
         self._budget_spin.setSuffix(" zł")
-        self._budget_spin.valueChanged.connect(self._recompute)
+        self._budget_spin.valueChanged.connect(self._on_pref_changed)
         self._chk_unpriced = QCheckBox("Pokaż też bez ceny (na końcu)")
         self._chk_unpriced.setChecked(False)
-        self._chk_unpriced.toggled.connect(self._recompute)
+        self._chk_unpriced.toggled.connect(self._on_pref_changed)
         self._list_filter = QComboBox()
         self._list_filter.addItem("Źródło: wszystkie listy", "")
         self._list_filter.addItem("Kolekcja", "owned")
         self._list_filter.addItem("Lista życzeń", "wishlist")
         self._list_filter.addItem("Sklepy", "shop")
-        self._list_filter.currentIndexChanged.connect(self._recompute)
+        self._list_filter.currentIndexChanged.connect(self._on_pref_changed)
+        self._sort_combo = QComboBox()
+        self._sort_combo.addItem("Sort: dopasowanie", "score")
+        self._sort_combo.addItem("Sort: najtańsze", "cheapest")
+        self._sort_combo.currentIndexChanged.connect(self._recompute)
         self._limit_spin = QSpinBox()
         self._limit_spin.setRange(3, 100)
         self._limit_spin.setValue(12)
         self._limit_spin.setPrefix("Top ")
-        self._limit_spin.valueChanged.connect(self._recompute)
+        self._limit_spin.valueChanged.connect(self._on_pref_changed)
         r2.addWidget(self._gender_combo)
+        r2.addWidget(self._chk_strict_gender)
         r2.addWidget(self._budget_spin)
         r2.addWidget(self._chk_unpriced)
         r2.addWidget(self._list_filter)
+        r2.addWidget(self._sort_combo)
         r2.addWidget(self._limit_spin)
         root.addLayout(r2)
 
@@ -156,8 +193,8 @@ class GiftConciergeDialog(QDialog):
         r3.addWidget(self._btn_undo_del)
         root.addLayout(r3)
 
-        self._table = QTableWidget(0, 4)
-        self._table.setHorizontalHeaderLabels(["Propozycja", "Lista", "Dopasowanie", "Cena i powody"])
+        self._table = QTableWidget(0, 5)
+        self._table.setHorizontalHeaderLabels(["Propozycja", "Lista", "Dopasowanie", "Cena", "Powody"])
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.verticalHeader().setVisible(False)
@@ -165,7 +202,7 @@ class GiftConciergeDialog(QDialog):
         self._table.itemDoubleClicked.connect(lambda _it: self._on_jump_selected())
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         root.addWidget(self._table, 1)
 
         self._empty_lbl = set_plain_text_format(QLabel("Brak propozycji spełniających obecne kryteria — zwiększ budżet, zmień źródło lub zaznacz „Pokaż też bez ceny”."))
@@ -194,30 +231,100 @@ class GiftConciergeDialog(QDialog):
         btns.addWidget(btn_close)
         root.addLayout(btns)
 
+    def _load_filter_prefs(self) -> None:
+        if self._get_setting_cb is None:
+            return
+        try:
+            raw = str(self._get_setting_cb(_PREFS_SETTING_KEY, "") or "").strip()
+            data = json.loads(raw) if raw else {}
+        except (ValueError, TypeError, OSError):
+            return
+        if not isinstance(data, dict):
+            return
+        self._loading_recipient = True
+        try:
+            if isinstance(data.get("budget"), (int, float)):
+                self._budget_spin.setValue(float(data["budget"]))
+            if isinstance(data.get("include_unpriced"), bool):
+                self._chk_unpriced.setChecked(data["include_unpriced"])
+            if isinstance(data.get("list_filter"), str):
+                idx = self._list_filter.findData(data["list_filter"])
+                if idx >= 0:
+                    self._list_filter.setCurrentIndex(idx)
+            if isinstance(data.get("limit"), int):
+                self._limit_spin.setValue(max(3, min(100, data["limit"])))
+            if isinstance(data.get("strict_gender"), bool):
+                self._chk_strict_gender.setChecked(data["strict_gender"])
+        finally:
+            self._loading_recipient = False
+
+    def _save_filter_prefs(self) -> None:
+        if self._set_setting_cb is None or self._loading_recipient:
+            return
+        payload = {
+            "budget": float(self._budget_spin.value()),
+            "include_unpriced": self._chk_unpriced.isChecked(),
+            "list_filter": str(self._list_filter.currentData() or ""),
+            "limit": int(self._limit_spin.value()),
+            "strict_gender": self._chk_strict_gender.isChecked(),
+        }
+        try:
+            self._set_setting_cb(_PREFS_SETTING_KEY, json.dumps(payload))
+        except (TypeError, OSError):
+            return
+
+    def _on_gender_changed(self) -> None:
+        self._chk_strict_gender.setEnabled(bool(self._gender_combo.currentData()))
+        self._recompute()
+
+    def _on_pref_changed(self) -> None:
+        self._save_filter_prefs()
+        self._recompute()
+
     def _recompute(self) -> None:
         if self._loading_recipient:
             return
         src_filter = str(self._list_filter.currentData() or "")
         pool = [p for p in self._candidates if not src_filter or p.list_type == src_filter]
         bud = float(self._budget_spin.value())
+        gender_pref = str(self._gender_combo.currentData() or "")
+        strict_g = self._chk_strict_gender.isChecked() and bool(gender_pref)
+        inc_unpriced = self._chk_unpriced.isChecked()
         hits = recommend_gifts(
             pool,
             liked_keywords=self._liked_edit.text(),
             avoided_keywords=self._avoid_edit.text(),
-            gender_pref=str(self._gender_combo.currentData() or ""),
+            gender_pref=gender_pref,
+            strict_gender=strict_g,
             budget_pln=bud if bud > 0 else None,
-            include_unpriced=self._chk_unpriced.isChecked(),
+            include_unpriced=inc_unpriced,
             limit=int(self._limit_spin.value()),
         )
+        if str(self._sort_combo.currentData() or "score") == "cheapest":
+            hits.sort(key=lambda g: (g.price_pln is None, g.price_pln if g.price_pln is not None else 1e9, -g.score))
         self._last_hits = hits
+        self._table.setSortingEnabled(False)
         self._table.setRowCount(len(hits))
         for r, h in enumerate(hits):
             it_n = QTableWidgetItem(h.perfume.display_title)
             it_n.setData(Qt.ItemDataRole.UserRole, h.perfume)
             self._table.setItem(r, 0, it_n)
             self._table.setItem(r, 1, QTableWidgetItem(LIST_TYPE_LABELS.get(h.perfume.list_type, h.perfume.list_type)))
-            self._table.setItem(r, 2, QTableWidgetItem(f"{h.score}%"))
-            self._table.setItem(r, 3, QTableWidgetItem(" · ".join(h.reasons) or "—"))
+            self._table.setItem(r, 2, _NumSortItem(f"{h.score}%", float(h.score)))
+            pr_txt = f"{h.price_pln:.0f} zł" if h.price_pln is not None else "—"
+            self._table.setItem(r, 3, _NumSortItem(pr_txt, h.price_pln))
+            self._table.setItem(r, 4, QTableWidgetItem(" · ".join(h.reasons) or "—"))
+        self._table.setSortingEnabled(True)
+        unpriced_hidden = 0
+        if bud > 0 and not inc_unpriced:
+            from src.shopping_cart import _resolve_offer_pricing_with_source  # noqa: PLC0415
+
+            unpriced_hidden = sum(1 for p in pool if _resolve_offer_pricing_with_source(p)[0] is None)
+        excluded_est = max(0, len(pool) - len(hits) - unpriced_hidden)
+        if hasattr(self, "_status_lbl"):
+            self._status_lbl.setText(
+                f"Pokazano: {len(hits)} / {len(pool)} · bez ceny ukryto: {unpriced_hidden} · odrzucono/limit: {excluded_est}"
+            )
         if hasattr(self, "_empty_lbl"):
             self._empty_lbl.setVisible(not hits)
         self._sync_action_buttons()

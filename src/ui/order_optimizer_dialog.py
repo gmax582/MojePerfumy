@@ -83,7 +83,14 @@ class OrderOptimizerDialog(QDialog):
         self._chk_ph_fallback = QCheckBox("Uwzględnij ceny PH jako fallback")
         self._chk_ph_fallback.setChecked(False)
         self._chk_ph_fallback.toggled.connect(self._recompute)
+        self._chk_allow_decants_unset = QCheckBox("Uwzględnij odlewki przy braku formy")
+        self._chk_allow_decants_unset.setChecked(False)
+        self._chk_allow_decants_unset.setToolTip(
+            "Gdy pozycja docelowa nie ma ustawionej formy (Flakon/Odlewka), domyślnie preferowane są pełne flakony."
+        )
+        self._chk_allow_decants_unset.toggled.connect(self._recompute)
         opts_row.addWidget(self._chk_same_kind)
+        opts_row.addWidget(self._chk_allow_decants_unset)
         opts_row.addWidget(self._chk_ph_fallback)
         opts_row.addStretch()
         root.addLayout(opts_row)
@@ -238,6 +245,7 @@ class OrderOptimizerDialog(QDialog):
             self._shop_perfumes,
             prefer_same_kind=self._chk_same_kind.isChecked(),
             allow_ph_fallback=self._chk_ph_fallback.isChecked(),
+            allow_decants_when_kind_unset=self._chk_allow_decants_unset.isChecked(),
         )
         self._plan_combo.blockSignals(True)
         self._plan_combo.clear()

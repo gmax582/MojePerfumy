@@ -42,7 +42,7 @@ class WearCalendarHeatmap(QWidget):
 
     def sizeHint(self) -> QSize:
         return QSize(
-            self._LEFT_PAD + self._WEEKS * (self._CELL + self._GAP) + 12,
+            self._LEFT_PAD + self._WEEKS * (self._CELL + self._GAP) + 36,
             self._TOP_PAD + 7 * (self._CELL + self._GAP) + self._BOTTOM_PAD,
         )
 
@@ -83,23 +83,36 @@ class WearCalendarHeatmap(QWidget):
     def _rebuild_rects(self) -> None:
         self._cell_rects.clear()
         self._month_labels.clear()
+        self._last_hover_date = ""
         # Wyrównaj koniec siatki do niedzieli tygodnia zawierającego end_date
         days_to_sun = (6 - self._end_date.weekday()) % 7
         grid_end = self._end_date + timedelta(days=days_to_sun)
         grid_start = grid_end - timedelta(days=self._WEEKS * 7 - 1)
+        f_lbl = self.font()
+        f_lbl.setPointSize(8)
+        fm = self.fontMetrics()
+        try:
+            from PySide6.QtGui import QFontMetrics  # noqa: PLC0415
+
+            fm = QFontMetrics(f_lbl)
+        except Exception:  # noqa: BLE001
+            pass
+        max_x = self._LEFT_PAD + self._WEEKS * (self._CELL + self._GAP) + 32
         last_month_key: tuple[int, int] | None = None
-        last_label_x = -999
+        last_label_end_x = -999
         for wk in range(self._WEEKS):
             wk_first = grid_start + timedelta(days=wk * 7)
             x = self._LEFT_PAD + wk * (self._CELL + self._GAP)
             m_key = (wk_first.year, wk_first.month)
-            if wk_first <= self._end_date and m_key != last_month_key and (x - last_label_x >= 28):
+            if wk_first <= self._end_date and m_key != last_month_key:
                 lbl = _MONTH_SHORT_PL[wk_first.month - 1]
                 if wk == 0 or wk_first.month == 1:
                     lbl = f"{lbl} '{str(wk_first.year)[-2:]}"
-                self._month_labels.append((x, lbl))
-                last_month_key = m_key
-                last_label_x = x
+                lbl_w = max(28, fm.horizontalAdvance(lbl) + 6)
+                if x >= last_label_end_x and x + lbl_w <= max_x:
+                    self._month_labels.append((x, lbl))
+                    last_month_key = m_key
+                    last_label_end_x = x + lbl_w
             for dow in range(7):
                 d = grid_start + timedelta(days=wk * 7 + dow)
                 if d > self._end_date:

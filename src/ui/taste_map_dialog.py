@@ -342,11 +342,14 @@ class TasteMapDialog(QDialog):
         self._chk_overlay_wl.toggled.connect(self._refresh_map)
         self._chk_overlay_shop = QCheckBox("Pokaż Sklepy (niebieskie okręgi)")
         self._chk_overlay_shop.toggled.connect(self._refresh_map)
+        self._btn_copy_png = QPushButton("📋 Kopiuj PNG")
+        self._btn_copy_png.clicked.connect(self._on_copy_png)
         self._btn_export_png = QPushButton("📷 Eksportuj PNG...")
         self._btn_export_png.clicked.connect(self._on_export_png)
         opt_row.addWidget(self._chk_overlay_wl)
         opt_row.addWidget(self._chk_overlay_shop)
         opt_row.addStretch()
+        opt_row.addWidget(self._btn_copy_png)
         opt_row.addWidget(self._btn_export_png)
         ml.addLayout(opt_row)
 
@@ -527,8 +530,14 @@ class TasteMapDialog(QDialog):
     def _refresh_pred_table(self) -> None:
         rep = self._report
         pool = list(self._wishlist)
-        if hasattr(self, "_chk_pred_shop") and self._chk_pred_shop.isChecked():
+        include_shop = hasattr(self, "_chk_pred_shop") and self._chk_pred_shop.isChecked()
+        if include_shop:
             pool.extend(self._shop)
+        if hasattr(self, "_pred_table"):
+            self._pred_table.setHorizontalHeaderItem(
+                0,
+                QTableWidgetItem("Kandydat (Życzenia + Sklepy)" if include_shop else "Kandydat (Lista Życzeń)"),
+            )
         preds = [predict_taste_score(p, rep) for p in pool]
         q = self._search_edit.text().strip().casefold()
         if q:
@@ -554,7 +563,7 @@ class TasteMapDialog(QDialog):
             it_n = QTableWidgetItem(pr.perfume.display_title)
             it_n.setData(Qt.ItemDataRole.UserRole, pr.perfume.id)
             self._pred_table.setItem(r, 0, it_n)
-            self._pred_table.setItem(r, 1, QTableWidgetItem(f"{pr.predicted_score_10:.1f}/10 ({pr.match_pct}%)"))
+            self._pred_table.setItem(r, 1, QTableWidgetItem(f"{pr.predicted_score_10:.1f}/10 (pokr. {pr.match_pct}%)"))
             self._pred_table.setItem(r, 2, QTableWidgetItem(", ".join(pr.positive_drivers) or "—"))
             self._pred_table.setItem(r, 3, QTableWidgetItem(", ".join(pr.negative_drivers) or "—"))
         self._sync_pred_jump_button()
@@ -615,10 +624,15 @@ class TasteMapDialog(QDialog):
         selected_ps = self._selected_pred_perfumes()
         if not selected_ps or self._on_add_wishlist is None:
             return
-        cand = selected_ps[0]
-        if cand.list_type == "shop":
+        shop_items = [cand for cand in selected_ps if cand.list_type == "shop"]
+        if not shop_items:
+            return
+        for cand in shop_items:
             self._on_add_wishlist(cand)
-            self._status_lbl.setText(f"☆ Dodano „{cand.display_title}” na Listę Życzeń.")
+        if len(shop_items) == 1:
+            self._status_lbl.setText(f"☆ Dodano „{shop_items[0].display_title}” na Listę Życzeń.")
+        else:
+            self._status_lbl.setText(f"☆ Dodano {len(shop_items)} pozycji ze Sklepów na Listę Życzeń.")
 
     def _on_pred_cart_clicked(self) -> None:
         if self._on_send_to_cart is None:
@@ -714,12 +728,7 @@ class TasteMapDialog(QDialog):
             self._on_jump(int(pid))
             self.accept()
 
-    def _on_export_png(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Eksportuj mapę PCA jako PNG", "mapa_gustu_pca.png", "PNG (*.png)")
-        if not path:
-            return
-        if not path.lower().endswith(".png"):
-            path = f"{path}.png"
+    def _render_map_pixmap(self) -> QPixmap:
         map_pm = self._canvas.grab()
         top_h = 44
         bot_h = 34
@@ -741,6 +750,24 @@ class TasteMapDialog(QDialog):
             )
         finally:
             painter.end()
+        return out
+
+    def _on_copy_png(self) -> None:
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        out = self._render_map_pixmap()
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setPixmap(out)
+            self._status_lbl.setText("📋 Skopiowano mapę PCA jako obraz PNG do schowka.")
+
+    def _on_export_png(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Eksportuj mapę PCA jako PNG", "mapa_gustu_pca.png", "PNG (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path = f"{path}.png"
+        out = self._render_map_pixmap()
         ok = out.save(path, "PNG")
         self._status_lbl.setText(f"✓ Zapisano mapę PNG: {Path(path).name}" if ok else "⚠ Nie udało się zapisać pliku PNG.")
 

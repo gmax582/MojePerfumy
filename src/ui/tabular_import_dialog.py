@@ -257,14 +257,17 @@ class TabularImportDialog(QDialog):
         if list_type == "shop":
             raw_sid = self._shop_combo.currentData()
             if raw_sid == NEW_SHOP_SENTINEL:
-                from src.ui.shop_dialogs import validate_new_shop_name  # noqa: PLC0415
+                from src.ui.shop_picker_widget import validate_new_shop_name  # noqa: PLC0415
 
-                try:
-                    new_name = validate_new_shop_name(self._new_shop_edit.text(), self._db.list_shops())
-                except ValueError as exc:
-                    self._status_lbl.setText(f"⚠ {exc}")
+                clean_name, err_msg = validate_new_shop_name(
+                    self._new_shop_edit.text(),
+                    self._db.list_shops(),
+                    allow_empty=False,
+                )
+                if err_msg:
+                    self._status_lbl.setText(f"⚠ {err_msg}")
                     return
-                created_shop = self._db.get_or_create_shop(new_name)
+                created_shop = self._db.get_or_create_shop(clean_name)
                 target_shop_id = int(created_shop.id) if created_shop.id is not None else None
             elif isinstance(raw_sid, int) and raw_sid >= 0:
                 target_shop_id = raw_sid

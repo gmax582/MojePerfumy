@@ -12,7 +12,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QVBoxLayout,
@@ -29,6 +32,7 @@ from PySide6.QtWidgets import (
 from src.label_sheet_renderer import (
     LABEL_PRESETS_MM,
     LabelItem,
+    compute_labels_per_page,
     export_labels_pages_png,
     export_labels_pdf,
     paginate_label_items,
@@ -58,6 +62,10 @@ class DecantLabelsDialog(QDialog):
         self._by_id = {int(p.id): p for p in self._perfumes if p.id is not None}
         self._db = db
         self._custom_items: list[LabelItem] = []
+        self._item_vol_overrides: dict[int, str] = {}
+        self._item_copies_overrides: dict[int, int] = {}
+        self._preview_zoom_100 = False
+        self._last_rendered_img = None
         self._current_page = 0
         self._batch_by_pid: dict[int, str] = {}
         self._batch_choices_by_pid: dict[int, list[str]] = {}
@@ -132,6 +140,80 @@ class DecantLabelsDialog(QDialog):
         opts_row.addWidget(self._offset_spin)
         root.addLayout(opts_row)
 
+        self._btn_toggle_cal = QPushButton("▸ Kalibracja arkusza (mm / marginesy / DPI)")
+        self._btn_toggle_cal.setCheckable(True)
+        self._btn_toggle_cal.toggled.connect(self._on_toggle_calibration)
+        root.addWidget(self._btn_toggle_cal)
+
+        self._cal_panel = QFrame()
+        self._cal_panel.setProperty("card", "subtle")
+        cal_lay = QHBoxLayout(self._cal_panel)
+        cal_lay.setContentsMargins(10, 6, 10, 6)
+        cal_lay.setSpacing(6)
+        self._chk_custom_size = QCheckBox("Własny:")
+        self._chk_custom_size.toggled.connect(self._on_custom_size_toggled)
+        self._custom_w_spin = QDoubleSpinBox()
+        self._custom_w_spin.setRange(15.0, 190.0)
+        self._custom_w_spin.setValue(45.0)
+        self._custom_w_spin.setPrefix("S:")
+        self._custom_w_spin.setSuffix("mm")
+        self._custom_w_spin.setEnabled(False)
+        self._custom_w_spin.valueChanged.connect(self._on_layout_param_changed)
+        self._custom_h_spin = QDoubleSpinBox()
+        self._custom_h_spin.setRange(10.0, 260.0)
+        self._custom_h_spin.setValue(25.0)
+        self._custom_h_spin.setPrefix("W:")
+        self._custom_h_spin.setSuffix("mm")
+        self._custom_h_spin.setEnabled(False)
+        self._custom_h_spin.valueChanged.connect(self._on_layout_param_changed)
+        self._margin_x_spin = QDoubleSpinBox()
+        self._margin_x_spin.setRange(0.0, 40.0)
+        self._margin_x_spin.setValue(8.0)
+        self._margin_x_spin.setPrefix("Mx:")
+        self._margin_x_spin.setSuffix("mm")
+        self._margin_x_spin.valueChanged.connect(self._on_layout_param_changed)
+        self._margin_y_spin = QDoubleSpinBox()
+        self._margin_y_spin.setRange(0.0, 40.0)
+        self._margin_y_spin.setValue(10.0)
+        self._margin_y_spin.setPrefix("My:")
+        self._margin_y_spin.setSuffix("mm")
+        self._margin_y_spin.valueChanged.connect(self._on_layout_param_changed)
+        self._gap_x_spin = QDoubleSpinBox()
+        self._gap_x_spin.setRange(0.0, 20.0)
+        self._gap_x_spin.setValue(2.5)
+        self._gap_x_spin.setPrefix("Ox:")
+        self._gap_x_spin.setSuffix("mm")
+        self._gap_x_spin.valueChanged.connect(self._on_layout_param_changed)
+        self._gap_y_spin = QDoubleSpinBox()
+        self._gap_y_spin.setRange(0.0, 20.0)
+        self._gap_y_spin.setValue(2.5)
+        self._gap_y_spin.setPrefix("Oy:")
+        self._gap_y_spin.setSuffix("mm")
+        self._gap_y_spin.valueChanged.connect(self._on_layout_param_changed)
+        self._border_combo = QComboBox()
+        self._border_combo.addItem("Ramka: ciągła", "solid")
+        self._border_combo.addItem("Przerywana", "dashed")
+        self._border_combo.addItem("Brak ramki", "none")
+        self._border_combo.currentIndexChanged.connect(self._schedule_preview)
+        self._dpi_combo = QComboBox()
+        self._dpi_combo.addItem("150 DPI", 150)
+        self._dpi_combo.addItem("300 DPI", 300)
+        self._dpi_combo.currentIndexChanged.connect(self._schedule_preview)
+        for w in (
+            self._chk_custom_size,
+            self._custom_w_spin,
+            self._custom_h_spin,
+            self._margin_x_spin,
+            self._margin_y_spin,
+            self._gap_x_spin,
+            self._gap_y_spin,
+            self._border_combo,
+            self._dpi_combo,
+        ):
+            cal_lay.addWidget(w)
+        self._cal_panel.hide()
+        root.addWidget(self._cal_panel)
+
         split = QSplitter(Qt.Orientation.Horizontal)
         left = QWidget()
         ll = QVBoxLayout(left)
@@ -152,6 +234,24 @@ class DecantLabelsDialog(QDialog):
         self._batch_pick_combo.hide()
         ll.addLayout(self._batch_pick_row)
 
+        self._item_ovr_row = QHBoxLayout()
+        self._item_ovr_lbl = QLabel("Zazn.:")
+        self._item_vol_edit = QLineEdit()
+        self._item_vol_edit.setPlaceholderText("poj. dla tej pozycji")
+        self._item_vol_edit.textEdited.connect(self._on_item_override_changed)
+        self._item_copies_spin = QSpinBox()
+        self._item_copies_spin.setRange(0, 20)
+        self._item_copies_spin.setSpecialValueText("global.")
+        self._item_copies_spin.setPrefix("kopii: ")
+        self._item_copies_spin.valueChanged.connect(self._on_item_override_changed)
+        self._item_ovr_row.addWidget(self._item_ovr_lbl)
+        self._item_ovr_row.addWidget(self._item_vol_edit, 1)
+        self._item_ovr_row.addWidget(self._item_copies_spin)
+        self._item_ovr_lbl.hide()
+        self._item_vol_edit.hide()
+        self._item_copies_spin.hide()
+        ll.addLayout(self._item_ovr_row)
+
         self._custom_mode_bar = QHBoxLayout()
         self._custom_mode_lbl = set_plain_text_format(QLabel("Tryb: rezerwacje ze Straganu"))
         self._custom_mode_lbl.setProperty("tone", "accent")
@@ -165,11 +265,11 @@ class DecantLabelsDialog(QDialog):
 
         sel_row = QHBoxLayout()
         btn_all = QPushButton("Wszystkie")
-        btn_all.clicked.connect(lambda: self._bulk_check(mode="all"))
+        btn_all.clicked.connect(lambda: self._bulk_check(mode="all", confirm=True))
         btn_none = QPushButton("Żadne")
-        btn_none.clicked.connect(lambda: self._bulk_check(mode="none"))
+        btn_none.clicked.connect(lambda: self._bulk_check(mode="none", confirm=True))
         btn_dec = QPushButton("Tylko odlewki")
-        btn_dec.clicked.connect(lambda: self._bulk_check(mode="decants"))
+        btn_dec.clicked.connect(lambda: self._bulk_check(mode="decants", confirm=True))
         sel_row.addWidget(btn_all)
         sel_row.addWidget(btn_none)
         sel_row.addWidget(btn_dec)
@@ -186,13 +286,13 @@ class DecantLabelsDialog(QDialog):
 
         self._list = QListWidget()
         for p in self._perfumes:
-            it = QListWidgetItem(p.display_title)
+            it = QListWidgetItem(self._format_list_label(p))
             it.setData(Qt.ItemDataRole.UserRole, p)
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(Qt.CheckState.Checked if self._list.count() < 12 else Qt.CheckState.Unchecked)
             self._list.addItem(it)
         self._list.itemChanged.connect(self._on_list_item_changed)
-        self._list.currentItemChanged.connect(lambda cur, _prev: self._sync_batch_picker_for_item(cur))
+        self._list.currentItemChanged.connect(lambda cur, _prev: self._sync_item_controls(cur))
         ll.addWidget(self._list, 1)
         split.addWidget(left)
 
@@ -204,16 +304,24 @@ class DecantLabelsDialog(QDialog):
         self._btn_prev_pg.clicked.connect(lambda: self._change_page(-1))
         self._page_lbl = set_plain_text_format(QLabel("Strona 1 / 1"))
         self._page_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._btn_zoom = QPushButton("🔍 100%")
+        self._btn_zoom.setCheckable(True)
+        self._btn_zoom.setToolTip("Przełącza dopasowanie strony lub pełny podgląd 1:1")
+        self._btn_zoom.toggled.connect(self._on_toggle_zoom)
         self._btn_next_pg = QPushButton("Następna ▶")
         self._btn_next_pg.clicked.connect(lambda: self._change_page(1))
         nav.addWidget(self._btn_prev_pg)
         nav.addWidget(self._page_lbl, 1)
+        nav.addWidget(self._btn_zoom)
         nav.addWidget(self._btn_next_pg)
         rl.addLayout(nav)
 
         self._preview_lbl = QLabel()
         self._preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        rl.addWidget(self._preview_lbl, 1)
+        self._preview_scroll = QScrollArea()
+        self._preview_scroll.setWidgetResizable(True)
+        self._preview_scroll.setWidget(self._preview_lbl)
+        rl.addWidget(self._preview_scroll, 1)
         split.addWidget(right)
         split.setSizes([340, 580])
         root.addWidget(split, 1)
@@ -233,6 +341,78 @@ class DecantLabelsDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         btns.addWidget(btn_close)
         root.addLayout(btns)
+
+    def _format_list_label(self, p: Perfume) -> str:
+        meta_parts: list[str] = []
+        if p.item_kind:
+            meta_parts.append(p.item_kind)
+        if p.id is not None and p.id in self._item_vol_overrides and self._item_vol_overrides[p.id]:
+            meta_parts.append(self._item_vol_overrides[p.id])
+        elif p.volume:
+            meta_parts.append(p.volume)
+        if p.id is not None and int(p.id) in self._batch_by_pid:
+            meta_parts.append(self._batch_by_pid[int(p.id)])
+        if p.id is not None and self._item_copies_overrides.get(int(p.id), 0) > 0:
+            meta_parts.append(f"×{self._item_copies_overrides[int(p.id)]}")
+        return f"{p.display_title} [{', '.join(meta_parts)}]" if meta_parts else p.display_title
+
+    def _on_toggle_calibration(self, expanded: bool) -> None:
+        self._cal_panel.setVisible(expanded)
+        self._btn_toggle_cal.setText(
+            "▾ Kalibracja arkusza (mm / marginesy / DPI)" if expanded else "▸ Kalibracja arkusza (mm / marginesy / DPI)"
+        )
+
+    def _on_custom_size_toggled(self, checked: bool) -> None:
+        self._preset_combo.setEnabled(not checked)
+        self._custom_w_spin.setEnabled(checked)
+        self._custom_h_spin.setEnabled(checked)
+        self._on_layout_param_changed()
+
+    def _on_layout_param_changed(self) -> None:
+        self._sync_offset_limit()
+        self._schedule_preview()
+
+    def _on_toggle_zoom(self, zoomed: bool) -> None:
+        self._preview_zoom_100 = zoomed
+        self._btn_zoom.setText("🔍 Dopasuj" if zoomed else "🔍 100%")
+        self._apply_preview_pixmap()
+
+    def _sync_item_controls(self, item: QListWidgetItem | None) -> None:
+        self._sync_batch_picker_for_item(item)
+        p = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        show_ovr = isinstance(p, Perfume) and p.id is not None and not self._custom_items
+        for w in (self._item_ovr_lbl, self._item_vol_edit, self._item_copies_spin):
+            w.setVisible(show_ovr)
+        if not show_ovr or not isinstance(p, Perfume) or p.id is None:
+            return
+        pid = int(p.id)
+        self._item_vol_edit.blockSignals(True)
+        self._item_copies_spin.blockSignals(True)
+        self._item_vol_edit.setText(self._item_vol_overrides.get(pid, ""))
+        self._item_copies_spin.setValue(self._item_copies_overrides.get(pid, 0))
+        self._item_vol_edit.blockSignals(False)
+        self._item_copies_spin.blockSignals(False)
+
+    def _on_item_override_changed(self) -> None:
+        cur = self._list.currentItem()
+        p = cur.data(Qt.ItemDataRole.UserRole) if cur is not None else None
+        if not isinstance(p, Perfume) or p.id is None:
+            return
+        pid = int(p.id)
+        vol = self._item_vol_edit.text().strip()
+        if vol:
+            self._item_vol_overrides[pid] = vol
+        else:
+            self._item_vol_overrides.pop(pid, None)
+        cp = int(self._item_copies_spin.value())
+        if cp > 0:
+            self._item_copies_overrides[pid] = cp
+        else:
+            self._item_copies_overrides.pop(pid, None)
+        self._list.blockSignals(True)
+        cur.setText(self._format_list_label(p))
+        self._list.blockSignals(False)
+        self._schedule_preview()
 
     def _sync_batch_picker_for_item(self, item: QListWidgetItem | None) -> None:
         p = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
@@ -259,6 +439,13 @@ class DecantLabelsDialog(QDialog):
         code = self._batch_pick_combo.currentText().strip()
         if isinstance(pid, int) and code:
             self._batch_by_pid[pid] = code
+            cur = self._list.currentItem()
+            if cur is not None:
+                p = cur.data(Qt.ItemDataRole.UserRole)
+                if isinstance(p, Perfume) and p.id == pid:
+                    self._list.blockSignals(True)
+                    cur.setText(self._format_list_label(p))
+                    self._list.blockSignals(False)
             self._schedule_preview()
 
     def _sync_custom_mode_ui(self) -> None:
@@ -277,6 +464,9 @@ class DecantLabelsDialog(QDialog):
             if in_custom
             else ""
         )
+        if in_custom:
+            for w in (self._item_ovr_lbl, self._item_vol_edit, self._item_copies_spin):
+                w.hide()
 
     def _exit_custom_mode(self) -> None:
         self._custom_items.clear()
@@ -300,7 +490,19 @@ class DecantLabelsDialog(QDialog):
             if it is not None:
                 it.setHidden(bool(q and q not in it.text().casefold()))
 
-    def _bulk_check(self, *, mode: str) -> None:
+    def _bulk_check(self, *, mode: str, confirm: bool = False) -> None:
+        if self._custom_items and confirm:
+            reply = show_plain_message(
+                self,
+                "Wyczyścić tryb rezerwacji?",
+                f"Aktywny jest tryb rezerwacji Decant Studio ({len(self._custom_items)} etykiet).\n"
+                "Zastąpić go zaznaczeniem z listy kolekcji?",
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         self._custom_items.clear()
         self._sync_custom_mode_ui()
         self._list.blockSignals(True)
@@ -359,14 +561,34 @@ class DecantLabelsDialog(QDialog):
         self._update_preview()
 
     def _current_size_mm(self) -> tuple[float, float]:
+        if hasattr(self, "_chk_custom_size") and self._chk_custom_size.isChecked():
+            return float(self._custom_w_spin.value()), float(self._custom_h_spin.value())
         raw = self._preset_combo.currentData() or (45.0, 25.0)
         return float(raw[0]), float(raw[1])
 
+    def _current_layout_kwargs(self) -> dict[str, object]:
+        w_mm, h_mm = self._current_size_mm()
+        return {
+            "label_w_mm": w_mm,
+            "label_h_mm": h_mm,
+            "margin_x_mm": float(self._margin_x_spin.value()) if hasattr(self, "_margin_x_spin") else 8.0,
+            "margin_y_mm": float(self._margin_y_spin.value()) if hasattr(self, "_margin_y_spin") else 10.0,
+            "gap_x_mm": float(self._gap_x_spin.value()) if hasattr(self, "_gap_x_spin") else 2.5,
+            "gap_y_mm": float(self._gap_y_spin.value()) if hasattr(self, "_gap_y_spin") else 2.5,
+            "border_style": str(self._border_combo.currentData() or "solid") if hasattr(self, "_border_combo") else "solid",
+            "dpi": int(self._dpi_combo.currentData() or 150) if hasattr(self, "_dpi_combo") else 150,
+        }
+
     def _sync_offset_limit(self) -> None:
         w_mm, h_mm = self._current_size_mm()
-        from src.label_sheet_renderer import compute_labels_per_page  # noqa: PLC0415
-
-        _cols, _rows, per_page = compute_labels_per_page(w_mm, h_mm)
+        _cols, _rows, per_page = compute_labels_per_page(
+            w_mm,
+            h_mm,
+            margin_x_mm=float(self._margin_x_spin.value()) if hasattr(self, "_margin_x_spin") else 8.0,
+            margin_y_mm=float(self._margin_y_spin.value()) if hasattr(self, "_margin_y_spin") else 10.0,
+            gap_x_mm=float(self._gap_x_spin.value()) if hasattr(self, "_gap_x_spin") else 2.5,
+            gap_y_mm=float(self._gap_y_spin.value()) if hasattr(self, "_gap_y_spin") else 2.5,
+        )
         self._offset_spin.setMaximum(max(0, per_page - 1))
 
     def _selected_items(self) -> list[LabelItem]:
@@ -393,20 +615,43 @@ class DecantLabelsDialog(QDialog):
             if it is not None and it.checkState() == Qt.CheckState.Checked:
                 p = it.data(Qt.ItemDataRole.UserRole)
                 if isinstance(p, Perfume):
-                    bc = self._batch_by_pid.get(int(p.id), "") if (use_batch and p.id is not None) else ""
-                    li = LabelItem(perfume=p, volume_text=vol_override, batch_code=bc)
-                    out.extend([li] * copies)
+                    pid = int(p.id) if p.id is not None else -1
+                    bc = self._batch_by_pid.get(pid, "") if (use_batch and pid >= 0) else ""
+                    item_vol = self._item_vol_overrides.get(pid, "") if pid >= 0 else ""
+                    item_cp = self._item_copies_overrides.get(pid, 0) if pid >= 0 else 0
+                    li = LabelItem(perfume=p, volume_text=item_vol or vol_override, batch_code=bc)
+                    out.extend([li] * (item_cp if item_cp > 0 else copies))
         return out
 
     def _change_page(self, delta: int) -> None:
         self._current_page += delta
         self._update_preview()
 
+    def _apply_preview_pixmap(self) -> None:
+        if self._last_rendered_img is None:
+            return
+        pm = QPixmap.fromImage(self._last_rendered_img)
+        if not self._preview_zoom_100:
+            pm = pm.scaled(420, 520, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self._preview_lbl.setMinimumSize(0, 0)
+        else:
+            pm = pm.scaledToWidth(760, Qt.TransformationMode.SmoothTransformation)
+        self._preview_lbl.setPixmap(pm)
+
     def _update_preview(self) -> None:
-        w_mm, h_mm = self._current_size_mm()
+        kw = self._current_layout_kwargs()
         offset = int(self._offset_spin.value())
         items = self._selected_items()
-        pages = paginate_label_items(items, label_w_mm=float(w_mm), label_h_mm=float(h_mm), start_offset=offset)
+        pages = paginate_label_items(
+            items,
+            label_w_mm=float(kw["label_w_mm"]),  # type: ignore[arg-type]
+            label_h_mm=float(kw["label_h_mm"]),  # type: ignore[arg-type]
+            margin_x_mm=float(kw["margin_x_mm"]),  # type: ignore[arg-type]
+            margin_y_mm=float(kw["margin_y_mm"]),  # type: ignore[arg-type]
+            gap_x_mm=float(kw["gap_x_mm"]),  # type: ignore[arg-type]
+            gap_y_mm=float(kw["gap_y_mm"]),  # type: ignore[arg-type]
+            start_offset=offset,
+        )
         total_pages = max(1, len(pages))
         self._current_page = max(0, min(total_pages - 1, self._current_page))
         self._page_lbl.setText(f"Strona {self._current_page + 1} / {total_pages} ({len(items)} etykiet)")
@@ -415,35 +660,52 @@ class DecantLabelsDialog(QDialog):
         self._btn_pdf.setEnabled(bool(items))
         self._btn_png.setEnabled(bool(items))
 
-        img = render_labels_png(
+        self._last_rendered_img = render_labels_png(
             items,
-            label_w_mm=float(w_mm),
-            label_h_mm=float(h_mm),
+            label_w_mm=float(kw["label_w_mm"]),  # type: ignore[arg-type]
+            label_h_mm=float(kw["label_h_mm"]),  # type: ignore[arg-type]
+            margin_x_mm=float(kw["margin_x_mm"]),  # type: ignore[arg-type]
+            margin_y_mm=float(kw["margin_y_mm"]),  # type: ignore[arg-type]
+            gap_x_mm=float(kw["gap_x_mm"]),  # type: ignore[arg-type]
+            gap_y_mm=float(kw["gap_y_mm"]),  # type: ignore[arg-type]
+            border_style=str(kw["border_style"]),
+            dpi=150,
             dark_style=self._chk_dark.isChecked(),
             show_notes=self._chk_notes.isChecked(),
             page_index=self._current_page,
             start_offset=offset,
         )
-        pm = QPixmap.fromImage(img).scaled(400, 500, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        self._preview_lbl.setPixmap(pm)
+        self._apply_preview_pixmap()
 
     def _on_save_pdf(self) -> None:
         items = self._selected_items()
         if not items:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Zapisz arkusz etykiet PDF", "etykiety_odlewki.pdf", "PDF (*.pdf)")
+        last_dir = ""
+        if self._db is not None and hasattr(self._db, "get_setting"):
+            last_dir = str(self._db.get_setting("export_last_dir", "") or "")
+        default_pdf = str(Path(last_dir) / "etykiety_odlewki.pdf") if last_dir and Path(last_dir).is_dir() else "etykiety_odlewki.pdf"
+        path, _ = QFileDialog.getSaveFileName(self, "Zapisz arkusz etykiet PDF", default_pdf, "PDF (*.pdf)")
         if not path:
             return
         out_path = Path(path)
         if out_path.suffix.lower() != ".pdf":
             out_path = out_path.with_suffix(".pdf")
-        w_mm, h_mm = self._preset_combo.currentData() or (45.0, 25.0)
+        if self._db is not None and hasattr(self._db, "set_setting"):
+            self._db.set_setting("export_last_dir", str(out_path.parent))
+        kw = self._current_layout_kwargs()
         try:
             saved = export_labels_pdf(
                 items,
                 out_path,
-                label_w_mm=float(w_mm),
-                label_h_mm=float(h_mm),
+                label_w_mm=float(kw["label_w_mm"]),  # type: ignore[arg-type]
+                label_h_mm=float(kw["label_h_mm"]),  # type: ignore[arg-type]
+                margin_x_mm=float(kw["margin_x_mm"]),  # type: ignore[arg-type]
+                margin_y_mm=float(kw["margin_y_mm"]),  # type: ignore[arg-type]
+                gap_x_mm=float(kw["gap_x_mm"]),  # type: ignore[arg-type]
+                gap_y_mm=float(kw["gap_y_mm"]),  # type: ignore[arg-type]
+                border_style=str(kw["border_style"]),
+                dpi=int(kw["dpi"]),  # type: ignore[arg-type]
                 dark_style=self._chk_dark.isChecked(),
                 show_notes=self._chk_notes.isChecked(),
                 start_offset=int(self._offset_spin.value()),
@@ -470,16 +732,42 @@ class DecantLabelsDialog(QDialog):
         items = self._selected_items()
         if not items:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Zapisz arkusze etykiet PNG", "etykiety_odlewki.png", "PNG (*.png)")
+        last_dir = ""
+        if self._db is not None and hasattr(self._db, "get_setting"):
+            last_dir = str(self._db.get_setting("export_last_dir", "") or "")
+        default_png = str(Path(last_dir) / "etykiety_odlewki.png") if last_dir and Path(last_dir).is_dir() else "etykiety_odlewki.png"
+        path, _ = QFileDialog.getSaveFileName(self, "Zapisz arkusze etykiet PNG", default_png, "PNG (*.png)")
         if not path:
             return
-        w_mm, h_mm = self._preset_combo.currentData() or (45.0, 25.0)
+        out_base = Path(path)
+        if out_base.suffix.lower() != ".png":
+            out_base = out_base.with_suffix(".png")
+            if out_base.exists():
+                reply_ovr = show_plain_message(
+                    self,
+                    "Nadpisać plik PNG?",
+                    f"Plik „{out_base.name}” już istnieje. Czy go nadpisać?",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    default_button=QMessageBox.StandardButton.No,
+                )
+                if reply_ovr != QMessageBox.StandardButton.Yes:
+                    return
+        if self._db is not None and hasattr(self._db, "set_setting"):
+            self._db.set_setting("export_last_dir", str(out_base.parent))
+        kw = self._current_layout_kwargs()
         try:
             saved = export_labels_pages_png(
                 items,
-                path,
-                label_w_mm=float(w_mm),
-                label_h_mm=float(h_mm),
+                out_base,
+                label_w_mm=float(kw["label_w_mm"]),  # type: ignore[arg-type]
+                label_h_mm=float(kw["label_h_mm"]),  # type: ignore[arg-type]
+                margin_x_mm=float(kw["margin_x_mm"]),  # type: ignore[arg-type]
+                margin_y_mm=float(kw["margin_y_mm"]),  # type: ignore[arg-type]
+                gap_x_mm=float(kw["gap_x_mm"]),  # type: ignore[arg-type]
+                gap_y_mm=float(kw["gap_y_mm"]),  # type: ignore[arg-type]
+                border_style=str(kw["border_style"]),
+                dpi=int(kw["dpi"]),  # type: ignore[arg-type]
                 dark_style=self._chk_dark.isChecked(),
                 show_notes=self._chk_notes.isChecked(),
                 start_offset=int(self._offset_spin.value()),
@@ -487,4 +775,17 @@ class DecantLabelsDialog(QDialog):
         except OSError as exc:
             show_plain_message(self, "Błąd zapisu PNG", str(exc), icon=QMessageBox.Icon.Critical)
             return
-        self._status_lbl.setText(f"✓ Zapisano {len(saved)} str. PNG ({saved[0].name}...)")
+        self._status_lbl.setText(f"✓ Zapisano {len(saved)} str. PNG ({kw['dpi']} DPI · {saved[0].name})")
+        from PySide6.QtCore import QUrl  # noqa: PLC0415
+        from PySide6.QtGui import QDesktopServices  # noqa: PLC0415
+
+        reply = show_plain_message(
+            self,
+            "Zapisano PNG",
+            f"Zapisano {len(saved)} str. PNG ({kw['dpi']} DPI) w folderze „{saved[0].parent.name}”.\nCzy otworzyć folder docelowy?",
+            icon=QMessageBox.Icon.Information,
+            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            default_button=QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(saved[0].parent)))

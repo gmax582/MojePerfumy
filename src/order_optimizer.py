@@ -102,6 +102,7 @@ def optimize_split_order(
     *,
     prefer_same_kind: bool = True,
     allow_ph_fallback: bool = False,
+    allow_decants_when_kind_unset: bool = False,
 ) -> list[OrderPlan]:
     """Zwraca do 3 planów zakupu: najtańszy podział, najmniej paczek oraz najwyższe pokrycie u 1 sprzedawcy."""
     if not targets or not shops or not shop_perfumes:
@@ -138,9 +139,15 @@ def optimize_split_order(
             s_idx = idx_by_shop[sid]
             matched_ids: set[int] = set()
             for v in tgt_variants:
-                m = s_idx.find_match_with_id(v, mode="smart")
-                if m is not None and m[0] is not None:
-                    matched_ids.add(int(m[0]))
+                if hasattr(s_idx, "find_all_matching_ids"):
+                    for mid in s_idx.find_all_matching_ids(v, mode="smart"):
+                        matched_ids.add(int(mid))
+                else:
+                    m = s_idx.find_match_with_id(v, mode="smart")
+                    if m is not None and m[0] is not None:
+                        matched_ids.add(int(m[0]))
+            bottle_cands: dict[int, MatchedOffer] = {}
+            decant_cands: dict[int, MatchedOffer] = {}
             for sp in s_items:
                 if sp.id is None:
                     continue
@@ -154,9 +161,18 @@ def optimize_split_order(
                 if src not in allowed_sources or pr is None or pr <= 0:
                     continue
                 cand = MatchedOffer(target=tgt, offer=sp, shop=shop_by_id[sid], price_pln=float(pr), per_100ml=per100)
-                prev = best_by_shop.get(sid)
-                if prev is None or cand.price_pln < prev.price_pln:
-                    best_by_shop[sid] = cand
+                if not tgt.item_kind and not allow_decants_when_kind_unset:
+                    bucket = decant_cands if _is_decant_item(sp) else bottle_cands
+                    prev_b = bucket.get(sid)
+                    if prev_b is None or cand.price_pln < prev_b.price_pln:
+                        bucket[sid] = cand
+                else:
+                    prev = best_by_shop.get(sid)
+                    if prev is None or cand.price_pln < prev.price_pln:
+                        best_by_shop[sid] = cand
+            if not tgt.item_kind and not allow_decants_when_kind_unset:
+                chosen_bucket = bottle_cands if bottle_cands else decant_cands
+                best_by_shop.update(chosen_bucket)
         if best_by_shop:
             opts = sorted(best_by_shop.values(), key=lambda o: o.price_pln)
             candidates_per_target.append((tgt, opts))

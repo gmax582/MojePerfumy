@@ -541,6 +541,11 @@ class PasteShopOfferDialog(QDialog):
         self._preview_split.addWidget(self._kept_box)
 
         self._dups_table.itemChanged.connect(self._on_dup_checkbox_changed)
+        from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
+
+        self._dups_space_sc = QShortcut(QKeySequence(Qt.Key.Key_Space), self._dups_table)
+        self._dups_space_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._dups_space_sc.activated.connect(self._toggle_selected_dup_rows)
         dl.addWidget(self._dups_table)
         self._dups_box.hide()
         self._preview_split.addWidget(self._dups_box)
@@ -658,12 +663,16 @@ class PasteShopOfferDialog(QDialog):
     def _render_kept_table(self) -> None:
         if not hasattr(self, "_kept_table"):
             return
-        kept = self._kept_entries
-        self._kept_box.setVisible(bool(kept))
-        self._kept_hdr.setText(f"✓ Pozycje do zapisania ({len(kept)}):")
-        self._kept_table.setRowCount(len(kept))
-        for row, entry in enumerate(kept):
-            self._kept_table.setItem(row, 0, QTableWidgetItem(entry.clean_name))
+        final_items = self._final_entries_to_save()
+        kept_cnt = len(self._kept_entries)
+        restored_cnt = len(final_items) - kept_cnt
+        self._kept_box.setVisible(bool(final_items))
+        hdr_extra = f" (w tym przywrócone: {restored_cnt})" if restored_cnt > 0 else ""
+        self._kept_hdr.setText(f"✓ Pozycje do zapisania ({len(final_items)}){hdr_extra}:")
+        self._kept_table.setRowCount(len(final_items))
+        for row, entry in enumerate(final_items):
+            prefix = "↩ " if row >= kept_cnt else ""
+            self._kept_table.setItem(row, 0, QTableWidgetItem(f"{prefix}{entry.clean_name}"))
             self._kept_table.setItem(row, 1, QTableWidgetItem(entry.extracted_volume or "—"))
             self._kept_table.setItem(row, 2, QTableWidgetItem(entry.extracted_kind or "—"))
             self._kept_table.setItem(row, 3, QTableWidgetItem(entry.extracted_price or "—"))
@@ -727,7 +736,37 @@ class PasteShopOfferDialog(QDialog):
                 item.setText("Pomiń" if is_skipped else "Zapisz")
             finally:
                 self._updating_dups_table = False
+            self._render_kept_table()
             self._update_summary_counts()
+
+    def _toggle_selected_dup_rows(self) -> None:
+        sm = self._dups_table.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
+        if not rows and self._dups_table.currentRow() >= 0:
+            rows = [self._dups_table.currentRow()]
+        if not rows:
+            return
+        # Jeśli choć jeden jest zaznaczony jako "Pomiń", odznacz wszystkie wybrane; w przeciwnym razie zaznacz.
+        target_skip = not any(self._skip_flags[r] for r in rows if 0 <= r < len(self._skip_flags))
+        state = Qt.CheckState.Checked if target_skip else Qt.CheckState.Unchecked
+        lbl = "Pomiń" if target_skip else "Zapisz"
+        self._updating_dups_table = True
+        try:
+            for r in rows:
+                if 0 <= r < len(self._skip_flags):
+                    self._skip_flags[r] = target_skip
+                    mkey = self._match_key(self._removed_matches[r])
+                    if target_skip:
+                        self._manual_keep_keys.discard(mkey)
+                    else:
+                        self._manual_keep_keys.add(mkey)
+                    if (cell := self._dups_table.item(r, 0)) is not None:
+                        cell.setCheckState(state)
+                        cell.setText(lbl)
+        finally:
+            self._updating_dups_table = False
+        self._render_kept_table()
+        self._update_summary_counts()
 
     def _set_all_duplicates_skipped(self, skip: bool) -> None:
         self._timer.stop()
@@ -749,6 +788,7 @@ class PasteShopOfferDialog(QDialog):
         finally:
             self._updating_dups_table = False
             self._dups_table.setUpdatesEnabled(True)
+        self._render_kept_table()
         self._update_summary_counts()
 
     def _final_entries_to_save(self) -> list[CleanedPerfumeEntry]:

@@ -1207,7 +1207,7 @@ def _run_local_cache_mode(ctx: _DiscoveryCtx) -> DiscoverySummary:
         )
     criteria = ctx.criteria
     progress = ctx.progress
-    pairs = ctx.cache.iter_cached_pairs()
+    pairs = ctx.cache.iter_cached_pairs(include_stubs=not bool(criteria.accord_keywords))
     progress.total_candidates = len(pairs)
     progress.status_text = f"Filtruję {len(pairs)} perfum z lokalnego cache (0 zapytań do sieci)..."
     ctx.emit_progress()

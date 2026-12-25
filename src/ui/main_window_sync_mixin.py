@@ -341,8 +341,9 @@ class MainWindowSyncMixin:
             fresh.parfumo_url = new_url
         if (saved_metrics > 0 or new_url) and "Parfumo" not in fresh.enrichment_sources:
             fresh.enrichment_sources.append("Parfumo")
-        if saved_metrics > 0 and fresh.enrichment_status in ("", "pending", "not_found"):
+        if saved_metrics > 0 and fresh.enrichment_status in ("", "pending", "not_found", "partial", "error"):
             fresh.enrichment_status = "done"
+            fresh.enrichment_error = ""
 
         self.db.update_perfume(fresh, profile_id=target_profile)
         if is_active_profile:
@@ -360,6 +361,7 @@ class MainWindowSyncMixin:
 
         target_profile = profile_id if profile_id > 0 else int(self._current_profile.id or 1)
         fresh: Perfume | None = None
+        is_different_frag = False
         if perfume_id > 0:
             fresh = self.db.get_perfume(perfume_id, profile_id=target_profile)
         else:
@@ -428,12 +430,6 @@ class MainWindowSyncMixin:
                     if reply != QMessageBox.StandardButton.Yes:
                         return
                 fresh = self.db.get_perfume(sel.id, profile_id=target_profile)
-                if fresh is not None and is_different_frag:
-                    fresh.clear_fragrantica_fields()
-                    fresh.clear_parfumo_fields()
-                    fresh.clear_perfumehub_fields()
-                    fresh.concentration = ""
-                    fresh.enrichment_sources = []
         if fresh is None or fresh.id is None:
             if perfume_id == 0:
                 self.show_toast("ℹ Odebrano stronę Fragrantica — zaznacz perfum w aplikacji, aby go zaktualizować")
@@ -446,6 +442,18 @@ class MainWindowSyncMixin:
             if reloaded is None:
                 return
             fresh = reloaded
+
+        if is_different_frag:
+            from src.backup_merge import is_custom_cover_path  # noqa: PLC0415
+
+            custom_cover = fresh.image_local_path if is_custom_cover_path(fresh.image_local_path) else ""
+            fresh.clear_fragrantica_fields()
+            if custom_cover:
+                fresh.image_local_path = custom_cover
+            fresh.clear_parfumo_fields()
+            fresh.clear_perfumehub_fields()
+            fresh.concentration = ""
+            fresh.enrichment_sources = []
 
         from src.enrichment.service import PerfumeEnricher  # noqa: PLC0415
 
@@ -485,8 +493,14 @@ class MainWindowSyncMixin:
             return
         mode_lbl = "Auto-Sync Fragrantica" if self.parfumo_bridge.sync_mode == "fragrantica" else "Auto-Sync Parfumo"
         extra_parts: list[str] = []
-        skipped_cnt = int(getattr(self.parfumo_bridge, "_skipped", 0) or 0)
-        no_metrics_cnt = int(getattr(self.parfumo_bridge, "_no_metrics", 0) or 0)
+        skipped_cnt, no_metrics_cnt = (
+            self.parfumo_bridge.last_finished_stats()
+            if hasattr(self.parfumo_bridge, "last_finished_stats")
+            else (
+                int(getattr(self.parfumo_bridge, "_skipped", 0) or 0),
+                int(getattr(self.parfumo_bridge, "_no_metrics", 0) or 0),
+            )
+        )
         if skipped_cnt > 0:
             extra_parts.append(f"pominięto {skipped_cnt}")
         if no_metrics_cnt > 0:
@@ -617,7 +631,7 @@ class MainWindowSyncMixin:
         self,
         perfume: Perfume,
         success: bool,
-        _summary: str,
+        summary: str,
         meta: dict | None = None,
     ) -> None:
         if perfume.id is None:
@@ -637,6 +651,7 @@ class MainWindowSyncMixin:
                 self._batch_ok += 1
             else:
                 self._batch_fail += 1
+                self._last_worker_fail_summary = (summary or "").strip()
             self._flush_detail_for_id(perfume.id)
 
         fresh = self.db.get_perfume(perfume.id, profile_id=job_profile_id)
@@ -644,12 +659,14 @@ class MainWindowSyncMixin:
             return
 
         fetched_sources: set[str] = set(meta_dict.get("fetched_sources") or ())
+        cleared_sources: set[str] = set(meta_dict.get("cleared_sources") or ())
         manual_source: str | None = meta_dict.get("manual_source")
         initial_urls: dict[str, str] | None = meta_dict.get("initial_urls")
         merged = merge_worker_result(
             perfume,
             fresh,
             fetched_sources=fetched_sources,
+            cleared_sources=cleared_sources,
             manual_source=manual_source,
             initial_urls=initial_urls,
         )
@@ -697,18 +714,22 @@ class MainWindowSyncMixin:
         total = self._batch_ok + self._batch_fail
         ok_cnt = self._batch_ok
         fail_cnt = self._batch_fail
+        last_err = str(getattr(self, "_last_worker_fail_summary", "") or "").strip()
         self._batch_ok = 0
         self._batch_fail = 0
+        self._last_worker_fail_summary = ""
         if total > 0:
             if fail_cnt == 0:
                 self.show_toast(f"✓ Pobrano dane dla {ok_cnt}/{total} perfum")
             elif ok_cnt == 0:
+                detail = f": {last_err}" if last_err and last_err != "Brak wyników" else " — użyj „Linki / Szukaj”"
                 self.show_toast(
-                    f"⚠ Nie udało się pobrać danych ({fail_cnt}/{total}) — użyj „Linki / Szukaj”",
-                    duration_ms=4200,
+                    f"⚠ Nie udało się pobrać danych ({fail_cnt}/{total}){detail}",
+                    duration_ms=4800,
                 )
             else:
+                extra = f" (ostatni błąd: {last_err})" if last_err and last_err != "Brak wyników" else ""
                 self.show_toast(
-                    f"✓ Zakończono pobieranie: pobrano {ok_cnt}/{total}, nie znaleziono {fail_cnt}",
-                    duration_ms=4200,
+                    f"✓ Zakończono pobieranie: pobrano {ok_cnt}/{total}, błędy/brak {fail_cnt}{extra}",
+                    duration_ms=4800,
                 )

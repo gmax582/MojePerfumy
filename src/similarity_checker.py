@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from src.deduplicator import PerfumeMatchIndex, candidate_names_for_perfume
 from src.models import Perfume
 from src.scent_vectors import build_accord_vector, build_note_set, cosine_similarity, jaccard_similarity, vector_norm
-from src.text_utils import normalize_key
 
 
 @dataclass
@@ -124,7 +123,9 @@ class CollectionSimilarityIndex:
             shared_acc: list[str] = []
             seen_acc: set[str] = set()
             for a in candidate.accords[:8]:
-                k = normalize_key(a.name)
+                from src.text_utils import canonicalize_scent_token  # noqa: PLC0415
+
+                k = canonicalize_scent_token(a.name)
                 if k and k in own_acc and k not in seen_acc:
                     seen_acc.add(k)
                     shared_acc.append(a.name)

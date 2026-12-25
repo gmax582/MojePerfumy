@@ -891,30 +891,42 @@ def compute_note_timelines(entries: Sequence[PerfumeNoteEntry]) -> list[tuple[Pe
     return [(entry, elapsed_by_idx.get(idx, "")) for idx, entry in enumerate(entries)]
 
 
+_VOL_MULT_ML_RE = re.compile(r"(?<![a-zA-Z0-9])(\d{1,2})\s*[x×]\s*(\d+(?:[.,]\d{1,2})?)\s*ml\b", re.IGNORECASE)
+_VOL_FRAC_ML_RE = re.compile(r"(?<![\d/])(1)\s*/\s*(2|4)\s*ml\b", re.IGNORECASE)
 _VOL_PARTIAL_ML_RE = re.compile(r"(\d+(?:[.,]\d{1,2})?)\s*/\s*\d+(?:[.,]\d{1,2})?\s*ml\b", re.IGNORECASE)
 _VOL_ML_RE = re.compile(r"(\d+(?:[.,]\d{1,2})?)\s*ml\b", re.IGNORECASE)
 _VOL_FL_OZ_RE = re.compile(r"(\d+(?:[.,]\d{1,2})?)\s*(?:fl\.?\s*oz\.?|oz\b)", re.IGNORECASE)
 _FOREIGN_CURRENCY_RE = re.compile(r"(?:€|\$|£|\b(?:eur|usd|gbp|chf|czk|nok|sek|dkk)\b)", re.IGNORECASE)
 _PRICE_NUM_BODY = (
     r"(?<![\d.,-])("
-    r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?"
-    r"|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?"
+    r"[1-9]\d{0,2}(?:\.\d{3})+(?:,\d{1,2})?"
+    r"|[1-9]\d{0,2}(?:,\d{3})+(?:\.\d{1,2})?"
     r"|[1-9]\d{0,2}(?:[\s\xa0]\d{3})+(?:[.,]\d{1,2})?"
-    r"|\d+(?:[.,]\d{1,2})?"
+    r"|\d+(?:[.,]\d{1,3})?"
     r")(?![\d]|[.,]\d)"
 )
 _PRICE_THOUSANDS_RE = re.compile(_PRICE_NUM_BODY)
-_PRICE_PLN_ADJACENT_RE = re.compile(rf"{_PRICE_NUM_BODY}\s*(?:zł|zl|pln)\b", re.IGNORECASE)
-_DOT_THOUSANDS_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$")
-_COMMA_THOUSANDS_RE = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$")
+_PRICE_PLN_ADJACENT_RE = re.compile(rf"{_PRICE_NUM_BODY}\s*(?:zł|zl|pln)\b(?!\s*/\s*(?:\d+\s*)?ml\b)", re.IGNORECASE)
+_DOT_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+(?:,\d{1,2})?$")
+_COMMA_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:,\d{3})+(?:\.\d{1,2})?$")
 
 
 def parse_volume_ml(volume_text: str) -> float | None:
-    """Parsuje pojemność w mililitrach z tekstu (np. '100ml', '50/100ml', '2,5 ml', '3.4 fl. oz.')."""
+    """Parsuje pojemność w mililitrach z tekstu (np. '100ml', '2x50ml', '50/100ml', '1/2 ml', '3.4 fl. oz.')."""
     raw = (volume_text or "").strip()
     if not raw:
         return None
-    # Najpierw pojemność ubytkowa (np. '50/100ml' -> pozostałe 50 ml płynu)
+    m_mult = _VOL_MULT_ML_RE.search(raw)
+    if m_mult:
+        try:
+            val = float(int(m_mult.group(1))) * float(m_mult.group(2).replace(",", "."))
+            return round(val, 2) if 0.1 <= val <= 2000.0 else None
+        except ValueError:
+            return None
+    m_frac = _VOL_FRAC_ML_RE.search(raw)
+    if m_frac:
+        return round(float(m_frac.group(1)) / float(m_frac.group(2)), 2)
+    # Pojemność ubytkowa (np. '50/100ml' -> pozostałe 50 ml płynu)
     m_partial = _VOL_PARTIAL_ML_RE.search(raw)
     if m_partial:
         try:
@@ -940,21 +952,31 @@ def parse_volume_ml(volume_text: str) -> float | None:
 
 
 def parse_price_pln(price_text: str) -> float | None:
-    """Parsuje cenę w PLN z tekstu oferty (np. '95 zł', '89,90 PLN', '1.200 zł'). Odrzuca obce waluty (EUR/USD/GBP)."""
+    """Parsuje cenę w PLN z tekstu oferty (np. '95 zł', '89,90 PLN', '1.200 zł'). Odrzuca obce waluty (EUR/USD/GBP) i zł/ml."""
     raw = (price_text or "").strip()
     if not raw:
         return None
-    # Usuń prefiksy pojemności (np. '100 ml - 250 zł', '50/100ml - 200 zł'), aby nie zwrócić pojemności jako ceny
-    cleaned = _VOL_PARTIAL_ML_RE.sub(" ", raw)
-    cleaned = _VOL_ML_RE.sub(" ", cleaned)
-    cleaned = _VOL_FL_OZ_RE.sub(" ", cleaned)
-    # Priorytet dla kwoty stojącej bezpośrednio przed walutą zł/PLN (chroni np. '100 ml (flakon 2024) 350 zł')
-    m = _PRICE_PLN_ADJACENT_RE.search(cleaned)
-    if not m:
-        # Jeśli tekst wyraźnie określa obcą walutę (bez kwoty w PLN), nie traktuj jej 1:1 jako PLN
+    # Jeśli podano sumę po znaku '=', preferuj kwotę końcową
+    candidates = [raw.rsplit("=", 1)[1].strip(), raw] if "=" in raw else [raw]
+    m = None
+    for cand in candidates:
+        cleaned = _VOL_MULT_ML_RE.sub(" ", cand)
+        cleaned = _VOL_PARTIAL_ML_RE.sub(" ", cleaned)
+        cleaned = _VOL_ML_RE.sub(" ", cleaned)
+        cleaned = _VOL_FL_OZ_RE.sub(" ", cleaned)
+        m = _PRICE_PLN_ADJACENT_RE.search(cleaned)
+        if m:
+            break
         if _FOREIGN_CURRENCY_RE.search(cleaned):
             return None
-        m = _PRICE_THOUSANDS_RE.search(cleaned)
+        # Odrzuć samodzielną stawkę jednostkową zł/ml
+        if re.search(r"(?:zł|zl|pln)\s*/\s*(?:\d+\s*)?ml\b", cleaned, re.IGNORECASE):
+            return None
+        # Fallback bez waluty (pomijaj czterocyfrowe lata na początku typu "2024 350")
+        m_fb = _PRICE_THOUSANDS_RE.search(re.sub(r"\b(?:19|20)\d{2}\b", " ", cleaned))
+        if m_fb:
+            m = m_fb
+            break
     if not m:
         return None
     token = m.group(1).replace(" ", "").replace("\xa0", "")

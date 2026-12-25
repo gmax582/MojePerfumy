@@ -480,12 +480,27 @@ class PriceHistoryDialog(QDialog):
             return txt.replace(".", ",") if use_comma else txt
 
         lines = ["Data;Cena (PLN);Pojemnosc (ml);Cena za 100ml (PLN)"]
+        by_id = {int(r["id"]): r for r in self._visible_rows if r.get("id") is not None}
+        ordered_rows: list[dict] = []
+        for row_idx in range(self._table.rowCount()):
+            it0 = self._table.item(row_idx, 0)
+            if it0 is None:
+                continue
+            rid = it0.data(Qt.ItemDataRole.UserRole)
+            if isinstance(rid, int) and rid in by_id:
+                ordered_rows.append(by_id[rid])
+            else:
+                okey = it0.data(Qt.ItemDataRole.UserRole + 1)
+                if isinstance(okey, int) and 0 <= okey < len(self._visible_rows):
+                    ordered_rows.append(self._visible_rows[okey])
+        if not ordered_rows:
+            ordered_rows = list(self._visible_rows)
         lines.extend(
             f"{_format_recorded_at(str(r.get('recorded_at') or ''))};"
             f"{_fmt_num(float(r.get('price_pln') or 0.0), '.2f')};"
             f"{_fmt_num(float(r.get('volume_ml') or 0.0), 'g')};"
             f"{_fmt_num(float(r.get('per_100ml') or 0.0), '.2f')}"
-            for r in self._visible_rows
+            for r in ordered_rows
         )
         try:
             out.write_text("\n".join(lines), encoding="utf-8-sig")

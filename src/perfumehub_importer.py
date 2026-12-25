@@ -26,6 +26,7 @@ _DAMAGED_RE = re.compile(r"\b(?:uszk\.?|uszkodz\w*|damaged|bez\s+korka|ubytek)\b
 _PAGE_PARAM_RE = re.compile(r"[?&]page=(\d+)", re.IGNORECASE)
 
 _CONC_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\belixir\b", re.IGNORECASE), "Elixir"),
     (re.compile(r"\bekstrakt\s+perfum\b|\bextrait\s+de\s+parfum\b|\bextrait\b", re.IGNORECASE), "Extrait"),
     (re.compile(r"\bwoda\s+perfumowana\b|\beau\s+de\s+parfum\b|\bedp\b", re.IGNORECASE), "EDP"),
     (re.compile(r"\bwoda\s+toaletowa\b|\beau\s+de\s+toilette\b|\bedt\b", re.IGNORECASE), "EDT"),
@@ -186,10 +187,13 @@ def clean_perfumehub_product_title(
         cleaned = (fallback_title or src).strip(" -–|,")
     cleaned = _dedupe_leading_brand(cleaned, brand)
     if brand and cleaned:
-        b_norm = strip_diacritics(brand).casefold()
+        b_raw = brand.strip()
+        b_core = re.sub(r"\s+(?:perfumes|parfums|fragrances|cosmetics)$", "", b_raw, flags=re.IGNORECASE).strip()
+        b_norm = strip_diacritics(b_raw).casefold()
+        b_core_norm = strip_diacritics(b_core).casefold()
         c_norm = strip_diacritics(cleaned).casefold()
-        if not c_norm.startswith(b_norm):
-            cleaned = f"{brand.strip()} {cleaned}"
+        if not c_norm.startswith(b_norm) and not (b_core_norm and c_norm.startswith(b_core_norm + " ")):
+            cleaned = f"{b_raw} {cleaned}"
     elif not cleaned and brand:
         cleaned = brand.strip()
     return cleaned, conc, gender_lbl
@@ -273,7 +277,7 @@ def build_perfume_from_ph_offer(offer: PerfumeHubImportedOffer, *, list_type: st
         item_kind=_item_kind_for_variant(v),
         volume=vol_txt,
         price=price_txt,
-        perfumehub_url=offer.url,
+        perfumehub_url=v.url or offer.url,
         metrics=metrics,
         enrichment_status="pending",
         enrichment_sources=["PerfumeHub"],

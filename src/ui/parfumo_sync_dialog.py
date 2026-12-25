@@ -659,12 +659,15 @@ class ParfumoAutoSyncDialog(_BaseBrowserAutoSyncDialog):
         self._rb_missing_full = QRadioButton("Brakujące oceny Parfumo lub Masculine / Modern % (zalecane)")
         self._rb_missing_full.setChecked(True)
         self._rb_missing_full.toggled.connect(self._recompute_selection)
+        self._rb_missing_full.toggled.connect(self._sync_skip_votes_enabled)
 
         self._rb_missing_none = QRadioButton("Tylko pozycje bez żadnych ocen Parfumo")
         self._rb_missing_none.toggled.connect(self._recompute_selection)
+        self._rb_missing_none.toggled.connect(self._sync_skip_votes_enabled)
 
         self._rb_all_refresh = QRadioButton("Wszystkie pozycje (pełne odświeżenie ocen Parfumo)")
         self._rb_all_refresh.toggled.connect(self._recompute_selection)
+        self._rb_all_refresh.toggled.connect(self._sync_skip_votes_enabled)
 
         self._chk_skip_missing_votes = QCheckBox(
             "Pomiń wymóg liczby głosów i Audience/Style (dla niszowych zapachów bez ocen)"
@@ -675,6 +678,11 @@ class ParfumoAutoSyncDialog(_BaseBrowserAutoSyncDialog):
         layout.addWidget(self._rb_missing_none)
         layout.addWidget(self._rb_all_refresh)
         layout.addWidget(self._chk_skip_missing_votes)
+        self._sync_skip_votes_enabled()
+
+    def _sync_skip_votes_enabled(self) -> None:
+        if hasattr(self, "_chk_skip_missing_votes") and hasattr(self, "_rb_missing_full"):
+            self._chk_skip_missing_votes.setEnabled(self._rb_missing_full.isChecked())
 
     def _collect_prefs(self) -> dict[str, object]:
         prefs = super()._collect_prefs()
@@ -761,6 +769,33 @@ class FragranticaAutoSyncDialog(_BaseBrowserAutoSyncDialog):
 
         layout.addWidget(self._rb_missing)
         layout.addWidget(self._rb_all_refresh)
+
+    def _collect_prefs(self) -> dict[str, object]:
+        scope = "all_refresh" if self._rb_all_refresh.isChecked() else "missing_full"
+        return {
+            "delay_ms": int(self._delay_combo.currentData() or self._default_delay_ms),
+            "batch_limit": int(self._limit_combo.currentData() or 0),
+            "include_search": bool(self._chk_include_search.isChecked()),
+            "all_refresh": scope == "all_refresh",
+            "scope": scope,
+        }
+
+    def _apply_prefs(self, prefs: dict[str, object]) -> None:
+        if "delay_ms" in prefs:
+            idx = self._delay_combo.findData(int(prefs["delay_ms"]))  # type: ignore[arg-type]
+            if idx >= 0:
+                self._delay_combo.setCurrentIndex(idx)
+        if "batch_limit" in prefs:
+            idx = self._limit_combo.findData(int(prefs["batch_limit"]))  # type: ignore[arg-type]
+            if idx >= 0:
+                self._limit_combo.setCurrentIndex(idx)
+        if "include_search" in prefs:
+            self._chk_include_search.setChecked(bool(prefs["include_search"]))
+        scope = str(prefs.get("scope") or "")
+        if scope == "all_refresh" or (not scope and prefs.get("all_refresh") is True):
+            self._rb_all_refresh.setChecked(True)
+        else:
+            self._rb_missing.setChecked(True)
 
     def _needs_sync(self, perfume: Perfume, *, all_refresh: bool) -> bool:
         return all_refresh or _missing_fragrantica_data(perfume)

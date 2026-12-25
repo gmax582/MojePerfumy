@@ -249,7 +249,9 @@ class ExportTab(QWidget):
 
         btn_jf_all = QPushButton("Wszystkie")
         btn_jf_all.setStyleSheet(btn_style)
-        btn_jf_all.setToolTip("Zaznacza wszystkie pola (pełna kopia zapasowa JSON)")
+        btn_jf_all.setToolTip(
+            "Zaznacza wszystkie pola (JSON: perfumy, sklepy, Arena i Dziennik; batche, kapsuły i stragan kopiuje plik .db)"
+        )
         btn_jf_all.clicked.connect(
             lambda: self.set_json_export_options(ALL_JSON_EXPORT_FIELDS, omit_empty=False, include_extras=True)
         )
@@ -629,7 +631,7 @@ class ExportTab(QWidget):
 
     def _schedule_refresh_preview(self) -> None:
         self._dirty = True
-        self.refresh_preview()
+        self._preview_timer.start(0)
 
     def mark_dirty(self) -> None:
         self._dirty = True
@@ -659,7 +661,7 @@ class ExportTab(QWidget):
         self._chk_csv_decimal_comma.setChecked(bool(enabled))
 
     def _enable_json_extras_dependencies(self) -> None:
-        for req_key in ("user_rating_tier", "user_notes"):
+        for req_key in ("metadata_wrapper", "user_rating_tier", "user_notes"):
             chk = self._json_field_checks.get(req_key)
             if chk is not None:
                 chk.blockSignals(True)
@@ -690,15 +692,17 @@ class ExportTab(QWidget):
             )
         else:
             self._chk_json_include_extras.setToolTip(
-                "Zaznacz pole „Nagłówek kopii (metadata)” poniżej, aby dołączyć Arenę Testów, sklepy i Dziennik."
+                "Zaznacz pole „Nagłówek pliku (app/count)” poniżej, aby dołączyć Arenę Testów, sklepy i Dziennik."
             )
         if hasattr(self, "_json_extras_warn_row"):
             missing_parts: list[str] = []
-            if has_wrapper and self._chk_json_include_extras.isChecked():
+            if self._chk_json_include_extras.isChecked():
+                if not has_wrapper:
+                    missing_parts.append("Arena, sklepy i Dziennik wymagają „Nagłówek pliku (app/count)”")
                 if not has_ratings:
-                    missing_parts.append("Arena Testów wymaga „Moja ocena i Tier”")
+                    missing_parts.append("Arena Testów wymaga „Moja ocena, Tier i tagi”")
                 if not has_notes:
-                    missing_parts.append("Dziennik notatek wymaga „Moje notatki i tagi”")
+                    missing_parts.append("Dziennik notatek wymaga „Moje notatki”")
             if missing_parts:
                 self._json_extras_warn_lbl.setText("⚠ Zostanie pominięte w JSON: " + " · ".join(missing_parts) + ".")
                 self._json_extras_warn_row.show()
@@ -1033,14 +1037,22 @@ class ExportTab(QWidget):
         prof = self._get_profile_name()
         default_title = f"Top Perfumy — {prof}" if prof else "Moje Top Perfumy"
         default_theme = self._palette.name if hasattr(self, "_palette") and self._palette is not None else "dark"
-        cfg = ShareCardConfigDialog(default_title=default_title, default_theme=default_theme, parent=self)
+        cfg = ShareCardConfigDialog(
+            default_title=default_title,
+            default_theme=default_theme,
+            preview_perfumes=items,
+            default_medals=False,
+            parent=self,
+        )
         if cfg.exec() != ShareCardConfigDialog.DialogCode.Accepted:
             return
+        opts = cfg.render_options() if hasattr(cfg, "render_options") else {}
         img = render_collection_share_card(
             items,
             title=cfg.selected_title(),
             palette=cfg.selected_palette(),
             max_items=cfg.selected_count(),
+            **opts,
         )
         if cfg.action_mode == "copy":
             if cb := QApplication.clipboard():

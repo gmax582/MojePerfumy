@@ -337,8 +337,6 @@ class DetailPanelSectionsMixin:
             if trend_badge:
                 main_txt = f"{main_txt}\n{trend_badge}" if main_txt else trend_badge
         self._last_price_history = list(raw_hist)
-        if hasattr(self, "_btn_price_alert"):
-            self._btn_price_alert.setVisible(perfume.list_type in ("owned", "wishlist"))
         if raw_hist:
             self._btn_price_history.setText(f"📈 Historia ({len(raw_hist)})")
             self._btn_price_history.show()

@@ -39,9 +39,14 @@ class LayeringDatabaseMixin:
         def _resolve_profile_id(self, profile_id: int | None = None) -> int: ...
 
     def create_layering_recipe(self, recipe: LayeringRecipe, *, profile_id: int | None = None) -> LayeringRecipe:
+        import math  # noqa: PLC0415
+
         pid = self._resolve_profile_id(profile_id)
         now = utc_now_iso()
-        mh = round(max(0.0, float(recipe.measured_hours)), 1) if (recipe.measured_hours is not None and recipe.measured_hours > 0) else None
+        mh_raw = float(recipe.measured_hours) if recipe.measured_hours is not None else None
+        mh = round(max(0.0, mh_raw), 1) if (mh_raw is not None and math.isfinite(mh_raw) and mh_raw > 0) else None
+        r_raw = float(recipe.rating or 0.0)
+        safe_rating = max(0.0, min(10.0, round(r_raw, 1))) if math.isfinite(r_raw) else 0.0
         with self._conn:
             cur = self._conn.execute(
                 """
@@ -51,7 +56,7 @@ class LayeringDatabaseMixin:
                 (
                     pid,
                     (recipe.name or "Nowy przepis").strip()[:80],
-                    max(0.0, min(10.0, round(float(recipe.rating or 0.0), 1))),
+                    safe_rating,
                     mh,
                     (recipe.occasion_tag or "").strip()[:48],
                     (recipe.notes or "").strip()[:300],
@@ -108,8 +113,13 @@ class LayeringDatabaseMixin:
         *,
         profile_id: int | None = None,
     ) -> LayeringRecipe | None:
+        import math  # noqa: PLC0415
+
         pid = self._resolve_profile_id(profile_id)
-        mh = round(max(0.0, float(recipe.measured_hours)), 1) if (recipe.measured_hours is not None and recipe.measured_hours > 0) else None
+        mh_raw = float(recipe.measured_hours) if recipe.measured_hours is not None else None
+        mh = round(max(0.0, mh_raw), 1) if (mh_raw is not None and math.isfinite(mh_raw) and mh_raw > 0) else None
+        r_raw = float(recipe.rating or 0.0)
+        safe_rating = max(0.0, min(10.0, round(r_raw, 1))) if math.isfinite(r_raw) else 0.0
         with self._conn:
             cur = self._conn.execute(
                 """
@@ -119,7 +129,7 @@ class LayeringDatabaseMixin:
                 """,
                 (
                     (recipe.name or "Przepis").strip()[:80],
-                    max(0.0, min(10.0, round(float(recipe.rating or 0.0), 1))),
+                    safe_rating,
                     mh,
                     (recipe.occasion_tag or "").strip()[:48],
                     (recipe.notes or "").strip()[:300],

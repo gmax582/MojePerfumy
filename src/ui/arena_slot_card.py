@@ -247,7 +247,9 @@ class ArenaSlotCard(QFrame):
         self._apply_podium_border(self._place)
         self._refresh_visuals()
 
-    def _on_spot_label_clicked(self, _event) -> None:
+    def _on_spot_label_clicked(self, event) -> None:
+        if event is not None and event.button() != Qt.MouseButton.LeftButton:
+            return
         text, ok = QInputDialog.getText(
             self,
             "Strefa aplikacji",

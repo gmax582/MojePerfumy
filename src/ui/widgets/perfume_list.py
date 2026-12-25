@@ -352,7 +352,7 @@ class PerfumeCardDelegate(QStyledItemDelegate):
         shop_badge_w = min(104, self._fm_badge.horizontalAdvance(shop_text) + 16) if shop_text else 0
         extra_badges_w = (
             (54 if tier_text else 0)
-            + (min(70, self._fm_title.horizontalAdvance(vol_text) + 18) if vol_text else 0)
+            + (min(70, self._fm_badge.horizontalAdvance(vol_text) + 18) if vol_text else 0)
             + (arena_badge_w + 6 if arena_badge_w else 0)
             + (shop_badge_w + 6 if shop_badge_w else 0)
         )
@@ -387,7 +387,8 @@ class PerfumeCardDelegate(QStyledItemDelegate):
                 painter.setPen(self._pen_border_strong)
                 painter.drawPath(vp)
                 painter.setPen(self._c_text_muted)
-                painter.drawText(vr, Qt.AlignmentFlag.AlignCenter, vol_text)
+                elided_vol = self._fm_badge.elidedText(vol_text, Qt.TextElideMode.ElideRight, max(16, vw - 8))
+                painter.drawText(vr, Qt.AlignmentFlag.AlignCenter, elided_vol)
                 bx += vw + 6
         if arena_text and bx + arena_badge_w <= max_right:
             ar = QRectF(bx, title_y + 2, arena_badge_w, 18)
@@ -532,8 +533,11 @@ class PerfumeCardDelegate(QStyledItemDelegate):
             )
 
         ind_x = int(card_rect.right()) - 10
+        min_ind_x = max(int(card_rect.left()) + 96, rx - 48)
         painter.setFont(self._ind_font)
         for label, col, iw in reversed(indicators):
+            if ind_x - iw < min_ind_x:
+                break
             ir = QRectF(ind_x - iw, pills_y, iw, 18)
             ip = QPainterPath()
             ip.addRoundedRect(ir, 6, 6)
@@ -662,8 +666,9 @@ class DraggablePerfumeList(QListWidget):
                 return
 
             cy = vp.center().y()
-            title_rect = QRectF(vp.left(), cy - 36, vp.width(), 28)
-            sub_rect = QRectF(vp.left(), cy - 4, vp.width(), 56)
+            title_rect = QRectF(vp.left(), cy - 42, vp.width(), 28)
+            sub_h = max(56, int(vp.bottom() - (cy - 10)))
+            sub_rect = QRectF(vp.left(), cy - 10, vp.width(), sub_h)
 
             painter.setFont(self._empty_title_font)
             painter.setPen(QColor(self._palette.text))

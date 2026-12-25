@@ -38,6 +38,12 @@ class WeatherDatabaseMixin:
     ) -> None:
         pid = self._resolve_profile_id(profile_id)
         with self._conn:
+            owner = self._conn.execute(
+                "SELECT 1 FROM perfume_notes WHERE id = ? AND profile_id = ?",
+                (int(note_id), pid),
+            ).fetchone()
+            if owner is None:
+                raise ValueError(f"Wpis dziennika o ID {note_id} nie istnieje w tym profilu.")
             self._conn.execute(
                 """
                 INSERT INTO wear_weather (profile_id, note_id, temp_c, humidity_pct, condition, location_name)
@@ -47,6 +53,7 @@ class WeatherDatabaseMixin:
                     humidity_pct = excluded.humidity_pct,
                     condition = excluded.condition,
                     location_name = excluded.location_name
+                WHERE wear_weather.profile_id = excluded.profile_id
                 """,
                 (
                     pid,

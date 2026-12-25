@@ -40,6 +40,7 @@ from src.ui.widgets.colors import (
     set_plain_text_format,
     show_plain_message,
 )
+from src.ui.widgets.flow_layout import FlowLayout
 
 if TYPE_CHECKING:
     from src.database import PerfumeDatabase
@@ -322,8 +323,10 @@ class PerfumeNotesTimelineWidget(QWidget):
         root.addLayout(input_row)
 
         # Pasek szybkich presetów obserwacji + filtr fazy + kopiowanie osi czasu
-        tools_row = QHBoxLayout()
-        tools_row.setSpacing(6)
+        tools_host = QWidget()
+        tools_host.setObjectName("NotesToolsHost")
+        tools_host.setStyleSheet("#NotesToolsHost { background: transparent; }")
+        tools_row = FlowLayout(tools_host, margin=0, h_spacing=6, v_spacing=5)
         self._preset_buttons = []
         for label, entry_type, text_val in (
             ("🌬️ Mocna projekcja", "projection", "Mocna, wyraźna projekcja"),
@@ -340,8 +343,6 @@ class PerfumeNotesTimelineWidget(QWidget):
             )
             self._preset_buttons.append(btn_p)
             tools_row.addWidget(btn_p)
-
-        tools_row.addStretch()
 
         self._filter_combo = QComboBox()
         self._filter_combo.addItem("Wszystkie wpisy", "all")
@@ -373,7 +374,7 @@ class PerfumeNotesTimelineWidget(QWidget):
         self._btn_copy_timeline.clicked.connect(self._on_copy_timeline)
         tools_row.addWidget(self._btn_copy_timeline)
 
-        root.addLayout(tools_row)
+        root.addWidget(tools_host)
 
         # Kontener na listę wpisów (oś czasu)
         self._list_holder = QWidget()
@@ -548,8 +549,16 @@ class PerfumeNotesTimelineWidget(QWidget):
             el_part = f" [{elapsed}]" if elapsed else ""
             type_lbl = NOTE_ENTRY_TYPE_LABELS.get(entry.entry_type, "📝 Notatka")
             arena_part = " (Arena)" if entry.session_id is not None else ""
+            w_part = ""
+            w_snap = self._weather_map.get(int(entry.id)) if entry.id is not None else None
+            if w_snap is not None:
+                w_icon = "🌧" if "deszcz" in str(getattr(w_snap, "condition", "")).lower() else "🌡"
+                hum_txt = f" {w_snap.humidity_pct:.0f}%" if getattr(w_snap, "humidity_pct", None) is not None else ""  # type: ignore[attr-defined]
+                cond_txt = f" {w_snap.condition}" if getattr(w_snap, "condition", "") else ""  # type: ignore[attr-defined]
+                loc_txt = f" {w_snap.location_name}" if getattr(w_snap, "location_name", "") else ""  # type: ignore[attr-defined]
+                w_part = f" [{w_icon} {w_snap.temp_c:.1f}°C{hum_txt}{cond_txt}{loc_txt}]"  # type: ignore[attr-defined]
             body = (entry.content or "").strip()
-            lines.append(f"{ts}{el_part} — {type_lbl}{arena_part}: {body}" if body else f"{ts}{el_part} — {type_lbl}{arena_part}")
+            lines.append(f"{ts}{el_part} — {type_lbl}{arena_part}{w_part}: {body}" if body else f"{ts}{el_part} — {type_lbl}{arena_part}{w_part}")
         return "\n".join(lines)
 
     def _on_copy_timeline(self) -> None:
@@ -641,13 +650,22 @@ class PerfumeNotesTimelineWidget(QWidget):
             ent, w_snap = raw_item
         else:
             ent, w_snap = raw_item, None
-        restored = self._db.add_perfume_note(
-            int(ent.perfume_id),
-            ent.content,
-            entry_type=ent.entry_type,
-            created_at=ent.created_at,
-            session_id=ent.session_id,
-        )
+        try:
+            restored = self._db.add_perfume_note(
+                int(ent.perfume_id),
+                ent.content,
+                entry_type=ent.entry_type,
+                created_at=ent.created_at,
+                session_id=ent.session_id,
+            )
+        except ValueError:
+            restored = self._db.add_perfume_note(
+                int(ent.perfume_id),
+                ent.content,
+                entry_type=ent.entry_type,
+                created_at=ent.created_at,
+                session_id=None,
+            )
         if w_snap is not None and restored is not None and restored.id is not None and hasattr(self._db, "record_wear_weather"):
             self._db.record_wear_weather(
                 int(restored.id),
@@ -667,6 +685,10 @@ class PerfumeNotesTimelineWidget(QWidget):
         self._btn_start.setEnabled(has_ctx)
         self._btn_add.setEnabled(has_ctx)
         self._input_edit.setEnabled(has_ctx)
+        for attr in ("_btn_start_menu", "_type_combo", "_chk_custom_time", "_btn_remind"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.setEnabled(has_ctx)
         for btn_p in self._preset_buttons:
             btn_p.setEnabled(has_ctx)
 
@@ -728,7 +750,8 @@ class PerfumeNotesTimelineWidget(QWidget):
                 w_icon = "🌧" if "deszcz" in str(getattr(w_snap, "condition", "")).lower() else "🌡"
                 cond_txt = f" {w_snap.condition}" if getattr(w_snap, "condition", "") else ""  # type: ignore[attr-defined]
                 hum_txt = f", {w_snap.humidity_pct:.0f}%" if getattr(w_snap, "humidity_pct", None) is not None else ""  # type: ignore[attr-defined]
-                type_lbl_txt += f" · {w_icon} {w_snap.temp_c:.1f}°C{hum_txt}{cond_txt}"  # type: ignore[attr-defined]
+                loc_txt = f" · {w_snap.location_name}" if getattr(w_snap, "location_name", "") else ""  # type: ignore[attr-defined]
+                type_lbl_txt += f" · {w_icon} {w_snap.temp_c:.1f}°C{hum_txt}{cond_txt}{loc_txt}"  # type: ignore[attr-defined]
             tag_lbl = set_plain_text_format(QLabel(type_lbl_txt))
             tag_lbl.setStyleSheet(f"font-size: 10.5px; font-weight: 700; color: {p.blue}; background: transparent;")
             body_col.addWidget(tag_lbl)

@@ -49,6 +49,27 @@ _RES_STATUS_LABELS = {
 }
 
 
+class _NumericSortItem(QTableWidgetItem):
+    """Element tabeli sortujący po wartości liczbowej; None trafia zawsze na koniec."""
+
+    def __init__(self, text: str, sort_val: float | None = None) -> None:
+        super().__init__(text)
+        self._sort_val = sort_val
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _NumericSortItem):
+            hdr = self.tableWidget().horizontalHeader() if self.tableWidget() is not None else None
+            is_desc = hdr is not None and hdr.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+            if self._sort_val is None and other._sort_val is None:
+                return False
+            if self._sort_val is None:
+                return is_desc
+            if other._sort_val is None:
+                return not is_desc
+            return self._sort_val < other._sort_val
+        return super().__lt__(other)
+
+
 class DecantStudioDialog(QDialog):
     """Menedżer rozlewek (dekanty, rezerwy, rezerwacje kupujących, księgowanie, eksport ogłoszeń i PNG)."""
 
@@ -157,6 +178,7 @@ class DecantStudioDialog(QDialog):
         self._offers_tbl.itemDoubleClicked.connect(lambda _it: self._on_load_offer_to_form())
         self._offers_tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._offers_tbl.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._offers_tbl.setSortingEnabled(True)
         ol.addWidget(self._offers_tbl, 1)
 
         off_acts = QHBoxLayout()
@@ -236,6 +258,7 @@ class DecantStudioDialog(QDialog):
         self._res_tbl.itemDoubleClicked.connect(lambda _it: self._on_edit_reservation())
         self._res_tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self._res_tbl.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._res_tbl.setSortingEnabled(True)
         rl.addWidget(self._res_tbl, 1)
 
         r_acts = QHBoxLayout()
@@ -398,6 +421,10 @@ class DecantStudioDialog(QDialog):
                 return
         for sres in shipped_res:
             self._revert_shipped_effects(sres, target_status="cancelled")
+        if self._editing_res_id is not None:
+            editing_res = next((r for r in self._db.list_decant_reservations() if r.id == self._editing_res_id), None)
+            if editing_res is None or editing_res.offer_id == oid:
+                self._reset_res_form()
         self._db.delete_decant_offer(oid)
         self._refresh()
 
@@ -602,24 +629,36 @@ class DecantStudioDialog(QDialog):
         if not rids:
             return
         all_res = {int(r.id): r for r in self._db.list_decant_reservations() if r.id is not None}
+        shipped_selected = [all_res[rid] for rid in rids if rid in all_res and all_res[rid].status == "shipped"]
+        if confirm and shipped_selected:
+            if len(shipped_selected) == 1 and len(rids) == 1:
+                s0 = shipped_selected[0]
+                msg = (
+                    f"Rezerwacja kupującego „{s0.buyer_name}” ({s0.volume_ml:g} ml) ma status „Wysłane”.\n"
+                    "Zmiana statusu przywróci płyn do flakonu i usunie wpis sprzedaży [rez#...] z Księgi. Kontynuować?"
+                )
+            else:
+                total_ml = sum(float(s.volume_ml) for s in shipped_selected)
+                msg = (
+                    f"{len(shipped_selected)} z {len(rids)} zaznaczonych rezerwacji ma status „Wysłane” (łącznie {total_ml:g} ml).\n"
+                    "Zmiana statusu przywróci płyn do flakonów i usunie powiązane wpisy sprzedaży [rez#...] z Księgi. Kontynuować?"
+                )
+            reply = show_plain_message(
+                self,
+                "Cofnij status „Wysłane”",
+                msg,
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                default_button=QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         changed = 0
         for rid in rids:
             res = all_res.get(rid)
             if res is None:
                 continue
             if res.status == "shipped":
-                if confirm and len(rids) == 1:
-                    reply = show_plain_message(
-                        self,
-                        "Cofnij status „Wysłane”",
-                        f"Rezerwacja kupującego „{res.buyer_name}” ({res.volume_ml:g} ml) ma status „Wysłane”.\n"
-                        "Zmiana statusu przywróci płyn do flakonu i usunie wpis sprzedaży [rez#...] z Księgi. Kontynuować?",
-                        icon=QMessageBox.Icon.Question,
-                        buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        default_button=QMessageBox.StandardButton.No,
-                    )
-                    if reply != QMessageBox.StandardButton.Yes:
-                        continue
                 self._revert_shipped_effects(res, target_status=status)
             else:
                 self._db.update_decant_reservation_status(rid, status)
@@ -746,43 +785,69 @@ class DecantStudioDialog(QDialog):
         )
 
     def _on_revert_shipped(self) -> None:
-        rid = self._selected_res_id()
-        if rid is None:
+        rids = self._selected_res_ids()
+        if not rids:
             return
-        res = next((r for r in self._db.list_decant_reservations() if r.id == rid), None)
-        if res is None or res.status != "shipped":
+        all_res = {int(r.id): r for r in self._db.list_decant_reservations() if r.id is not None}
+        targets = [all_res[rid] for rid in rids if rid in all_res and all_res[rid].status == "shipped"]
+        if not targets:
             return
-        self._revert_shipped_effects(res, target_status="paid")
+        reverted = 0
+        for res in targets:
+            self._revert_shipped_effects(res, target_status="paid")
+            reverted += 1
+        if reverted > 1:
+            total_ml = sum(float(r.volume_ml) for r in targets)
+            self._status_lbl.setText(f"↩ Cofnięto wysyłkę dla {reverted} rezerwacji (przywrócono łącznie {total_ml:g} ml)")
         self._refresh()
 
     def _on_delete_reservation(self, *, confirm: bool = True) -> None:
-        res = self._selected_res()
-        if res is None or res.id is None:
+        rids = self._selected_res_ids()
+        if not rids:
             return
+        all_res = {int(r.id): r for r in self._db.list_decant_reservations() if r.id is not None}
+        targets = [all_res[rid] for rid in rids if rid in all_res]
+        if not targets:
+            return
+        shipped_targets = [r for r in targets if r.status == "shipped"]
         if confirm:
-            extra_warn = (
-                "\n\nTa rezerwacja ma status „Wysłane” — usunięcie przywróci płyn do flakonu i usunie wpis sprzedaży [rez#...] z Księgi."
-                if res.status == "shipped"
-                else ""
-            )
+            if len(targets) == 1:
+                res = targets[0]
+                extra_warn = (
+                    "\n\nTa rezerwacja ma status „Wysłane” — usunięcie przywróci płyn do flakonu i usunie wpis sprzedaży [rez#...] z Księgi."
+                    if shipped_targets
+                    else ""
+                )
+                msg = f"Usunąć rezerwację kupującego „{res.buyer_name}” ({res.volume_ml:g} ml)?{extra_warn}"
+            else:
+                extra_warn = (
+                    f"\n\n{len(shipped_targets)} z nich ma status „Wysłane” — usunięcie przywróci płyn do flakonów i usunie wpisy [rez#...] z Księgi."
+                    if shipped_targets
+                    else ""
+                )
+                msg = f"Usunąć {len(targets)} zaznaczone rezerwacje?{extra_warn}"
             reply = show_plain_message(
                 self,
-                "Usuń rezerwację",
-                f"Usunąć rezerwację kupującego „{res.buyer_name}” ({res.volume_ml:g} ml)?{extra_warn}",
+                "Usuń rezerwację" if len(targets) == 1 else "Usuń rezerwacje",
+                msg,
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 default_button=QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        if res.status == "shipped":
-            offer = next((o for o in self._db.list_decant_offers() if o.id == res.offer_id), None)
-            if offer is not None:
-                self._adjust_bottle_ml(offer.perfume_id, float(res.volume_ml))
-            self._db.delete_transactions_by_note_token(f"[rez#{int(res.id)}]", tx_type="sell")
-        self._db.delete_decant_reservation(int(res.id))
-        if self._editing_res_id == res.id:
-            self._reset_res_form()
+        offers_by_id = {int(o.id): o for o in self._db.list_decant_offers() if o.id is not None}
+        for res in targets:
+            if res.id is None:
+                continue
+            if res.status == "shipped":
+                offer = offers_by_id.get(int(res.offer_id))
+                if offer is not None:
+                    self._adjust_bottle_ml(offer.perfume_id, float(res.volume_ml))
+                self._db.delete_transactions_by_note_token(f"[rez#{int(res.id)}]", tx_type="sell")
+            self._db.delete_decant_reservation(int(res.id))
+            if self._editing_res_id == res.id:
+                self._reset_res_form()
         self._refresh()
 
     def _refresh(self) -> None:
@@ -824,18 +889,23 @@ class DecantStudioDialog(QDialog):
             for av in self._avail_items
             if not off_q or off_q in f"{av.perfume.display_title} {av.offer.note}".casefold()
         ]
-        self._offers_tbl.setRowCount(len(shown_offers))
-        for r, av in enumerate(shown_offers):
-            it_n = QTableWidgetItem(av.perfume.display_title)
-            it_n.setData(Qt.ItemDataRole.UserRole, int(av.offer.id))  # type: ignore[arg-type]
-            self._offers_tbl.setItem(r, 0, it_n)
-            self._offers_tbl.setItem(r, 1, QTableWidgetItem(f"{av.offer.price_per_ml:.2f} zł/ml"))
-            self._offers_tbl.setItem(r, 2, QTableWidgetItem(f"{av.current_ml:g} ml"))
-            self._offers_tbl.setItem(r, 3, QTableWidgetItem(f"{av.keep_ml:g} / {av.reserved_ml:g} ml"))
-            self._offers_tbl.setItem(r, 4, QTableWidgetItem(f"{av.available_ml:g} ml"))
-            st_lbl = "Aktywna" if av.offer.active else "Wstrzymana"
-            extra = f"{st_lbl} · {av.offer.note}" if av.offer.note else st_lbl
-            self._offers_tbl.setItem(r, 5, QTableWidgetItem(extra))
+        prev_off_sort = self._offers_tbl.isSortingEnabled()
+        self._offers_tbl.setSortingEnabled(False)
+        try:
+            self._offers_tbl.setRowCount(len(shown_offers))
+            for r, av in enumerate(shown_offers):
+                it_n = QTableWidgetItem(av.perfume.display_title)
+                it_n.setData(Qt.ItemDataRole.UserRole, int(av.offer.id))  # type: ignore[arg-type]
+                self._offers_tbl.setItem(r, 0, it_n)
+                self._offers_tbl.setItem(r, 1, _NumericSortItem(f"{av.offer.price_per_ml:.2f} zł/ml", float(av.offer.price_per_ml)))
+                self._offers_tbl.setItem(r, 2, _NumericSortItem(f"{av.current_ml:g} ml", float(av.current_ml)))
+                self._offers_tbl.setItem(r, 3, _NumericSortItem(f"{av.keep_ml:g} / {av.reserved_ml:g} ml", float(av.reserved_ml)))
+                self._offers_tbl.setItem(r, 4, _NumericSortItem(f"{av.available_ml:g} ml", float(av.available_ml)))
+                st_lbl = "Aktywna" if av.offer.active else "Wstrzymana"
+                extra = f"{st_lbl} · {av.offer.note}" if av.offer.note else st_lbl
+                self._offers_tbl.setItem(r, 5, QTableWidgetItem(extra))
+        finally:
+            self._offers_tbl.setSortingEnabled(prev_off_sort)
 
         q = self._res_search.text().strip().casefold()
         hide_closed = self._chk_hide_closed.isChecked()
@@ -855,18 +925,23 @@ class DecantStudioDialog(QDialog):
         total_pln = sum(float(r.total_pln) for r in shown_res if r.status != "cancelled")
         self._tabs.setTabText(1, f"📋 Rezerwacje ({len(shown_res)} · {total_pln:.0f} zł)" if shown_res else "📋 Rezerwacje kupujących")
 
-        self._res_tbl.setRowCount(len(shown_res))
-        for r, res in enumerate(shown_res):
-            it_b = QTableWidgetItem(res.buyer_name)
-            if res.id is not None:
-                it_b.setData(Qt.ItemDataRole.UserRole, int(res.id))
-            it_b.setData(Qt.ItemDataRole.UserRole + 1, res)
-            self._res_tbl.setItem(r, 0, it_b)
-            self._res_tbl.setItem(r, 1, QTableWidgetItem(offer_names.get(res.offer_id, f"#{res.offer_id}")))
-            self._res_tbl.setItem(r, 2, QTableWidgetItem(f"{res.volume_ml:g} ml"))
-            self._res_tbl.setItem(r, 3, QTableWidgetItem(f"{res.total_pln:.2f} zł"))
-            self._res_tbl.setItem(r, 4, QTableWidgetItem(_RES_STATUS_LABELS.get(res.status, res.status)))
-            self._res_tbl.setItem(r, 5, QTableWidgetItem(res.note or "—"))
+        prev_res_sort = self._res_tbl.isSortingEnabled()
+        self._res_tbl.setSortingEnabled(False)
+        try:
+            self._res_tbl.setRowCount(len(shown_res))
+            for r, res in enumerate(shown_res):
+                it_b = QTableWidgetItem(res.buyer_name)
+                if res.id is not None:
+                    it_b.setData(Qt.ItemDataRole.UserRole, int(res.id))
+                it_b.setData(Qt.ItemDataRole.UserRole + 1, res)
+                self._res_tbl.setItem(r, 0, it_b)
+                self._res_tbl.setItem(r, 1, QTableWidgetItem(offer_names.get(res.offer_id, f"#{res.offer_id}")))
+                self._res_tbl.setItem(r, 2, _NumericSortItem(f"{res.volume_ml:g} ml", float(res.volume_ml)))
+                self._res_tbl.setItem(r, 3, _NumericSortItem(f"{res.total_pln:.2f} zł", float(res.total_pln)))
+                self._res_tbl.setItem(r, 4, QTableWidgetItem(_RES_STATUS_LABELS.get(res.status, res.status)))
+                self._res_tbl.setItem(r, 5, QTableWidgetItem(res.note or "—"))
+        finally:
+            self._res_tbl.setSortingEnabled(prev_res_sort)
 
         self._refresh_export_preview()
 

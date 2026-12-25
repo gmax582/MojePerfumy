@@ -621,6 +621,7 @@ class HttpClient:
         req_timeout = (min(5.0, float(self.timeout)), float(self.timeout))
         deadline = time.monotonic() + max(float(self.timeout) * 2.5, 25.0)
 
+        prev_domain = ""
         for _hop in range(MAX_REDIRECTS + 1):
             if self._is_cancelled():
                 return None, "Anulowano żądanie", "", 0
@@ -635,8 +636,12 @@ class HttpClient:
                 if is_open:
                     return None, "", b_reason, b_code or 403
 
-            if not self.limiter.wait(current_url, self._active_stop_event()) or self._is_cancelled():
+            cur_domain = (safe_urlparse(current_url).hostname or "").lower().removeprefix("www.")
+            if not (_hop > 0 and cur_domain and cur_domain == prev_domain) and (
+                not self.limiter.wait(current_url, self._active_stop_event()) or self._is_cancelled()
+            ):
                 return None, "Anulowano żądanie", "", 0
+            prev_domain = cur_domain
 
             sess = self.session
             has_proxy = _has_active_proxy(sess, current_url)
@@ -886,7 +891,8 @@ class HttpClient:
                 return HttpResult(ok=False, status_code=resp.status_code, error="Odpowiedź przekracza limit rozmiaru")
             text = raw.decode("utf-8", errors="replace")
             if resp.status_code == 200:
-                self.breaker.record_success(current_url)
+                if respect_breaker:
+                    self.breaker.record_success(current_url)
                 return HttpResult(
                     ok=True,
                     status_code=200,
@@ -932,6 +938,11 @@ class HttpClient:
                         _log.info("Zwiększono odstęp zapytań dla %s do %.1fs po HTTP 429", target, new_iv)
             if respect_breaker:
                 self.breaker.trip(target, blocked, cooldown_sec=cooldown, status_code=resp.status_code)
+                if fallback_url and fallback_url != target:
+                    fb_host = (safe_urlparse(fallback_url).hostname or "").lower()
+                    tg_host = (safe_urlparse(target).hostname or "").lower()
+                    if fb_host and fb_host != tg_host:
+                        self.breaker.trip(fallback_url, blocked, cooldown_sec=cooldown, status_code=resp.status_code)
         elif 500 <= resp.status_code < 600:
             if respect_breaker:
                 self.breaker.record_transient_failure(

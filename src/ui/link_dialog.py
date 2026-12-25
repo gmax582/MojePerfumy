@@ -439,6 +439,10 @@ class ManageLinksDialog(QDialog):
             self._validation_lbl.hide()
 
     def _on_search_source_changed(self) -> None:
+        if self._search_thread is not None:
+            self._detach_active_search()
+        self._btn_search.setEnabled(True)
+        self._btn_cancel_search.hide()
         self._cand_list.clear()
         self._btn_preview_cand.setEnabled(False)
         source_lbl = self._search_source_combo.currentText()
@@ -532,6 +536,20 @@ class ManageLinksDialog(QDialog):
         self._btn_cancel_search.hide()
         self._cand_list.clear()
         if not candidates:
+            host_map = {
+                "fragrantica": ("fragrantica.pl", "fragrantica.com"),
+                "parfumo": ("parfumo.com",),
+                "perfumehub": ("perfumehub.pl",),
+            }
+            if self._breaker is not None:
+                for host in host_map.get(self._active_search_source, ()):
+                    rem, _reason, code = self._breaker.remaining_seconds(host)
+                    if rem > 0:
+                        code_txt = f" (HTTP {code})" if code else ""
+                        self._search_status.setText(
+                            f"⏳ {host} jest czasowo zablokowane{code_txt} jeszcze ~{int(rem) + 1} s — użyj „Szukaj w przeglądarce” lub wklej link ręcznie."
+                        )
+                        return
             self._search_status.setText("Nie znaleziono pasujących stron — spróbuj zmienić zapytanie albo wklej link ręcznie.")
             return
         self._search_status.setText(

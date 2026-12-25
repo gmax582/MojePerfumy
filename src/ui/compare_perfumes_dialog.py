@@ -409,6 +409,7 @@ class ComparePerfumesDialog(QDialog):
     def _remove_at_index(self, idx: int) -> None:
         if len(self._perfumes) <= 2 or not (0 <= idx < len(self._perfumes)):
             return
+        keep_only_diff = hasattr(self, "_chk_only_diff") and self._chk_only_diff.isChecked()
         remaining = [p for i, p in enumerate(self._perfumes) if i != idx]
         self._perfumes = remaining
         # Przebuduj dialog zaktualizowaną listą
@@ -421,6 +422,8 @@ class ComparePerfumesDialog(QDialog):
             _tmp.deleteLater()
         self._diff_row_widgets = []
         self._build_ui()
+        if keep_only_diff and hasattr(self, "_chk_only_diff"):
+            self._chk_only_diff.setChecked(True)
 
     def _copy_markdown_table(self) -> None:
         lines: list[str] = []

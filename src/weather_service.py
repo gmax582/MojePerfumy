@@ -56,6 +56,12 @@ class CurrentWeather:
 
 _CACHE: dict[str, tuple[float, CurrentWeather]] = {}
 _CACHE_TTL_SEC = 1800.0
+_LAST_WEATHER_ERROR: dict[str, str] = {}
+
+
+def last_weather_error(city: str) -> str:
+    """Zwraca krótki opis ostatniego błędu pobierania pogody dla danego miasta (lub pusty tekst)."""
+    return _LAST_WEATHER_ERROR.get((city or "").strip().casefold(), "")
 
 
 def _describe_wmo_code(code: int | None) -> str:
@@ -67,7 +73,7 @@ def _describe_wmo_code(code: int | None) -> str:
         return "pochmurno"
     if code in (45, 48):
         return "mgła"
-    if code in (51, 53, 55, 61, 63, 65, 80, 81, 82):
+    if code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
         return "deszcz"
     if code in (71, 73, 75, 77, 85, 86):
         return "śnieg"
@@ -95,6 +101,7 @@ def fetch_weather_for_city(city: str, *, timeout: float = 6.0, force: bool = Fal
         geo.raise_for_status()
         results = geo.json().get("results") or []
         if not results:
+            _LAST_WEATHER_ERROR[ck] = f"Nie znaleziono miasta „{clean_city}”."
             return None
         # Preferuj Polskę przy niejednoznacznej nazwie, w przeciwnym razie pierwszy wynik
         loc = next((r for r in results if str(r.get("country_code") or "").upper() == "PL"), results[0])
@@ -115,9 +122,12 @@ def fetch_weather_for_city(city: str, *, timeout: float = 6.0, force: bool = Fal
         )
         fc.raise_for_status()
         cur = fc.json().get("current") or {}
+        if cur.get("temperature_2m") is None:
+            _LAST_WEATHER_ERROR[ck] = "Odpowiedź API nie zawiera temperatury."
+            return None
         weather = CurrentWeather(
             location_name=loc_name,
-            temp_c=float(cur.get("temperature_2m") or 0.0),
+            temp_c=float(cur["temperature_2m"]),
             humidity_pct=float(cur["relative_humidity_2m"]) if cur.get("relative_humidity_2m") is not None else None,
             precipitation_mm=float(cur.get("precipitation") or 0.0),
             wind_kmh=float(cur.get("wind_speed_10m") or 0.0),
@@ -125,7 +135,16 @@ def fetch_weather_for_city(city: str, *, timeout: float = 6.0, force: bool = Fal
             country_code=country_code,
             admin1=admin1,
         )
+        _LAST_WEATHER_ERROR.pop(ck, None)
         _CACHE[ck] = (now, weather)
         return weather
+    except requests.Timeout:
+        _LAST_WEATHER_ERROR[ck] = "Przekroczono czas oczekiwania na Open-Meteo."
+        return None
+    except requests.HTTPError as exc:
+        code = exc.response.status_code if exc.response is not None else None
+        _LAST_WEATHER_ERROR[ck] = "Limit zapytań Open-Meteo (HTTP 429)." if code == 429 else f"Błąd HTTP {code or ''} Open-Meteo."
+        return None
     except (requests.RequestException, ValueError, KeyError, TypeError):
+        _LAST_WEATHER_ERROR[ck] = "Nie udało się połączyć z Open-Meteo."
         return None

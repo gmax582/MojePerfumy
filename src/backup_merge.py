@@ -45,6 +45,7 @@ def merge_worker_result(
     fresh_db: Perfume,
     *,
     fetched_sources: set[str] | None = None,
+    cleared_sources: set[str] | None = None,
     manual_source: str | None = None,
     initial_urls: dict[str, str] | None = None,
 ) -> Perfume:
@@ -154,8 +155,12 @@ def merge_worker_result(
     if is_custom_cover_path(fresh_db.image_local_path):
         worker_copy.image_local_path = fresh_db.image_local_path
 
+    cleared = set(cleared_sources or ())
+    parfumo_cleared = "Parfumo" in cleared
     parfumo_freshly_fetched = bool(fetched_sources and "Parfumo" in fetched_sources) and not parfumo_changed_in_db
-    if not parfumo_freshly_fetched:
+    if parfumo_cleared and not parfumo_changed_in_db:
+        worker_copy.enrichment_sources = [s for s in worker_copy.enrichment_sources if s != "Parfumo"]
+    elif not parfumo_freshly_fetched:
         for attr in PARFUMO_METRIC_ATTRS:
             setattr(worker_copy.metrics, attr, getattr(fresh_db.metrics, attr))
         if "Parfumo" in fresh_db.enrichment_sources and "Parfumo" not in worker_copy.enrichment_sources:
@@ -172,8 +177,11 @@ def merge_worker_result(
             elif w_val is None and f_val is not None:
                 setattr(worker_copy.metrics, attr, f_val)
 
+    ph_cleared = "PerfumeHub" in cleared
     ph_freshly_fetched = bool(fetched_sources and "PerfumeHub" in fetched_sources) and not ph_changed_in_db
-    if not ph_freshly_fetched:
+    if ph_cleared and not ph_changed_in_db:
+        worker_copy.enrichment_sources = [s for s in worker_copy.enrichment_sources if s != "PerfumeHub"]
+    elif not ph_freshly_fetched:
         for attr in PERFUMEHUB_METRIC_ATTRS:
             val = getattr(fresh_db.metrics, attr)
             setattr(worker_copy.metrics, attr, list(val) if isinstance(val, list) else val)
@@ -193,6 +201,7 @@ def merge_worker_result(
         )
         if worker_copy.enrichment_sources:
             worker_copy.enrichment_status = "done"
+            worker_copy.enrichment_error = ""
         elif has_any_link and worker_copy.enrichment_status != "error":
             worker_copy.enrichment_status = "partial"
 
@@ -307,9 +316,26 @@ def plan_backup_import(
                     p.rank_position = existing_match.rank_position
                     p.created_at = existing_match.created_at
                     if is_custom_cover_path(existing_match.image_local_path) or (
-                        not p.image_local_path and p.image_url and p.image_url == existing_match.image_url
+                        not p.image_local_path and existing_match.image_local_path and (not p.image_url or p.image_url == existing_match.image_url)
                     ):
                         p.image_local_path = existing_match.image_local_path
+                    # Nie zeruj pustymi/nieobecnymi polami z okrojonego pliku JSON danych użytkownika
+                    if not (p.user_notes or "").strip() and (existing_match.user_notes or "").strip():
+                        p.user_notes = existing_match.user_notes
+                    if (p.user_rating or 0.0) <= 0 and (existing_match.user_rating or 0.0) > 0:
+                        p.user_rating = existing_match.user_rating
+                    if not p.tier and existing_match.tier:
+                        p.tier = existing_match.tier
+                    if not p.user_tags and existing_match.user_tags:
+                        p.user_tags = list(existing_match.user_tags)
+                    if not p.volume and existing_match.volume:
+                        p.volume = existing_match.volume
+                    if not p.item_kind and existing_match.item_kind:
+                        p.item_kind = existing_match.item_kind
+                    if not p.price and existing_match.price:
+                        p.price = existing_match.price
+                    if p.remaining_pct is None and existing_match.remaining_pct is not None:
+                        p.remaining_pct = existing_match.remaining_pct
                     updated_ids.add(matched_id)
                     to_update.append(p)
                 else:
@@ -512,7 +538,12 @@ def plan_extras_import(
 
     from src.models import parse_note_timestamp  # noqa: PLC0415
 
-    existing_note_sigs = {(n.perfume_id, n.entry_type, n.created_at, n.content) for n in existing_notes}
+    existing_note_sigs: set[tuple[int, str, str, str]] = set()
+    for n in existing_notes:
+        existing_note_sigs.add((n.perfume_id, n.entry_type, n.created_at, n.content))
+        n_dt = parse_note_timestamp(n.created_at) if n.created_at else None
+        if n_dt is not None:
+            existing_note_sigs.add((n.perfume_id, n.entry_type, n_dt.strftime("%Y-%m-%dT%H:%M:%S"), n.content))
     existing_note_content_sigs = {(n.perfume_id, n.entry_type, n.content) for n in existing_notes}
     notes_to_add: list[PerfumeNoteEntry] = []
     note_session_indices: dict[int, int] = {}

@@ -235,8 +235,6 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         self._specs_extra_label = set_plain_text_format(QLabel())
         self._specs_extra_label.setWordWrap(True)
         self._specs_extra_label.setStyleSheet("font-size: 12px; background: transparent;")
-        self._specs_extra_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._specs_extra_label.setToolTip("Kliknij, aby przefiltrować listę po perfumiarzu (Shift+klik = wyklucz)")
         self._specs_extra_label.mousePressEvent = self._on_specs_perfumer_clicked  # type: ignore[method-assign]
         info_col.addWidget(self._specs_extra_label)
 
@@ -308,8 +306,8 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         act_ledger.triggered.connect(
             lambda: self._perfume is not None and self.ledgerHistoryRequested.emit(self._perfume)
         )
-        act_alert_m = tools_menu.addAction("🔔 Alert cenowy...")
-        act_alert_m.triggered.connect(lambda: self._perfume is not None and self.priceAlertRequested.emit(self._perfume))
+        self._act_tool_alert = tools_menu.addAction("🔔 Alert cenowy...")
+        self._act_tool_alert.triggered.connect(lambda: self._perfume is not None and self.priceAlertRequested.emit(self._perfume))
         self._btn_tools_more.setMenu(tools_menu)
 
         self._btn_delete = QPushButton("🗑 Usuń")
@@ -804,7 +802,7 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         if not brand:
             return
         neg = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        self.termFilterClicked.emit(f"-{brand}" if neg else brand)
+        self.termFilterClicked.emit(" ".join(f"-{t}" for t in brand.split()) if neg else brand)
 
     def _on_specs_perfumer_clicked(self, ev) -> None:
         if ev.button() != Qt.MouseButton.LeftButton or self._perfume is None:
@@ -816,7 +814,7 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         if not first_nose:
             return
         neg = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        self.termFilterClicked.emit(f"-{first_nose}" if neg else first_nose)
+        self.termFilterClicked.emit(" ".join(f"-{t}" for t in first_nose.split()) if neg else first_nose)
 
     def _on_paste_custom_image(self) -> None:
         if self._perfume is None:
@@ -886,6 +884,7 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         """Anuluje oczekujący zapis (np. tuż przed usunięciem perfuma)."""
         self._save_timer.stop()
         self._metrics_dirty = False
+        self._spec_dirty = False
 
     def update_rank_badge(self, rank_position: int) -> None:
         """Lekka aktualizacja samej etykiety #rank bez przebudowywania panelu (2.1)."""
@@ -1029,6 +1028,12 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
             extra_lines.append(f"Wklejono jako: „{perfume.raw_input}”")
         self._specs_extra_label.setText("\n".join(extra_lines))
         self._specs_extra_label.setVisible(bool(extra_lines))
+        if perfume.perfumer:
+            self._specs_extra_label.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._specs_extra_label.setToolTip("Kliknij, aby przefiltrować listę po perfumiarzu (Shift+klik = wyklucz)")
+        else:
+            self._specs_extra_label.unsetCursor()
+            self._specs_extra_label.setToolTip("")
 
         clear_layout_widgets(self._links_flow)
         link_specs = (
@@ -1052,12 +1057,15 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         if not any_link:
             no_l = QLabel("Brak znalezionych linków — użyj „Odśwież z sieci” lub „Linki / Szukaj”")
             no_l.setProperty("muted", True)
+            no_l.setWordWrap(True)
             no_l.setStyleSheet("font-size: 11px; background: transparent;")
             self._links_flow.addWidget(no_l)
 
         is_owned = perfume.list_type == "owned"
         if hasattr(self, "_act_tool_decant"):
             self._act_tool_decant.setVisible(is_owned)
+        if hasattr(self, "_act_tool_alert"):
+            self._act_tool_alert.setVisible(perfume.list_type in ("owned", "wishlist"))
         if hasattr(self, "_rem_cell"):
             self._rem_cell.setVisible(is_owned)
         for w in (self._rem_lbl, self._remaining_spin, self._btn_rem_minus, self._btn_rem_plus, self._btn_rem_full):
@@ -1123,6 +1131,15 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
     def current_perfume_id(self) -> int | None:
         return self._perfume.id if self._perfume else None
 
+    def _set_saved_indicator(self, text: str, tone: str) -> None:
+        self._saved_indicator.setText(text)
+        if self._saved_indicator.property("tone") != tone:
+            self._saved_indicator.setProperty("tone", tone)
+            st = self._saved_indicator.style()
+            if st is not None:
+                st.unpolish(self._saved_indicator)
+                st.polish(self._saved_indicator)
+
     def _on_name_editing_finished(self) -> None:
         """Przywraca poprzednią nazwę, jeśli użytkownik zostawił puste pole tytułu."""
         if self._loading or self._perfume is None:
@@ -1133,19 +1150,19 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
                 self._name_edit.setText(self._perfume.display_title)
             finally:
                 self._loading = False
-            self._saved_indicator.setText("Nazwa nie może być pusta — przywrócono")
+            self._set_saved_indicator("Nazwa nie może być pusta — przywrócono", "warning")
 
     def _schedule_save(self) -> None:
         if self._loading or self._perfume is None:
             return
-        self._saved_indicator.setText("Zapisywanie...")
+        self._set_saved_indicator("Zapisywanie...", "muted")
         self._save_timer.start()
 
     def _schedule_metrics_save(self) -> None:
         if self._loading or self._perfume is None:
             return
         self._metrics_dirty = True
-        self._saved_indicator.setText("Zapisywanie...")
+        self._set_saved_indicator("Zapisywanie...", "muted")
         self._save_timer.start()
 
     def _flush_user_edits(self) -> None:
@@ -1211,7 +1228,7 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
             metrics_changed or prev_snap is None or prev_snap[2] != new_snap[2] or prev_snap[3] != new_snap[3]
         )
         self._saved_snapshot = new_snap
-        self._saved_indicator.setText("✓ Zapisano")
+        self._set_saved_indicator("✓ Zapisano", "success")
         self.userFieldsChanged.emit(self._perfume)
 
     def _on_refresh_clicked(self) -> None:
@@ -1252,6 +1269,27 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
     def _on_clear_perfumehub_clicked(self) -> None:
         if self._perfume is None:
             return
+        prev_ph = {
+            "kind": "perfumehub",
+            "perfumehub_url": self._perfume.perfumehub_url,
+            "enrichment_sources": list(self._perfume.enrichment_sources),
+            "metrics": {
+                attr: getattr(self._perfume.metrics, attr)
+                for attr in (
+                    "perfumehub_price_pln",
+                    "perfumehub_volume_ml",
+                    "perfumehub_price_per_100ml",
+                    "perfumehub_best_per_100ml",
+                    "perfumehub_offer_count",
+                    "perfumehub_variant_label",
+                )
+                if hasattr(self._perfume.metrics, attr)
+            },
+        }
+        if hasattr(self._perfume.metrics, "perfumehub_variants"):
+            prev_ph["metrics"]["perfumehub_variants"] = list(self._perfume.metrics.perfumehub_variants)  # type: ignore[index]
+        if hasattr(self, "parfumoUndoSnapshot"):
+            self.parfumoUndoSnapshot.emit(self._perfume, prev_ph, "Wyczyszczono dane PerfumeHub")
         self._ph_url_edit.clear()
         self._ph_err_lbl.hide()
         self._perfume.clear_perfumehub_fields()

@@ -22,8 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.dupe_finder import DupeCandidate, find_alternatives
-from src.models import LIST_TYPE_LABELS, Perfume, effective_offer_price_per_100ml
+from src.dupe_finder import DupeCandidate, best_per_100ml, find_alternatives
+from src.models import LIST_TYPE_LABELS, Perfume
 from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format
 
 
@@ -234,7 +234,7 @@ class DupeFinderDialog(QDialog):
         hits = hits[:limit_val]
 
         self._hits = hits
-        tgt_p100 = effective_offer_price_per_100ml(tgt)
+        tgt_p100 = best_per_100ml(tgt)
         ref_txt = f" (cena ref.: {tgt_p100:.0f} zł/100ml)" if tgt_p100 is not None else " (brak ceny ref.)"
         note = ""
         if self._chk_cheaper.isChecked() and not hits:
@@ -299,7 +299,10 @@ class DupeFinderDialog(QDialog):
             self._refill_target_combo(preferred_id=hit.perfume.id)
         cb_idx = self._target_combo.findData(all_idx)
         if cb_idx >= 0:
-            self._target_combo.setCurrentIndex(cb_idx)
+            if cb_idx == self._target_combo.currentIndex():
+                self._recompute()
+            else:
+                self._target_combo.setCurrentIndex(cb_idx)
 
     def _on_copy_results(self) -> None:
         tgt = self._current_target()

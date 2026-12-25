@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from src.db_schema import utc_now_iso
@@ -242,7 +243,13 @@ class ShopDatabaseMixin:
     ) -> Shop:
         return self.update_shop(shop_id, name=new_name, notes=notes, profile_id=profile_id)
 
-    def delete_shop(self, shop_id: int, *, profile_id: int | None = None) -> int:
+    def delete_shop(
+        self,
+        shop_id: int,
+        *,
+        protected_names: Iterable[str] = (),
+        profile_id: int | None = None,
+    ) -> int:
         """Trwale usuwa sklep wraz ze wszystkimi przypisanymi do niego pozycjami i sprząta osierocone obrazki."""
         pid = self._resolve_profile_id(profile_id)
         sid = int(shop_id)
@@ -268,7 +275,7 @@ class ShopDatabaseMixin:
             if row is not None and str(row["value"]) == str(sid):
                 self._conn.execute("DELETE FROM app_settings WHERE key = ?", (setting_key,))
         if candidate_images:
-            self.cleanup_orphan_images(only_names=candidate_images)
+            self.cleanup_orphan_images(only_names=candidate_images, protected_names=protected_names)
         return deleted_items
 
     def clear_shop(self, shop_id: int, *, profile_id: int | None = None) -> int:

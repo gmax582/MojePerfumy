@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import sqlite3
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -182,24 +184,23 @@ class MainWindowFeaturesMixin:
         pid_prof = self.db.active_profile_id
         ded_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
         if self.db.get_setting(ded_key, "0").strip() == "1":
-            from src.models import parse_volume_ml  # noqa: PLC0415
+            from src.ledger_analytics import apply_spray_deduction  # noqa: PLC0415
 
-            p_cur = self.db.get_perfume(int(perfume.id))
-            vol_ml = parse_volume_ml(p_cur.volume) if p_cur is not None else None
-            if p_cur is not None and vol_ml and vol_ml > 0:
-                sp_key = f"ledger_sprays_per_wear_p{int(pid_prof)}" if pid_prof is not None else "ledger_sprays_per_wear"
-                raw_sp = (self.db.get_setting(sp_key, "") or self.db.get_setting("ledger_sprays_per_wear", "4")).strip()
-                try:
-                    sprays = max(1, min(30, round(float(raw_sp.replace(",", ".")))))
-                except ValueError:
-                    sprays = 4
-                used_ml = sprays / 10.0
-                cur_pct = 100.0 if p_cur.remaining_pct is None else float(p_cur.remaining_pct)
-                new_pct = max(0, min(100, round(((cur_pct / 100.0) * vol_ml - used_ml) / vol_ml * 100.0)))
-                p_cur.remaining_pct = new_pct
-                self.db.update_perfume(p_cur)
-                self._reload_all()
-                ded_part = f" · −{used_ml:.1f} ml → {new_pct}%"
+            sp_key = f"ledger_sprays_per_wear_p{int(pid_prof)}" if pid_prof is not None else "ledger_sprays_per_wear"
+            raw_sp = (self.db.get_setting(sp_key, "") or self.db.get_setting("ledger_sprays_per_wear", "4")).strip()
+            try:
+                sprays = max(1, min(30, round(float(raw_sp.replace(",", ".")))))
+            except ValueError:
+                sprays = 4
+            pct_changed, info_txt = apply_spray_deduction(self.db, int(perfume.id), sprays)
+            if info_txt:
+                ded_part = f" · {info_txt}"
+            if pct_changed:
+                self._reload_list(
+                    perfume.list_type,
+                    keep_selected_id=int(perfume.id),
+                    preferred_shop_id=perfume.shop_id if perfume.list_type == "shop" else None,
+                )
         for panel in self._all_detail_panels():
             if panel.current_perfume_id() == perfume.id:
                 panel.notes_timeline.reload()
@@ -399,6 +400,9 @@ class MainWindowFeaturesMixin:
             t, _msg = pair
             t.stop()
             t.deleteLater()
+        if hasattr(self, "_reminder_meta"):
+            self._reminder_meta.pop(rem_id, None)
+            self._persist_reminders()
         self._update_reminders_indicator()
 
     def _show_active_reminders_menu(self) -> None:
@@ -419,45 +423,152 @@ class MainWindowFeaturesMixin:
             act_all.triggered.connect(lambda: self._schedule_reminder(0, ""))
         menu.exec(self._btn_reminders.mapToGlobal(self._btn_reminders.rect().topLeft()))
 
-    def _schedule_reminder(self, minutes: int, message: str) -> None:
+    def _reminders_setting_key(self) -> str:
+        pid = getattr(self.db, "active_profile_id", None)
+        return f"pending_reminders_p{int(pid)}" if pid is not None else "pending_reminders"
+
+    def _persist_reminders(self) -> None:
+        import json as _json  # noqa: PLC0415
+
+        meta = getattr(self, "_reminder_meta", {})
+        payload = [dict(v) for v in meta.values() if isinstance(v, dict)]
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self.db.set_setting(self._reminders_setting_key(), _json.dumps(payload, ensure_ascii=False) if payload else "")
+
+    def _restore_persisted_reminders(self) -> None:
+        import json as _json  # noqa: PLC0415
+        from datetime import UTC, datetime  # noqa: PLC0415
+
         if not hasattr(self, "_reminder_timers"):
             self._reminder_timers = {}
             self._next_reminder_id = 1
+        if not hasattr(self, "_reminder_meta"):
+            self._reminder_meta: dict[int, dict[str, object]] = {}
+        raw = (self.db.get_setting(self._reminders_setting_key(), "") or "").strip()
+        if not raw:
+            return
+        try:
+            items = _json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(items, list):
+            return
+        now = datetime.now(tz=UTC)
+        overdue: list[tuple[str, int | None]] = []
+        changed = False
+        for rec in items:
+            if not isinstance(rec, dict):
+                continue
+            due_s = str(rec.get("due_at_iso") or "")
+            msg = str(rec.get("message") or "⏰ Czas sprawdzić projekcję i dopisać obserwację!")
+            pid_raw = rec.get("perfume_id")
+            perf_id = int(pid_raw) if isinstance(pid_raw, int) else None
+            try:
+                due_dt = datetime.fromisoformat(due_s.replace("Z", "+00:00"))
+                if due_dt.tzinfo is None:
+                    due_dt = due_dt.replace(tzinfo=UTC)
+            except ValueError:
+                changed = True
+                continue
+            rem_ms = int((due_dt - now).total_seconds() * 1000)
+            if rem_ms <= 0:
+                overdue.append((msg, perf_id))
+                changed = True
+                continue
+            rid = self._next_reminder_id
+            self._next_reminder_id += 1
+            timer = QTimer(self)  # type: ignore[arg-type]
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda r=rid: self._on_reminder_fired(r))
+            self._reminder_timers[rid] = (timer, msg)
+            self._reminder_meta[rid] = {"due_at_iso": due_s, "message": msg, "perfume_id": perf_id}
+            self._reminder_timer = timer
+            self._reminder_message = msg
+            timer.start(rem_ms)
+        if changed:
+            self._persist_reminders()
+        self._update_reminders_indicator()
+        for msg, perf_id in overdue[:3]:
+            self._present_reminder_alert(msg, perf_id)
+
+    def _present_reminder_alert(self, msg: str, perfume_id: int | None = None) -> None:
+        QApplication.alert(self)  # type: ignore[arg-type]
+        if (self.isMinimized() or not self.isActiveWindow()) and not os.environ.get("PYTEST_CURRENT_TEST"):  # type: ignore[attr-defined]
+            with contextlib.suppress(Exception):
+                from PySide6.QtWidgets import QSystemTrayIcon  # noqa: PLC0415
+
+                if QSystemTrayIcon.isSystemTrayAvailable():
+                    tray = getattr(self, "_reminder_tray", None)
+                    if tray is None:
+                        tray = QSystemTrayIcon(self.windowIcon(), self)  # type: ignore[arg-type]
+                        self._reminder_tray = tray
+                    tray.show()
+                    tray.showMessage("MojePerfumy — Przypomnienie", msg, QSystemTrayIcon.MessageIcon.Information, 8000)
+                    QTimer.singleShot(9000, tray.hide)
+        if perfume_id is not None:
+            self.show_toast(
+                msg,
+                duration_ms=15000,
+                action_label="📝 Otwórz dziennik",
+                on_action=lambda pid=int(perfume_id): (
+                    (p := self.db.get_perfume(pid)) is not None and self._on_open_perfume_notes_dialog(p)
+                ),
+            )
+        else:
+            self.show_toast(msg, duration_ms=15000, action_label="OK", on_action=lambda: None)
+
+    def _schedule_reminder(self, minutes: int, message: str, *, perfume_id: int | None = None) -> None:
+        from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+        if not hasattr(self, "_reminder_timers"):
+            self._reminder_timers = {}
+            self._next_reminder_id = 1
+        if not hasattr(self, "_reminder_meta"):
+            self._reminder_meta = {}
         if minutes <= 0:
             for rid in list(self._reminder_timers):
                 self._cancel_reminder_by_id(rid)
+            self._reminder_meta.clear()
             if self._reminder_timer is not None:
                 self._reminder_timer.stop()
             self._reminder_message = ""
+            self._persist_reminders()
             self.show_toast("✕ Anulowano aktywne przypomnienia")
             return
         rem_msg = message or "⏰ Czas sprawdzić projekcję i dopisać obserwację!"
         rid = self._next_reminder_id
         self._next_reminder_id += 1
+        due_iso = (datetime.now(tz=UTC) + timedelta(minutes=int(minutes))).isoformat()
         timer = QTimer(self)  # type: ignore[arg-type]
         timer.setSingleShot(True)
         timer.timeout.connect(lambda r=rid: self._on_reminder_fired(r))
         self._reminder_timers[rid] = (timer, rem_msg)
+        self._reminder_meta[rid] = {"due_at_iso": due_iso, "message": rem_msg, "perfume_id": perfume_id}
         self._reminder_timer = timer
         self._reminder_message = rem_msg
         timer.start(int(minutes) * 60_000)
+        self._persist_reminders()
         self._update_reminders_indicator()
         lbl = f"{minutes // 60}h" if minutes >= 60 and minutes % 60 == 0 else f"{minutes} min"
         self.show_toast(f"⏰ Ustawiono przypomnienie za {lbl} (aktywne: {len(self._reminder_timers)})", duration_ms=3200)
 
     def _on_reminder_fired(self, rem_id: int | None = None) -> None:
         msg = ""
+        perf_id: int | None = None
         if rem_id is not None and hasattr(self, "_reminder_timers"):
             pair = self._reminder_timers.pop(rem_id, None)
             if pair is not None:
                 pair[0].deleteLater()
                 msg = pair[1]
+            meta = getattr(self, "_reminder_meta", {}).pop(rem_id, None)
+            if isinstance(meta, dict) and isinstance(meta.get("perfume_id"), int):
+                perf_id = int(meta["perfume_id"])
+            self._persist_reminders()
         if not msg:
             msg = self._reminder_message or "⏰ Czas sprawdzić projekcję zapachu!"
         self._reminder_message = ""
         self._update_reminders_indicator()
-        QApplication.alert(self)  # type: ignore[arg-type]
-        self.show_toast(msg, duration_ms=15000, action_label="OK", on_action=lambda: None)
+        self._present_reminder_alert(msg, perf_id)
 
     def _on_backup_database(self, dest_path: str) -> None:
         self._flush_all_detail_panels()
@@ -1151,7 +1262,9 @@ class MainWindowFeaturesMixin:
         self.show_toast(f"📡 Dodano z telefonu na Listę Życzeń: {clean}")
 
     def _maybe_show_deals_digest(self) -> None:
-        if self.db.get_setting("deals_digest_on_start", "0") != "1":
+        pid = getattr(self.db, "active_profile_id", None)
+        d_key = f"deals_digest_on_start_p{int(pid)}" if pid is not None else "deals_digest_on_start"
+        if self.db.get_setting(d_key, self.db.get_setting("deals_digest_on_start", "0")) != "1":
             return
         from src.db_schema import utc_now_iso  # noqa: PLC0415
         from src.price_watchlist import evaluate_watchlist_deals  # noqa: PLC0415

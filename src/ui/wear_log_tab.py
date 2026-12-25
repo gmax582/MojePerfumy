@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -168,6 +170,8 @@ class _QuickWearLogDialog(QDialog):
 
     def _on_scope_toggled(self, checked: bool) -> None:
         self._perfumes = self._all_perfumes if checked else self._owned_perfumes
+        has_last = self._last_worn_pid is not None and any(p.id == self._last_worn_pid for p in self._perfumes)
+        self._btn_last_worn.setEnabled(has_last)
         self._refill(self._search.text())
 
     def _select_last_worn(self) -> None:
@@ -217,6 +221,7 @@ class WearLogTab(QWidget):
     jumpToPerfumeRequested = Signal(int)  # perfume_id
     toastRequested = Signal(str)
     notesChanged = Signal()
+    perfumeUpdated = Signal(int)  # perfume_id gdy zmieniono np. remaining_pct
 
     def __init__(
         self,
@@ -451,14 +456,39 @@ class WearLogTab(QWidget):
         cal_nav.addWidget(self._btn_cal_next)
         cal_nav.addStretch()
         root.addLayout(cal_nav)
-        root.addWidget(self._calendar)
+        self._cal_scroll = QScrollArea()
+        self._cal_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._cal_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._cal_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._cal_scroll.setWidgetResizable(False)
+        self._cal_scroll.setWidget(self._calendar)
+        self._calendar.resize(self._calendar.sizeHint())
+        self._cal_scroll.setFixedHeight(self._calendar.sizeHint().height() + 18)
+        root.addWidget(self._cal_scroll)
+        self._sync_calendar_nav_buttons()
+        QTimer.singleShot(
+            0,
+            lambda: self._cal_scroll.horizontalScrollBar().setValue(
+                self._cal_scroll.horizontalScrollBar().maximum()
+            ),
+        )
         root.addWidget(self.table, 1)
+
+    def _sync_calendar_nav_buttons(self) -> None:
+        if hasattr(self, "_btn_cal_next"):
+            today = datetime.now(tz=UTC).astimezone().date()
+            self._btn_cal_next.setEnabled(self._calendar.end_date() < today)
 
     def _shift_calendar(self, delta_weeks: int) -> None:
         self._calendar.shift_weeks(delta_weeks)
+        self._sync_calendar_nav_buttons()
 
     def _reset_calendar_today(self) -> None:
         self._calendar.reset_to_today()
+        self._sync_calendar_nav_buttons()
+        if hasattr(self, "_cal_scroll"):
+            sb = self._cal_scroll.horizontalScrollBar()
+            sb.setValue(sb.maximum())
 
     def _on_range_changed(self) -> None:
         is_custom = self._range_combo.currentData() == "custom"
@@ -584,17 +614,13 @@ class WearLogTab(QWidget):
             return
         ded_part = ""
         if etype == "start" and dlg.deduct_from_pct:
-            from src.models import parse_volume_ml  # noqa: PLC0415
+            from src.ledger_analytics import apply_spray_deduction  # noqa: PLC0415
 
-            p_cur = self._db.get_perfume(int(perf.id))
-            vol_ml = parse_volume_ml(p_cur.volume) if p_cur is not None else None
-            if p_cur is not None and vol_ml and vol_ml > 0:
-                used_ml = int(dlg.sprays_count) / 10.0
-                cur_pct = 100.0 if p_cur.remaining_pct is None else float(p_cur.remaining_pct)
-                new_pct = max(0, min(100, round(((cur_pct / 100.0) * vol_ml - used_ml) / vol_ml * 100.0)))
-                p_cur.remaining_pct = new_pct
-                self._db.update_perfume(p_cur)
-                ded_part = f" · −{used_ml:.1f} ml → {new_pct}%"
+            pct_changed, info_txt = apply_spray_deduction(self._db, int(perf.id), int(dlg.sprays_count))
+            if info_txt:
+                ded_part = f" · {info_txt}"
+            if pct_changed:
+                self.perfumeUpdated.emit(int(perf.id))
         self.refresh()
         self.notesChanged.emit()
         self.toastRequested.emit(f"🧴 Zalogowano wpis ({NOTE_ENTRY_TYPE_LABELS.get(etype, etype)}): {perf.display_title}{ded_part}")
@@ -692,8 +718,8 @@ class WearLogTab(QWidget):
             dt = parse_note_timestamp(entry.created_at)
             if dt is not None:
                 day_counts[dt.date().isoformat()] += 1
-        if not self._selected_day:
-            self._calendar.set_activity(day_counts)
+        self._calendar.set_activity(day_counts)
+        self._sync_calendar_nav_buttons()
         if rows:
             starts_counter = Counter(title for entry, title, _el in rows if entry.entry_type == "start")
             top_part = ""
@@ -906,7 +932,8 @@ class WearLogTab(QWidget):
         if chosen == act_jump:
             self.jumpToPerfumeRequested.emit(int(sel[0][0].perfume_id))
         elif chosen == act_flt:
-            self.search_edit.setText(sel[0][1])
+            self._search_timer.stop()
+            self._search_edit.setText(sel[0][1])
             self.apply_filters()
         elif chosen == act_wear and self._db is not None:
             pid = int(sel[0][0].perfume_id)

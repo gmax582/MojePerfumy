@@ -157,6 +157,10 @@ class LedgerDialog(QDialog):
         for k, lbl in _TX_TYPE_LABELS.items():
             self._type_combo.addItem(lbl, k)
         self._perf_combo = QComboBox()
+        self._perf_combo.setEditable(True)
+        self._perf_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._perf_combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        self._perf_combo.completer().setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._perf_combo.addItem("— (pozycja ogólna)", None)
         for p in self._owned:
             if p.id is not None:
@@ -331,7 +335,12 @@ class LedgerDialog(QDialog):
         self._sprays_spin.setRange(1.0, 20.0)
         self._sprays_spin.setSingleStep(0.5)
         try:
-            saved_sprays = float(self._db.get_setting("ledger_sprays_per_wear", str(DEFAULT_SPRAYS_PER_WEAR)))
+            saved_sprays = float(
+                self._db.get_setting(
+                    self._sprays_setting_key(),
+                    self._db.get_setting("ledger_sprays_per_wear", str(DEFAULT_SPRAYS_PER_WEAR)),
+                )
+            )
         except (TypeError, ValueError):
             saved_sprays = DEFAULT_SPRAYS_PER_WEAR
         self._sprays_spin.setValue(max(1.0, min(20.0, saved_sprays)))
@@ -382,12 +391,32 @@ class LedgerDialog(QDialog):
             self._shop_combo.removeItem(self._temp_shop_idx)
         self._temp_shop_idx = None
 
+    def _sprays_setting_key(self) -> str:
+        pid = getattr(self._db, "active_profile_id", None)
+        return f"ledger_sprays_per_wear_p{int(pid)}" if pid is not None else "ledger_sprays_per_wear"
+
     def _on_sprays_changed(self, value: float) -> None:
-        self._db.set_setting("ledger_sprays_per_wear", f"{float(value):.1f}")
+        self._db.set_setting(self._sprays_setting_key(), f"{float(value):.1f}")
         self._refresh()
 
     def _build_tx_from_form(self) -> LedgerTransaction:
+        cur_txt = self._perf_combo.currentText().strip()
+        cur_idx = self._perf_combo.currentIndex()
         pid = self._perf_combo.currentData()
+        if cur_txt and (cur_idx < 0 or self._perf_combo.itemText(cur_idx).strip() != cur_txt):
+            matched_idx = next(
+                (
+                    i
+                    for i in range(self._perf_combo.count())
+                    if self._perf_combo.itemText(i).strip().casefold() == cur_txt.casefold()
+                ),
+                -1,
+            )
+            if matched_idx >= 0:
+                self._perf_combo.setCurrentIndex(matched_idx)
+                pid = self._perf_combo.itemData(matched_idx)
+            else:
+                pid = None
         raw_name = self._perf_combo.currentText()
         for pfx in ("[Życzenia] ", "[archiwum] "):
             if raw_name.startswith(pfx):
@@ -703,11 +732,16 @@ class LedgerDialog(QDialog):
         if not sel:
             self._status_lbl.setText("Zaznacz najpierw transakcję w statusie „W drodze”.")
             return
+        eligible = [tx for tx in sel if tx.tx_type == "buy" and tx.status != "completed"]
+        skipped = len(sel) - len(eligible)
+        if not eligible:
+            self._status_lbl.setText("⚠ Odbiór paczki dotyczy wyłącznie zakupów, które nie są jeszcze „Zakończone”.")
+            return
         received = 0
         moved_wl = 0
         batches_added = 0
         today_iso = datetime.now(tz=UTC).astimezone().date().isoformat()
-        for tx in sel:
+        for tx in eligible:
             if tx.id is None:
                 continue
             tx.status = "completed"
@@ -728,6 +762,12 @@ class LedgerDialog(QDialog):
                         if perf.remaining_pct is None:
                             perf.remaining_pct = 100
                             changed_p = True
+                        self._wishlist = [w for w in self._wishlist if w.id != perf.id]
+                        if not any(o.id == perf.id for o in self._owned):
+                            self._owned.append(perf)
+                        c_idx = self._perf_combo.findData(int(perf.id))
+                        if c_idx >= 0:
+                            self._perf_combo.setItemText(c_idx, perf.display_title)
                     if not perf.price and tx.amount_pln > 0:
                         perf.price = f"{tx.amount_pln:.2f} zł"
                         changed_p = True
@@ -737,7 +777,13 @@ class LedgerDialog(QDialog):
                     if changed_p:
                         self._db.update_perfume(perf)
                         self.collection_changed = True
-                    if tx.tx_type == "buy" and not tx.batch_code and len(sel) == 1:
+                    if perf.id is not None:
+                        self._perfumes_by_id[int(perf.id)] = perf
+                        for idx_o, o_item in enumerate(self._owned):
+                            if o_item.id == perf.id:
+                                self._owned[idx_o] = perf
+                                break
+                    if not tx.batch_code and len(eligible) == 1:
                         bc, ok = QInputDialog.getText(
                             self,
                             "Kod partii (opcjonalnie)",
@@ -758,12 +804,15 @@ class LedgerDialog(QDialog):
                                 )
                             )
                             batches_added += 1
+        self._update_tx_batch_button()
         self._refresh()
         parts = [f"📬 Odebrano {received} poz."]
         if moved_wl:
             parts.append(f"przeniesiono {moved_wl} do Kolekcji")
         if batches_added:
             parts.append(f"dodano {batches_added} batch")
+        if skipped:
+            parts.append(f"pominięto {skipped}")
         self._status_lbl.setText(" · ".join(parts))
 
     @staticmethod
@@ -781,11 +830,19 @@ class LedgerDialog(QDialog):
         if out_path.suffix.lower() != ".csv":
             out_path = out_path.with_suffix(".csv")
         use_comma = self._chk_csv_comma.isChecked()
+        ordered_txs: list[LedgerTransaction] = []
+        for row_idx in range(self._tx_table.rowCount()):
+            it0 = self._tx_table.item(row_idx, 0)
+            tx_obj = it0.data(Qt.ItemDataRole.UserRole + 1) if it0 is not None else None
+            if isinstance(tx_obj, LedgerTransaction):
+                ordered_txs.append(tx_obj)
+        if not ordered_txs:
+            ordered_txs = list(self._visible_txs)
         try:
             with out_path.open("w", encoding="utf-8-sig", newline="") as fh:
                 w = csv.writer(fh, delimiter=";")
                 w.writerow(["Data", "Typ", "Perfum", "Sklep", "Kwota PLN", "Pojemnosc ml", "Status", "Batch", "Notatka"])
-                for tx in self._visible_txs:
+                for tx in ordered_txs:
                     amt_s = f"{tx.amount_pln:.2f}"
                     vol_s = f"{tx.volume_ml:g}" if tx.volume_ml else ""
                     if use_comma:
@@ -807,7 +864,7 @@ class LedgerDialog(QDialog):
         except OSError as exc:
             show_plain_message(self, "Błąd eksportu CSV", str(exc), icon=QMessageBox.Icon.Critical)
             return
-        self._status_lbl.setText(f"✓ Wyeksportowano {len(self._visible_txs)} wpisów do {out_path.name}")
+        self._status_lbl.setText(f"✓ Wyeksportowano {len(ordered_txs)} wpisów do {out_path.name}")
 
     def _on_export_cpw_csv(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Eksportuj Cost-Per-Wear do CSV", "cost_per_wear.csv", "CSV (*.csv)")
@@ -824,11 +881,24 @@ class LedgerDialog(QDialog):
             s = f"{v:.{dec}f}"
             return s.replace(".", ",") if use_comma else s
 
+        cpw_by_pid = {
+            int(cr.perfume.id): cr  # type: ignore[attr-defined]
+            for cr in self._visible_cpw_rows
+            if getattr(getattr(cr, "perfume", None), "id", None) is not None
+        }
+        ordered_cpw = []
+        for row_idx in range(self._cpw_table.rowCount()):
+            it0 = self._cpw_table.item(row_idx, 0)
+            pid_val = it0.data(Qt.ItemDataRole.UserRole) if it0 is not None else None
+            if isinstance(pid_val, int) and pid_val in cpw_by_pid:
+                ordered_cpw.append(cpw_by_pid[pid_val])
+        if not ordered_cpw:
+            ordered_cpw = list(self._visible_cpw_rows)
         try:
             with out_path.open("w", encoding="utf-8-sig", newline="") as fh:
                 w = csv.writer(fh, delimiter=";")
                 w.writerow(["Perfum", "Koszt netto PLN", "Noszenia", "Koszt / noszenie PLN", "Pozostało ml", "Prognoza mies.", "Batch", "Data nabycia"])
-                for cr in self._visible_cpw_rows:
+                for cr in ordered_cpw:
                     w.writerow([
                         cr.perfume.display_title,  # type: ignore[attr-defined]
                         _fmt(cr.basis_price_pln if cr.basis_price_pln > 0 else None, 2),  # type: ignore[attr-defined]
@@ -842,7 +912,7 @@ class LedgerDialog(QDialog):
         except OSError as exc:
             show_plain_message(self, "Błąd eksportu CSV", str(exc), icon=QMessageBox.Icon.Critical)
             return
-        self._status_lbl.setText(f"✓ Wyeksportowano {len(self._visible_cpw_rows)} pozycji CPW do {out_path.name}")
+        self._status_lbl.setText(f"✓ Wyeksportowano {len(ordered_cpw)} pozycji CPW do {out_path.name}")
 
     def _apply_tx_filters(self) -> None:
         inc, exc = parse_search_query(self._flt_search.text())

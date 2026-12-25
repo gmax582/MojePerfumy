@@ -210,13 +210,32 @@ class MainWindowBatchMixin:
         )
         if not ok:
             return
+        existing_by_pid = {int(r.perfume_id): r for r in self.db.list_price_alerts()}
         created = 0
+        updated = 0
         for p in selected:
             if p.id is None:
                 continue
-            self.db.upsert_price_alert(int(p.id), min_drop_pct=float(pct), enabled=True)
-            created += 1
-        self.show_toast(f"🔔 Utworzono / zaktualizowano {created} alertów cenowych (−{pct:g}%)")
+            pid = int(p.id)
+            prev = existing_by_pid.get(pid)
+            if prev is not None:
+                self.db.upsert_price_alert(
+                    pid,
+                    target_per_100ml=prev.target_per_100ml,
+                    min_drop_pct=float(pct),
+                    enabled=bool(prev.enabled),
+                )
+                updated += 1
+            else:
+                self.db.upsert_price_alert(pid, min_drop_pct=float(pct), enabled=True)
+                created += 1
+        parts: list[str] = []
+        if created:
+            parts.append(f"nowych: {created}")
+        if updated:
+            parts.append(f"zaktualizowanych: {updated}")
+        detail = f" ({', '.join(parts)})" if parts else ""
+        self.show_toast(f"🔔 Alerty cenowe −{pct:g}% zapisane{detail}")
 
     def _on_batch_refresh(self, list_type: str) -> None:
         self._flush_detail_for(list_type)

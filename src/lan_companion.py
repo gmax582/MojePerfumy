@@ -66,7 +66,12 @@ button.pri{{background:#e5b55c;color:#111;border:none;font-weight:700}}
   </div>
   <div id="msg" class="meta" style="margin-top:6px"></div>
 </div>
-<div class="row"><input id="q" placeholder="Szukaj (np. dior irys -oud)..." oninput="render(true)" style="flex:1"></div>
+<div class="row">
+  <input id="q" placeholder="Szukaj (np. dior irys -oud)..." oninput="render(true)" style="flex:1;min-width:150px">
+  <select id="lf" onchange="render(true)"><option value="owned">Kolekcja</option><option value="">Wszystkie</option><option value="wishlist">Życzenia</option><option value="shop">Sklepy</option></select>
+  <select id="tf" onchange="render(true)"><option value="">Tier</option><option value="S">S</option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option></select>
+  <select id="so" onchange="render(true)"><option value="">Sortuj</option><option value="rt">Ocena ↓</option><option value="ph">zł/100ml ↑</option><option value="n">A–Z</option></select>
+</div>
 <div id="cnt" class="meta" style="margin-bottom:6px"></div>
 <div id="list"></div>
 <div id="more-wrap"></div>
@@ -87,23 +92,40 @@ function render(resetLimit=true){{
   const rawTokens=norm(document.getElementById('q').value.trim()).split(/\\s+/).filter(Boolean);
   const inc=rawTokens.filter(t=>!t.startsWith('-'));
   const exc=rawTokens.filter(t=>t.startsWith('-')&&t.length>1).map(t=>t.slice(1));
+  const lf=document.getElementById('lf').value,tf=document.getElementById('tf').value,so=document.getElementById('so').value;
   const rows=ITEMS.filter(x=>{{
+    if(lf&&(x.list_type||'owned')!==lf)return false;
+    if(tf&&(x.tier||'')!==tf)return false;
     if(!inc.length&&!exc.length)return true;
-    const hay=norm([x.name,x.tier||'',x.volume||'',(x.accords||[]).join(' ')].join(' '));
+    const hay=norm([x.name,x.brand||'',x.tier||'',x.volume||'',x.shop_name||'',x.user_notes||'',(x.accords||[]).join(' '),(x.notes||[]).join(' ')].join(' '));
     return inc.every(t=>hay.includes(t))&&exc.every(t=>!hay.includes(t));
   }});
+  if(so==='rt')rows.sort((a,b)=>(b.user_rating??-1)-(a.user_rating??-1));
+  else if(so==='ph')rows.sort((a,b)=>(a.ph_per_100ml??1e9)-(b.ph_per_100ml??1e9));
+  else if(so==='n')rows.sort((a,b)=>(a.name||'').localeCompare(b.name||'','pl'));
   const shown=rows.slice(0,currentLimit);
   document.getElementById('cnt').textContent=`Pokazano: ${{shown.length}} / ${{rows.length}}`;
-  document.getElementById('list').innerHTML=shown.map(x=>`<div class="card">
-    <b>${{esc(x.name)}}</b> <span class="meta">${{esc(x.tier||'')}} ${{esc(x.volume||'')}}${{x.remaining_pct!==null&&x.remaining_pct!==undefined?' · '+x.remaining_pct+'%':''}}</span>
-    ${{x.accords&&x.accords.length?`<div class="meta">${{esc(x.accords.join(', '))}}</div>`:''}}
-    <div class="row">
+  document.getElementById('list').innerHTML=shown.map(x=>{{
+    const isOwned=(x.list_type||'owned')==='owned';
+    const scope=isOwned?'':(x.list_type==='wishlist'?' · [Życzenia]':(' · [Sklep'+(x.shop_name?': '+esc(x.shop_name):'')+']'));
+    const rt=(x.user_rating>0)?` · ♥${{x.user_rating}}`:'';
+    const fr=x.fragrantica_rating?` · ★${{x.fragrantica_rating}}`:'';
+    const ph=x.ph_per_100ml?` · PH: ${{x.ph_per_100ml}} zł/100ml`:'';
+    const pr=x.price?` · ${{esc(x.price)}}`:'';
+    const acts=isOwned?`<div class="row">
       <button onclick="logWearWithNote(${{x.id}},'start','Aplikacja z telefonu')">🧴 Start</button>
       <button onclick="logWearWithNote(${{x.id}},'projection','Projekcja OK')">📡 Projekcja</button>
       <button onclick="logWearWithNote(${{x.id}},'fade','Zanik')">💨 Zanik</button>
       <button onclick="logNote(${{x.id}})">📝 Notatka</button>
-    </div>
-  </div>`).join('');
+    </div>`:'';
+    return `<div class="card">
+    <b>${{esc(x.name)}}</b> <span class="meta">${{esc(x.tier||'')}} ${{esc(x.volume||'')}}${{x.remaining_pct!==null&&x.remaining_pct!==undefined?' · '+x.remaining_pct+'%':''}}${{scope}}${{rt}}${{fr}}${{ph}}${{pr}}</span>
+    ${{x.accords&&x.accords.length?`<div class="meta">${{esc(x.accords.join(', '))}}</div>`:''}}
+    ${{x.notes&&x.notes.length?`<div class="meta">Nuty: ${{esc(x.notes.join(', '))}}</div>`:''}}
+    ${{x.user_notes?`<div class="meta">${{esc(x.user_notes)}}</div>`:''}}
+    ${{acts}}
+  </div>`;
+  }}).join('');
   const rem=rows.length-shown.length;
   document.getElementById('more-wrap').innerHTML=rem>0?`<button id="more-btn" style="width:100%;margin-top:6px">Pokaż więcej (pozostało ${{rem}})</button>`:'';
   const mb=document.getElementById('more-btn');
@@ -283,18 +305,33 @@ class LanCompanionServer(QObject):
         return f"http://{shown_ip}:{self.port}/?token={self.token}"
 
     def set_items_snapshot(self, perfumes: list[Perfume]) -> None:
-        snap = [
-            {
-                "id": int(p.id),
-                "name": p.display_title,
-                "tier": p.tier,
-                "volume": p.volume,
-                "remaining_pct": p.remaining_pct,
-                "accords": [a.name for a in p.accords[:3]],
-            }
-            for p in perfumes
-            if p.id is not None and p.list_type == "owned"
-        ]
+        from src.models import effective_perfumehub_price_per_100ml  # noqa: PLC0415
+
+        snap = []
+        for p in perfumes:
+            if p.id is None:
+                continue
+            ph_best = effective_perfumehub_price_per_100ml(p.metrics)
+            raw_un = (p.user_notes or "").strip()
+            snap.append(
+                {
+                    "id": int(p.id),
+                    "list_type": p.list_type,
+                    "shop_name": p.shop_name,
+                    "name": p.display_title,
+                    "brand": p.brand,
+                    "tier": p.tier,
+                    "volume": p.volume,
+                    "remaining_pct": p.remaining_pct,
+                    "user_rating": round(float(p.user_rating), 1) if (p.user_rating or 0.0) > 0 else None,
+                    "fragrantica_rating": round(float(p.metrics.fragrantica_rating), 2) if p.metrics.fragrantica_rating else None,
+                    "price": p.price,
+                    "ph_per_100ml": round(float(ph_best), 0) if ph_best else None,
+                    "accords": [a.name for a in p.accords[:4]],
+                    "notes": p.notes.all_notes()[:8],
+                    "user_notes": (raw_un[:240].rstrip() + "…") if len(raw_un) > 240 else raw_un,
+                }
+            )
         owned_ids = {int(p.id) for p in perfumes if p.id is not None and p.list_type == "owned"}
         wl_names = {p.display_title.strip().casefold() for p in perfumes if p.list_type == "wishlist" and p.display_title.strip()}
         with self._lock:

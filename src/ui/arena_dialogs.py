@@ -26,7 +26,20 @@ from PySide6.QtWidgets import (
 from src.models import Perfume
 from src.ranking_engine import HeadToHeadRecord, PerfumeRatingStats, RankingSessionItem
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import set_plain_text_format
+from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format
+
+
+class _IntSortItem(QTableWidgetItem):
+    """Komórka tabeli sortowana numerycznie po wartości całkowitej."""
+
+    def __init__(self, text: str, val: int) -> None:
+        super().__init__(text)
+        self._val = int(val)
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _IntSortItem):
+            return self._val < other._val
+        return super().__lt__(other)
 
 
 class _PickPerfumeDialog(QDialog):
@@ -78,16 +91,19 @@ class _PickPerfumeDialog(QDialog):
         root.addWidget(self._list, 1)
 
         btns = QHBoxLayout()
+        self._count_lbl = set_plain_text_format(QLabel(""))
+        self._count_lbl.setProperty("muted", True)
+        btns.addWidget(self._count_lbl)
         btns.addStretch()
         btn_cancel = QPushButton("Anuluj")
         btn_cancel.setAutoDefault(False)
         btn_cancel.clicked.connect(self.reject)
-        btn_ok = QPushButton("Wybierz")
-        btn_ok.setProperty("variant", "primary")
-        btn_ok.setDefault(True)
-        btn_ok.clicked.connect(self._on_accept)
+        self._btn_ok = QPushButton("Wybierz")
+        self._btn_ok.setProperty("variant", "primary")
+        self._btn_ok.setDefault(True)
+        self._btn_ok.clicked.connect(self._on_accept)
         btns.addWidget(btn_cancel)
-        btns.addWidget(btn_ok)
+        btns.addWidget(self._btn_ok)
         root.addLayout(btns)
 
         self._refill()
@@ -104,7 +120,20 @@ class _PickPerfumeDialog(QDialog):
         for p in self._candidates:
             if p.id is None:
                 continue
-            if q and q not in normalize_search_text(f"{p.display_title} {p.brand or ''}"):
+            hay = normalize_search_text(
+                " ".join(
+                    [
+                        p.display_title,
+                        p.brand or "",
+                        p.item_kind or "",
+                        p.tier or "",
+                        " ".join(a.name for a in p.accords),
+                        " ".join(p.notes.all_notes()),
+                        " ".join(p.user_tags),
+                    ]
+                )
+            )
+            if q and q not in hay:
                 continue
             st = self._stats_by_id.get(int(p.id))
             tests_cnt = st.sessions_count if st else 0
@@ -142,6 +171,10 @@ class _PickPerfumeDialog(QDialog):
             self._list.addItem(item)
         if self._list.count() > 0:
             self._list.setCurrentRow(0)
+        if hasattr(self, "_count_lbl"):
+            self._count_lbl.setText(f"Znaleziono: {self._list.count()} / {len(self._candidates)}")
+        if hasattr(self, "_btn_ok"):
+            self._btn_ok.setEnabled(self._list.count() > 0)
 
     def _on_accept(self) -> None:
         cur = self._list.currentItem()
@@ -205,6 +238,7 @@ class _SessionPlanDialog(QDialog):
         self._tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self._tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self._tbl.itemChanged.connect(lambda _it: self._sync_save_btn_label())
+        self._tbl.itemDoubleClicked.connect(self._on_double_click_round)
         root.addWidget(self._tbl, 1)
 
         btns = QHBoxLayout()
@@ -313,6 +347,14 @@ class _SessionPlanDialog(QDialog):
             self._btn_copy.setText("✓ Skopiowano")
             self._copy_reset_timer.start()
 
+    def _on_double_click_round(self, item: QTableWidgetItem) -> None:
+        row = item.row()
+        if 0 <= row < len(self._plan):
+            self.selected_rounds = [self._plan[row]]
+            self.load_first_round = True
+            self.save_as_active = False
+            self.accept()
+
     def _on_load_first(self) -> None:
         chosen = self._selected_plan_rounds() or self._plan
         if not chosen:
@@ -362,6 +404,18 @@ class HeadToHeadDialog(QDialog):
         hdr.setProperty("sectionTitle", True)
         vl.addWidget(hdr)
 
+        self._h2h_title = title
+        self._h2h_perfumes_by_id = perfumes_by_id
+        tot_w = sum(r.wins for r in records)
+        tot_l = sum(r.losses for r in records)
+        tot_t = sum(r.ties for r in records)
+        if records:
+            sum_lbl = set_plain_text_format(
+                QLabel(f"Łącznie: {tot_w} W – {tot_l} P – {tot_t} R (bilans {tot_w - tot_l:+d} · {len(records)} rywali)")
+            )
+            sum_lbl.setProperty("muted", True)
+            vl.addWidget(sum_lbl)
+
         if not records:
             empty = QLabel("Ten zapach nie ma jeszcze żadnych zakończonych pojedynków w Arenie Testów.")
             empty.setProperty("muted", True)
@@ -378,14 +432,20 @@ class HeadToHeadDialog(QDialog):
             th.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
             for c in (1, 2, 3, 4):
                 th.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.setSortingEnabled(False)
             for row, r in enumerate(records):
                 opp = perfumes_by_id.get(r.opponent_id)
                 opp_name = opp.display_title if opp else f"ID {r.opponent_id}"
                 name_it = QTableWidgetItem(opp_name)
                 name_it.setData(Qt.ItemDataRole.UserRole, int(r.opponent_id))
                 tbl.setItem(row, 0, name_it)
-                for col_i, val in ((1, str(r.wins)), (2, str(r.losses)), (3, str(r.ties)), (4, f"{r.net:+d}")):
-                    it = QTableWidgetItem(val)
+                for col_i, txt, raw_v in (
+                    (1, str(r.wins), r.wins),
+                    (2, str(r.losses), r.losses),
+                    (3, str(r.ties), r.ties),
+                    (4, f"{r.net:+d}", r.net),
+                ):
+                    it = _IntSortItem(txt, raw_v)
                     it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     if col_i == 4:
                         if r.net > 0:
@@ -393,6 +453,7 @@ class HeadToHeadDialog(QDialog):
                         elif r.net < 0:
                             it.setForeground(QColor(palette.danger))
                     tbl.setItem(row, col_i, it)
+            tbl.setSortingEnabled(True)
             tbl.itemDoubleClicked.connect(lambda _it: self._on_rematch())
             tbl.itemSelectionChanged.connect(self._sync_rematch_btn)
             vl.addWidget(tbl, 1)
@@ -403,9 +464,14 @@ class HeadToHeadDialog(QDialog):
         self._btn_rematch.setToolTip("Ustawia bezpośredni pojedynek 1-na-1 z zaznaczonym rywalem w Arenie Testów")
         self._btn_rematch.setEnabled(False)
         self._btn_rematch.clicked.connect(self._on_rematch)
+        self._btn_copy_h2h = QPushButton("📋 Kopiuj bilans")
+        self._btn_copy_h2h.setAutoDefault(False)
+        self._btn_copy_h2h.clicked.connect(self._on_copy_h2h)
         if not records:
             self._btn_rematch.hide()
+            self._btn_copy_h2h.hide()
         row_b.addWidget(self._btn_rematch)
+        row_b.addWidget(self._btn_copy_h2h)
         row_b.addStretch()
         btn_ok = QPushButton("Zamknij")
         btn_ok.setProperty("variant", "primary")
@@ -432,6 +498,24 @@ class HeadToHeadDialog(QDialog):
 
     def _sync_rematch_btn(self) -> None:
         self._btn_rematch.setEnabled(self._selected_opponent_id() is not None)
+
+    def _on_copy_h2h(self) -> None:
+        if not self._records:
+            return
+        tot_w = sum(r.wins for r in self._records)
+        tot_l = sum(r.losses for r in self._records)
+        tot_t = sum(r.ties for r in self._records)
+        lines = [f"Bilans H2H — {self._h2h_title} ({tot_w}W–{tot_l}P–{tot_t}R, netto {tot_w - tot_l:+d}):"]
+        for r in self._records:
+            opp = self._h2h_perfumes_by_id.get(r.opponent_id)
+            opp_name = opp.display_title if opp else f"ID {r.opponent_id}"
+            lines.append(f"- vs {opp_name}: {r.wins}W / {r.losses}P / {r.ties}R ({r.net:+d})")
+        copy_text_with_button_feedback(
+            self._btn_copy_h2h,
+            "\n".join(lines),
+            feedback_text="✓ Skopiowano",
+            reset_text="📋 Kopiuj bilans",
+        )
 
     def _on_rematch(self) -> None:
         opp_id = self._selected_opponent_id()

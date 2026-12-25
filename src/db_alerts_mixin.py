@@ -49,9 +49,13 @@ class AlertsDatabaseMixin:
         enabled: bool = True,
         profile_id: int | None = None,
     ) -> PriceAlertRule:
+        import math  # noqa: PLC0415
+
         pid = self._resolve_profile_id(profile_id)
-        tgt = round(float(target_per_100ml), 2) if (target_per_100ml is not None and target_per_100ml > 0) else None
-        drop_pct = max(0.0, min(95.0, float(min_drop_pct)))
+        tgt_raw = float(target_per_100ml) if target_per_100ml is not None else None
+        tgt = round(tgt_raw, 2) if (tgt_raw is not None and math.isfinite(tgt_raw) and tgt_raw > 0) else None
+        drop_raw = float(min_drop_pct)
+        drop_pct = max(0.0, min(95.0, drop_raw)) if math.isfinite(drop_raw) else 10.0
         with self._conn:
             self._conn.execute(
                 """

@@ -134,8 +134,11 @@ def calc_price_per_100ml(price_pln: float | None, volume_ml: float | None) -> fl
     return round((price_pln / volume_ml) * 100.0, 2)
 
 
+_DAMAGED_VAR_RE = re.compile(r"\b(?:uszk\.?|uszkodz\w*|damaged|bez\s+korka|ubytek)\b", re.IGNORECASE)
+
+
 def _classify_variant_kind(label_lower: str) -> str:
-    if "odlewk" in label_lower or "próbk" in label_lower or "probk" in label_lower or "fiolk" in label_lower:
+    if any(k in label_lower for k in ("odlewk", "próbk", "probk", "fiolk", "dekant", "decant", "sample")):
         return "odlewka"
     if _VARIANT_SET_RE.search(label_lower):
         return "zestaw"
@@ -323,14 +326,26 @@ def parse_perfumehub_html_with_variants(html: str, url: str = "") -> tuple[Perfu
         data.volume_ml = active_variant.volume_ml
         data.price_per_100ml = active_variant.per_100ml
         data.variant_label = active_variant.label
+    elif variants:
+        chosen = next(
+            (
+                v
+                for v in variants
+                if v.kind == "flakon"
+                and not _DAMAGED_VAR_RE.search(v.label or "")
+                and (data.volume_ml is None or abs(v.volume_ml - data.volume_ml) <= 1.0)
+            ),
+            None,
+        ) or next(
+            (v for v in variants if v.kind == "flakon" and not _DAMAGED_VAR_RE.search(v.label or "")),
+            variants[0],
+        )
+        data.price_pln = chosen.price_pln
+        data.volume_ml = chosen.volume_ml
+        data.price_per_100ml = chosen.per_100ml
+        data.variant_label = chosen.label
     elif data.price_pln is not None and data.volume_ml is not None:
         data.price_per_100ml = calc_price_per_100ml(data.price_pln, data.volume_ml)
-    elif variants:
-        first = variants[0]
-        data.price_pln = first.price_pln
-        data.volume_ml = first.volume_ml
-        data.price_per_100ml = first.per_100ml
-        data.variant_label = first.label
     else:
         # Ostateczny fallback z <title> ("... 100 ml – od 469,99 zł ...")
         title_tag = soup.find("title")
@@ -350,8 +365,14 @@ def parse_perfumehub_html_with_variants(html: str, url: str = "") -> tuple[Perfu
     variants.sort(key=lambda v: (v.kind == "odlewka", v.per_100ml, -v.volume_ml))
     data.variants = variants[:12]
 
-    # Wyznacz najkorzystniejszą cenę za 100 ml dla pełnych flakonów / testerów / wkładów
-    bottle_vars = [v for v in variants if v.kind in ("flakon", "tester", "wkład") and v.volume_ml >= 15.0]
+    # Wyznacz najkorzystniejszą cenę za 100 ml dla nieuszkodzonych pełnych flakonów / testerów / wkładów
+    bottle_vars = [
+        v
+        for v in variants
+        if v.kind in ("flakon", "tester", "wkład")
+        and v.volume_ml >= 15.0
+        and not _DAMAGED_VAR_RE.search(v.label or "")
+    ]
     pool = bottle_vars or variants
     if pool:
         data.best_per_100ml = min(v.per_100ml for v in pool)

@@ -32,8 +32,8 @@ _PL_CONC_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bwoda\s+perfumowana\b", re.IGNORECASE), "eau de parfum"),
     (re.compile(r"\bwoda\s+toaletowa\b", re.IGNORECASE), "eau de toilette"),
     (re.compile(r"\bwoda\s+kolo[nń]ska\b", re.IGNORECASE), "eau de cologne"),
-    # Słowo „perfumy” w polskich tytułach ofert jest kategorią produktu, nie flankerem „Parfum”
-    (re.compile(r"\bperfumy\b", re.IGNORECASE), " "),
+    # Słowo „perfumy” w polskich tytułach ofert jest kategorią produktu tylko przy frazie płci/kategorii
+    (re.compile(r"\bperfumy\s+(?:dla\s+m[eę][zż]czyzn|dla\s+kobiet|m[eę]skie|damskie|unisex)\b", re.IGNORECASE), " "),
     (
         re.compile(
             r"\b(?:dla\s+m[eę][zż]czyzn\s+i\s+kobiet|dla\s+kobiet\s+i\s+m[eę][zż]czyzn|"
@@ -69,8 +69,10 @@ def _leading_brand_prefix_len(tokens: list[str]) -> int:
     return 1
 
 
-def _normalize_polish_product_text(text: str) -> str:
+def _normalize_polish_product_text(text: str, *, keep_perfumy_as_parfum: bool = False) -> str:
     s = text
+    if keep_perfumy_as_parfum:
+        s = re.sub(r"\bperfumy\b", "parfum", s, flags=re.IGNORECASE)
     for pat, repl in _PL_CONC_REPLACEMENTS:
         s = pat.sub(repl, s)
     return s
@@ -104,8 +106,9 @@ def _score_candidate(query: str, title: str, url: str) -> float:
 
     clean_title = _TITLE_SPLIT_RE.split(title, maxsplit=1)[0]
     if is_ph:
-        clean_title = _normalize_polish_product_text(clean_title)
-        slug_part = _normalize_polish_product_text(slug_part)
+        keep_parfum = q_conc == "parfum"
+        clean_title = _normalize_polish_product_text(clean_title, keep_perfumy_as_parfum=keep_parfum)
+        slug_part = _normalize_polish_product_text(slug_part, keep_perfumy_as_parfum=keep_parfum)
     combined = f"{clean_title} {slug_part}"
     c_tokens, c_conc, c_flankers = extract_signature(combined)
     if not c_tokens:
@@ -170,5 +173,8 @@ def _score_candidate(query: str, title: str, url: str) -> float:
 
     if host_matches_domain(host, "fragrantica.pl"):
         score += 0.03
+
+    if missing_flankers:
+        score = min(score, 0.39)
 
     return round(score, 4)

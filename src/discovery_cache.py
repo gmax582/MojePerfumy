@@ -175,18 +175,18 @@ class DiscoveryCache:
             self._conn.execute("DELETE FROM perfumehub_cache")
             self._conn.commit()
 
-    def stats(self) -> tuple[int, int]:
+    def stats(self, *, include_stubs: bool = False) -> tuple[int, int]:
         """Zwraca (liczba_aktualnych_wpisów_fragrantica, liczba_aktualnych_wpisów_perfumehub)."""
         now = time.time()
         f_cutoff = now - FRAGRANTICA_TTL_SEC
         p_cutoff = now - PERFUMEHUB_TTL_SEC
+        sql_f = (
+            "SELECT COUNT(*) FROM fragrantica_cache WHERE fetched_at >= ?"
+            if include_stubs
+            else "SELECT COUNT(*) FROM fragrantica_cache WHERE is_full = 1 AND fetched_at >= ?"
+        )
         with self._lock:
-            f_cnt = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM fragrantica_cache WHERE is_full = 1 AND fetched_at >= ?",
-                    (f_cutoff,),
-                ).fetchone()[0]
-            )
+            f_cnt = int(self._conn.execute(sql_f, (f_cutoff,)).fetchone()[0])
             p_cnt = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM perfumehub_cache WHERE found = 1 AND fetched_at >= ?",
@@ -331,16 +331,19 @@ class DiscoveryCache:
         *,
         frag_ttl_sec: float = FRAGRANTICA_TTL_SEC,
         ph_ttl_sec: float = PERFUMEHUB_TTL_SEC,
+        include_stubs: bool = True,
     ) -> list[tuple[FragranticaData, PerfumeHubData | None, list[PerfumeHubVariant]]]:
         """Zwraca wszystkie zcache'owane wpisy Fragrantica sparowane (po norm_name) z aktualnym cache PerfumeHub."""
         now = time.time()
         f_cutoff = now - frag_ttl_sec
         p_cutoff = now - ph_ttl_sec
+        frag_sql = (
+            "SELECT norm_name, data_json FROM fragrantica_cache WHERE fetched_at >= ? ORDER BY is_full DESC, fetched_at DESC"
+            if include_stubs
+            else "SELECT norm_name, data_json FROM fragrantica_cache WHERE is_full = 1 AND fetched_at >= ? ORDER BY fetched_at DESC"
+        )
         with self._lock:
-            frag_rows = self._conn.execute(
-                "SELECT norm_name, data_json FROM fragrantica_cache WHERE is_full = 1 AND fetched_at >= ? ORDER BY fetched_at DESC",
-                (f_cutoff,),
-            ).fetchall()
+            frag_rows = self._conn.execute(frag_sql, (f_cutoff,)).fetchall()
             ph_rows = self._conn.execute(
                 "SELECT cache_key, data_json FROM perfumehub_cache WHERE found = 1 AND fetched_at >= ?",
                 (p_cutoff,),

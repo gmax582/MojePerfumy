@@ -558,20 +558,38 @@ class ShoppingCartDialog(QDialog):
         selected = self._selected_perfumes()
         if not selected:
             selected = list(self._candidates)
-        shop_offers = [p for p in self._candidates if p.list_type == "shop"]
+        shop_offers = list(self._all_shop) if self._all_shop else [p for p in self._candidates if p.list_type == "shop"]
+        pending_ids: list[set[int]] = []
         dlg = OrderOptimizerDialog(
             selected,
             list(self._shops_by_id.values()),
             shop_offers,
-            on_send_to_cart=self._apply_optimizer_selection,
+            on_send_to_cart=lambda ids: pending_ids.append(set(ids)),
             parent=self,
         )
         dlg.exec()
+        if pending_ids:
+            self._apply_optimizer_selection(
+                pending_ids[0],
+                replace=bool(getattr(dlg, "replace_cart", True)),
+                shipping_pln=float(getattr(dlg, "selected_plan_shipping_pln", 0.0)),
+            )
 
-    def _apply_optimizer_selection(self, ids: set[int]) -> None:
+    def _apply_optimizer_selection(
+        self,
+        ids: set[int],
+        *,
+        replace: bool = True,
+        shipping_pln: float | None = None,
+    ) -> None:
         if not ids:
             return
-        self._selected_ids = set(ids)
+        if replace:
+            self._selected_ids = set(ids)
+        else:
+            self._selected_ids = set(self._selected_ids) | set(ids)
+        if shipping_pln is not None and hasattr(self, "_extra_cost_spin"):
+            self._extra_cost_spin.setValue(max(0.0, float(shipping_pln)))
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
         try:

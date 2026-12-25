@@ -78,10 +78,10 @@ def recommend_layering_partners(
     base_all_map = _norm_note_map(base_perfume.notes.all_notes())
     base_base_notes = set(base_base_map)
     base_acc_keys = set(base_acc.keys())
-    base_fresh_cnt = len(base_acc_keys & _FRESH_ACCORDS)
-    base_warm_cnt = len(base_acc_keys & _WARM_HEAVY_ACCORDS)
-    base_is_predom_fresh = base_fresh_cnt > base_warm_cnt
-    base_is_predom_warm = base_warm_cnt > base_fresh_cnt
+    base_fresh_w = sum(base_acc[k] for k in (base_acc_keys & _FRESH_ACCORDS))
+    base_warm_w = sum(base_acc[k] for k in (base_acc_keys & _WARM_HEAVY_ACCORDS))
+    base_is_predom_fresh = base_fresh_w > base_warm_w
+    base_is_predom_warm = base_warm_w > base_fresh_w
     base_lon, _base_lon_is_h = _effective_longevity(base_perfume, measured_longevity_hours)
 
     results: list[LayeringSuggestion] = []
@@ -107,10 +107,10 @@ def recommend_layering_partners(
 
         reasons: list[str] = []
         if mode == "contrast":
-            cand_fresh_cnt = len(cand_acc_keys & _FRESH_ACCORDS)
-            cand_warm_cnt = len(cand_acc_keys & _WARM_HEAVY_ACCORDS)
-            cand_is_predom_fresh = cand_fresh_cnt > cand_warm_cnt
-            cand_is_predom_warm = cand_warm_cnt > cand_fresh_cnt
+            cand_fresh_w = sum(cand_acc[k] for k in (cand_acc_keys & _FRESH_ACCORDS))
+            cand_warm_w = sum(cand_acc[k] for k in (cand_acc_keys & _WARM_HEAVY_ACCORDS))
+            cand_is_predom_fresh = cand_fresh_w > cand_warm_w
+            cand_is_predom_warm = cand_warm_w > cand_fresh_w
             complementary = (base_is_predom_fresh and cand_is_predom_warm) or (
                 base_is_predom_warm and cand_is_predom_fresh
             )

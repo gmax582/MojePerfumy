@@ -273,6 +273,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             self._season_combo,
             self._kind_combo,
             self._tag_combo,
+            self._tier_combo,
             self._cooldown_combo,
         ):
             install_no_wheel_without_focus(combo)
@@ -526,6 +527,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                 (self._cooldown_combo, "cooldown"),
                 (self._season_combo, "season"),
                 (self._kind_combo, "kind"),
+                (self._tier_combo, "tier"),
             ):
                 if key in data:
                     idx = combo.findData(data[key])
@@ -564,6 +566,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             "cooldown": self._cooldown_combo.currentData(),
             "season": self._season_combo.currentData(),
             "kind": self._kind_combo.currentData(),
+            "tier": self._tier_combo.currentData() if hasattr(self, "_tier_combo") else "",
             "tag": self._tag_combo.currentData() if hasattr(self, "_tag_combo") else "",
             "skip_empty": self._chk_skip_empty.isChecked() if hasattr(self, "_chk_skip_empty") else True,
             "match_vibe": self._chk_match_vibe.isChecked(),
@@ -580,12 +583,22 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
     def _on_card_exclude_requested(self, slot_index: int) -> None:
         if not (0 <= slot_index < len(self._current_items)):
             return
+        self._sync_notes_from_cards()
+        if not self._confirm_overwrite_slot_work(slot_index):
+            return
         pid = int(self._current_items[slot_index].perfume_id)
         new_excl = set(self._excluded_ids) | {pid}
         self._db.set_ranking_excluded_ids(new_excl)
         self._excluded_ids = new_excl
+        old_id = pid
         self._on_card_reroll(slot_index)
-        self.toastRequested.emit("🚫 Wykluczono zapach z losowania i wymieniono slot")
+        replaced = (
+            slot_index < len(self._current_items) and int(self._current_items[slot_index].perfume_id) != old_id
+        )
+        if replaced:
+            self.toastRequested.emit("🚫 Wykluczono zapach z losowania i wymieniono slot")
+        else:
+            self.toastRequested.emit("🚫 Wykluczono zapach z losowania (brak wolnego kandydata do podmiany)")
 
     def reset_for_profile_switch(self) -> None:
         self.stop_timers()
@@ -656,6 +669,10 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             parts.append(self._kind_combo.currentText())
         if hasattr(self, "_tag_combo") and self._tag_combo.currentData():
             parts.append(self._tag_combo.currentText())
+        if hasattr(self, "_tier_combo") and self._tier_combo.currentData():
+            parts.append(self._tier_combo.currentText())
+        if hasattr(self, "_pool_search_edit") and self._pool_search_edit.text().strip():
+            parts.append(f"„{self._pool_search_edit.text().strip()}”")
         if hasattr(self, "_chk_skip_empty") and self._chk_skip_empty.isChecked():
             parts.append("bez 0%")
         return " · ".join(parts)
@@ -670,7 +687,13 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         all_perfumes = self._get_perfumes(None)
         if hasattr(self, "_tag_combo"):
             all_tags = [t for p in all_perfumes for t in (p.user_tags or [])]
-            sync_dynamic_combo_items(self._tag_combo, all_tags, all_label="Tag: wszystkie", item_prefix="🏷 ")
+            sync_dynamic_combo_items(
+            self._tag_combo,
+            all_tags,
+            all_label="Tag: wszystkie",
+            item_prefix="🏷 ",
+            sort_values=True,
+        )
             pending_tag = getattr(self, "_pending_tag_pref", "")
             if pending_tag:
                 idx_pt = self._tag_combo.findData(pending_tag)
@@ -841,14 +864,14 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._editing_session_filter_label = ""
         self._editing_session_completed_at = ""
 
-    def load_custom_group(self, perfume_ids: Sequence[int]) -> None:
-        """Otwiera zakładkę Nowego testu z podanymi 2–4 zapachami."""
+    def load_custom_group(self, perfume_ids: Sequence[int], *, blind: bool = False) -> bool:
+        """Otwiera zakładkę Nowego testu z podanymi 2–4 zapachami. Zwraca True, jeśli załadowano."""
         self.refresh_if_dirty()
         if not self._confirm_discard_round_work():
-            return
+            return False
         clean_ids = list(dict.fromkeys(int(pid) for pid in perfume_ids))[:4]
         if len(clean_ids) < 2:
-            return
+            return False
         spot_preset = str(self._spot_combo.currentData() or "skin")
         spots = default_spot_labels(len(clean_ids), preset=spot_preset)
         self._clear_editing_session_meta()
@@ -856,6 +879,8 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._auto_enabled_ties = False
         self._session_note_edit.clear()
         self._clear_slot_pins()
+        if blind and hasattr(self, "_chk_blind"):
+            self._chk_blind.setChecked(True)
         self._current_items = [
             RankingSessionItem(
                 perfume_id=pid,
@@ -886,19 +911,25 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             return
         prof = self._get_profile_name()
         default_title = f"Arena TOP — {prof}" if prof else "Ranking Areny Testów"
+        subtitle = f"Arena Testów Bradley-Terry · {len(ranked_perfumes)} sklasyfikowanych zapachów"
         cfg = ShareCardConfigDialog(
             default_title=default_title,
             default_theme=self._palette.name,
+            preview_perfumes=ranked_perfumes,
+            subtitle=subtitle,
+            default_medals=True,
             parent=self,
         )
         if cfg.exec() != ShareCardConfigDialog.DialogCode.Accepted:
             return
+        opts = cfg.render_options() if hasattr(cfg, "render_options") else {}
         img = render_collection_share_card(
             ranked_perfumes,
             title=cfg.selected_title(),
-            subtitle=f"Arena Testów Bradley-Terry · {len(ranked_perfumes)} sklasyfikowanych zapachów",
+            subtitle=subtitle,
             palette=cfg.selected_palette(),
             max_items=cfg.selected_count(),
+            **opts,
         )
         if cfg.action_mode == "copy":
             if cb := QApplication.clipboard():
@@ -952,13 +983,24 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                 (self._pool_combo, "all"),
                 (self._season_combo, ""),
                 (self._kind_combo, ""),
+                (self._tag_combo, ""),
+                (self._tier_combo, ""),
             ):
                 idx = combo.findData(target_val)
                 if idx >= 0:
                     combo.blockSignals(True)
                     combo.setCurrentIndex(idx)
                     combo.blockSignals(False)
+            if hasattr(self, "_pool_search_edit") and self._pool_search_edit.text().strip():
+                self._pool_search_edit.blockSignals(True)
+                self._pool_search_edit.clear()
+                self._pool_search_edit.blockSignals(False)
             pool = self._pool_perfumes()
+            if not any(p.id == perfume_id for p in pool) and hasattr(self, "_chk_skip_empty") and self._chk_skip_empty.isChecked():
+                self._chk_skip_empty.blockSignals(True)
+                self._chk_skip_empty.setChecked(False)
+                self._chk_skip_empty.blockSignals(False)
+                pool = self._pool_perfumes()
         items = suggest_test_group(
             pool,
             self._stats_by_id,

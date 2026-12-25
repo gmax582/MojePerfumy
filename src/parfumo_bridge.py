@@ -481,6 +481,7 @@ class ParfumoBridgeServer(QObject):
         self._saved: int = 0
         self._skipped: int = 0
         self._no_metrics: int = 0
+        self._last_finished_stats: tuple[int, int] = (0, 0)
         self._delay_ms: int = DEFAULT_SYNC_DELAY_MS
         self._session_id: int = 0
 
@@ -513,6 +514,11 @@ class ParfumoBridgeServer(QObject):
     def sync_token(self) -> str:
         with self._lock:
             return self._token
+
+    def last_finished_stats(self) -> tuple[int, int]:
+        """Zwraca bezpieczną wątkowo migawkę `(skipped, no_metrics)` z ostatniej zakończonej/zatrzymanej sesji."""
+        with self._lock:
+            return self._last_finished_stats
 
     def start(self, port: int = DEFAULT_BRIDGE_PORT) -> bool:
         """Uruchamia serwer HTTP na 127.0.0.1:<port> (port=0 przydziela losowy wolny port)."""
@@ -607,6 +613,7 @@ class ParfumoBridgeServer(QObject):
             self._processed_ids = set()
             self._cursor = 0
             self._saved = 0
+            self._last_finished_stats = (self._skipped, self._no_metrics)
             self._skipped = 0
             self._no_metrics = 0
             self._delay_ms = safe_delay
@@ -633,6 +640,7 @@ class ParfumoBridgeServer(QObject):
             self._processed_ids.clear()
             self._cursor = 0
             self._saved = 0
+            self._last_finished_stats = (self._skipped, self._no_metrics)
             self._skipped = 0
             self._no_metrics = 0
         if emit_finished:
@@ -750,6 +758,7 @@ class ParfumoBridgeServer(QObject):
             sync_active = False
             self._active = False
             self._token = ""
+            self._last_finished_stats = (self._skipped, self._no_metrics)
             emit_finished = (self._saved, total, False)
         step_resp: dict[str, Any] = {
             "ok": True,
@@ -909,6 +918,7 @@ class ParfumoBridgeServer(QObject):
             self._processed_ids.clear()
             self._cursor = 0
             self._saved = 0
+            self._last_finished_stats = (self._skipped, self._no_metrics)
             self._skipped = 0
             self._no_metrics = 0
         with contextlib.suppress(RuntimeError):

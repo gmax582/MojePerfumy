@@ -1,4 +1,4 @@
-"""Renderer arkuszy etykiet A4 na odlewki i próbki (PDF przez QPdfWriter oraz PNG 300 DPI)."""
+"""Renderer arkuszy etykiet A4 na odlewki i próbki (PDF przez QPdfWriter oraz PNG 150 / 300 DPI)."""
 
 from __future__ import annotations
 
@@ -26,13 +26,34 @@ class LabelItem:
     batch_code: str = ""
 
 
+def _a4_pixel_size(dpi: int) -> tuple[int, int]:
+    """Zwraca rozmiar arkusza A4 w pikselach dla zadanego DPI (150 -> 1240×1754, 300 -> 2480×3508)."""
+    d = max(72, min(600, int(dpi)))
+    if d == 150:
+        return 1240, 1754
+    if d == 300:
+        return 2480, 3508
+    return round(210.0 * d / 25.4), round(297.0 * d / 25.4)
+
+
 def compute_labels_per_page(
     label_w_mm: float = 45.0,
     label_h_mm: float = 25.0,
+    *,
+    margin_x_mm: float = 8.0,
+    margin_y_mm: float = 10.0,
+    gap_x_mm: float = 2.5,
+    gap_y_mm: float = 2.5,
 ) -> tuple[int, int, int]:
     """Zwraca `(kolumny, wiersze, etykiet_na_strone)` dla formatu A4 (210 × 297 mm)."""
-    cols = max(1, int((210.0 - 16.0 + 2.5) // (label_w_mm + 2.5)))
-    rows = max(1, int((297.0 - 20.0 + 2.5) // (label_h_mm + 2.5)))
+    mx = max(0.0, float(margin_x_mm))
+    my = max(0.0, float(margin_y_mm))
+    gx = max(0.0, float(gap_x_mm))
+    gy = max(0.0, float(gap_y_mm))
+    lw = max(5.0, float(label_w_mm))
+    lh = max(5.0, float(label_h_mm))
+    cols = max(1, int((210.0 - 2.0 * mx + gx) // (lw + gx)))
+    rows = max(1, int((297.0 - 2.0 * my + gy) // (lh + gy)))
     return cols, rows, cols * rows
 
 
@@ -41,12 +62,23 @@ def paginate_label_items(
     *,
     label_w_mm: float = 45.0,
     label_h_mm: float = 25.0,
+    margin_x_mm: float = 8.0,
+    margin_y_mm: float = 10.0,
+    gap_x_mm: float = 2.5,
+    gap_y_mm: float = 2.5,
     start_offset: int = 0,
 ) -> list[tuple[list[LabelItem], int]]:
     """Dzieli etykiety na strony `(lista_etykiet, offset_poczatkowy)` z uwzględnieniem pustych pól na 1. stronie."""
     if not items:
         return []
-    _cols, _rows, per_page = compute_labels_per_page(label_w_mm, label_h_mm)
+    _cols, _rows, per_page = compute_labels_per_page(
+        label_w_mm,
+        label_h_mm,
+        margin_x_mm=margin_x_mm,
+        margin_y_mm=margin_y_mm,
+        gap_x_mm=gap_x_mm,
+        gap_y_mm=gap_y_mm,
+    )
     offset = max(0, min(per_page - 1, int(start_offset)))
     pages: list[tuple[list[LabelItem], int]] = []
     first_cap = max(1, per_page - offset)
@@ -67,6 +99,11 @@ def _draw_labels_page(
     page_h_px: float,
     label_w_mm: float,
     label_h_mm: float,
+    margin_x_mm: float = 8.0,
+    margin_y_mm: float = 10.0,
+    gap_x_mm: float = 2.5,
+    gap_y_mm: float = 2.5,
+    border_style: str = "solid",
     dark_style: bool = False,
     show_notes: bool = True,
     start_offset: int = 0,
@@ -75,17 +112,26 @@ def _draw_labels_page(
     px_per_mm_y = page_h_px / 297.0
     lw = label_w_mm * px_per_mm_x
     lh = label_h_mm * px_per_mm_y
-    margin_x = 8.0 * px_per_mm_x
-    margin_y = 10.0 * px_per_mm_y
-    gap_x = 2.5 * px_per_mm_x
-    gap_y = 2.5 * px_per_mm_y
-    cols, _rows, per_page = compute_labels_per_page(label_w_mm, label_h_mm)
+    margin_x = max(0.0, float(margin_x_mm)) * px_per_mm_x
+    margin_y = max(0.0, float(margin_y_mm)) * px_per_mm_y
+    gap_x = max(0.0, float(gap_x_mm)) * px_per_mm_x
+    gap_y = max(0.0, float(gap_y_mm)) * px_per_mm_y
+    cols, _rows, per_page = compute_labels_per_page(
+        label_w_mm,
+        label_h_mm,
+        margin_x_mm=margin_x_mm,
+        margin_y_mm=margin_y_mm,
+        gap_x_mm=gap_x_mm,
+        gap_y_mm=gap_y_mm,
+    )
     offset = max(0, min(per_page - 1, int(start_offset)))
 
     bg = QColor("#12151E" if dark_style else "#FFFFFF")
     fg = QColor("#F3F4F6" if dark_style else "#111827")
     accent = QColor("#E5B55C" if dark_style else "#374151")
     border = QColor("#E5B55C" if dark_style else "#9CA3AF")
+    pen_w = max(1.0, page_w_px / 1240.0)
+    b_style = (border_style or "solid").strip().lower()
 
     drawn = 0
     for idx, it in enumerate(items[: max(0, per_page - offset)]):
@@ -94,8 +140,12 @@ def _draw_labels_page(
         y = margin_y + r * (lh + gap_y)
         rect = QRectF(x, y, lw, lh)
         painter.fillRect(rect, bg)
-        painter.setPen(QPen(border, 1.0))
-        painter.drawRect(rect)
+        if b_style == "dashed":
+            painter.setPen(QPen(border, pen_w, Qt.PenStyle.DashLine))
+            painter.drawRect(rect)
+        elif b_style != "none":
+            painter.setPen(QPen(border, pen_w, Qt.PenStyle.SolidLine))
+            painter.drawRect(rect)
 
         pad = lw * 0.06
         title_pt = max(6.0, min(11.0, label_h_mm * 0.25))
@@ -132,18 +182,34 @@ def render_labels_png(
     *,
     label_w_mm: float = 45.0,
     label_h_mm: float = 25.0,
+    margin_x_mm: float = 8.0,
+    margin_y_mm: float = 10.0,
+    gap_x_mm: float = 2.5,
+    gap_y_mm: float = 2.5,
+    border_style: str = "solid",
+    dpi: int = 150,
     dark_style: bool = False,
     show_notes: bool = True,
     page_index: int = 0,
     start_offset: int = 0,
 ) -> QImage:
-    """Renderuje wybraną stronę arkusza A4 PNG (1240×1754 px ≈ 150 DPI)."""
-    pages = paginate_label_items(items, label_w_mm=label_w_mm, label_h_mm=label_h_mm, start_offset=start_offset)
+    """Renderuje wybraną stronę arkusza A4 PNG (domyślnie 150 DPI = 1240×1754 px, lub 300 DPI = 2480×3508 px)."""
+    pages = paginate_label_items(
+        items,
+        label_w_mm=label_w_mm,
+        label_h_mm=label_h_mm,
+        margin_x_mm=margin_x_mm,
+        margin_y_mm=margin_y_mm,
+        gap_x_mm=gap_x_mm,
+        gap_y_mm=gap_y_mm,
+        start_offset=start_offset,
+    )
     if pages and 0 <= page_index < len(pages):
         page_items, page_offset = pages[page_index]
     else:
         page_items, page_offset = ([], 0)
-    img = QImage(1240, 1754, QImage.Format.Format_ARGB32)
+    w_px, h_px = _a4_pixel_size(dpi)
+    img = QImage(w_px, h_px, QImage.Format.Format_ARGB32)
     img.fill(QColor("#FFFFFF"))
     painter = QPainter(img)
     try:
@@ -155,6 +221,11 @@ def render_labels_png(
             page_h_px=float(img.height()),
             label_w_mm=label_w_mm,
             label_h_mm=label_h_mm,
+            margin_x_mm=margin_x_mm,
+            margin_y_mm=margin_y_mm,
+            gap_x_mm=gap_x_mm,
+            gap_y_mm=gap_y_mm,
+            border_style=border_style,
             dark_style=dark_style,
             show_notes=show_notes,
             start_offset=page_offset,
@@ -170,12 +241,27 @@ def export_labels_pages_png(
     *,
     label_w_mm: float = 45.0,
     label_h_mm: float = 25.0,
+    margin_x_mm: float = 8.0,
+    margin_y_mm: float = 10.0,
+    gap_x_mm: float = 2.5,
+    gap_y_mm: float = 2.5,
+    border_style: str = "solid",
+    dpi: int = 150,
     dark_style: bool = False,
     show_notes: bool = True,
     start_offset: int = 0,
 ) -> list[Path]:
     """Eksportuje wszystkie strony arkuszy etykiet PNG (dla >1 strony dodaje sufiks `_s1`, `_s2`, ...)."""
-    pages = paginate_label_items(items, label_w_mm=label_w_mm, label_h_mm=label_h_mm, start_offset=start_offset)
+    pages = paginate_label_items(
+        items,
+        label_w_mm=label_w_mm,
+        label_h_mm=label_h_mm,
+        margin_x_mm=margin_x_mm,
+        margin_y_mm=margin_y_mm,
+        gap_x_mm=gap_x_mm,
+        gap_y_mm=gap_y_mm,
+        start_offset=start_offset,
+    )
     if not pages:
         return []
     base = Path(filepath)
@@ -190,6 +276,12 @@ def export_labels_pages_png(
             items,
             label_w_mm=label_w_mm,
             label_h_mm=label_h_mm,
+            margin_x_mm=margin_x_mm,
+            margin_y_mm=margin_y_mm,
+            gap_x_mm=gap_x_mm,
+            gap_y_mm=gap_y_mm,
+            border_style=border_style,
+            dpi=dpi,
             dark_style=dark_style,
             show_notes=show_notes,
             page_index=i,
@@ -207,6 +299,12 @@ def export_labels_pdf(
     *,
     label_w_mm: float = 45.0,
     label_h_mm: float = 25.0,
+    margin_x_mm: float = 8.0,
+    margin_y_mm: float = 10.0,
+    gap_x_mm: float = 2.5,
+    gap_y_mm: float = 2.5,
+    border_style: str = "solid",
+    dpi: int = 150,
     dark_style: bool = False,
     show_notes: bool = True,
     start_offset: int = 0,
@@ -217,7 +315,7 @@ def export_labels_pdf(
         raise ValueError("Brak zaznaczonych etykiet do eksportu PDF.")
     out.parent.mkdir(parents=True, exist_ok=True)
     writer = QPdfWriter(str(out))
-    writer.setResolution(150)
+    writer.setResolution(max(72, min(600, int(dpi))))
     writer.setPageLayout(QPageLayout(QPageSize(QPageSize.PageSizeId.A4), QPageLayout.Orientation.Portrait, QMarginsF(0, 0, 0, 0)))
     painter = QPainter(writer)
     try:
@@ -235,6 +333,11 @@ def export_labels_pdf(
                 page_h_px=float(writer.height()),
                 label_w_mm=label_w_mm,
                 label_h_mm=label_h_mm,
+                margin_x_mm=margin_x_mm,
+                margin_y_mm=margin_y_mm,
+                gap_x_mm=gap_x_mm,
+                gap_y_mm=gap_y_mm,
+                border_style=border_style,
                 dark_style=dark_style,
                 show_notes=show_notes,
                 start_offset=cur_offset,

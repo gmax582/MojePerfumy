@@ -51,7 +51,7 @@ _VOTES_TAIL_PAT = re.compile(
 _SCALE_ZERO_TEN_PAT = re.compile(r"^\s+10(?:\s|$)")
 _SPLIT_DEC_1_RE = re.compile(r"(\d)\s+([.,])\s*(\d)(?!\d)")
 _SPLIT_DEC_2_RE = re.compile(r"(\d)([.,])\s+(\d)(?!\d)")
-_HTML_SCALE_RE = re.compile(r"\b0\s+10\b")
+_HTML_SCALE_RE = re.compile(r"(?<![\d.,])0\s+10(?!\s*(?:Ratings?|Bewertungen?|Ocen[ay]?|głos(?:y|ów)?)\b)\b", re.IGNORECASE)
 _HTML_SCORE_AND_VOTES_RE = re.compile(
     r"\b(10(?:[.,]0)?|\d[.,]\d|\d)\s+[\(\[]?\s*(\d{1,3}(?:[.,\s\u00a0]\d{3})+|\d+)\s+"
     r"(?:Ratings?|Bewertungen?|Ocen[ay]?|Głos(?:y|ów)?)\b",
@@ -173,11 +173,21 @@ def _parse_parfumo_notes(soup: BeautifulSoup) -> PerfumeNotes | None:
     pnotes = PerfumeNotes()
     for blk in notes_box.select(".nb_t, .nb_m, .nb_b"):
         cls = " ".join(blk.get("class") or [])
-        items = [
-            s.get_text(" ", strip=True)
-            for s in blk.select(".clickable_note_img, span.nowrap")
-            if s.get_text(strip=True)
-        ]
+        raw_els = blk.select(".clickable_note_img, span.nowrap")
+        items: list[str] = []
+        seen_els: set[int] = set()
+        seen_txt: set[str] = set()
+        for s in raw_els:
+            if any(id(anc) in seen_els for anc in s.parents):
+                continue
+            txt = s.get_text(" ", strip=True)
+            if not txt:
+                continue
+            cf = txt.casefold()
+            if cf not in seen_txt:
+                seen_txt.add(cf)
+                seen_els.add(id(s))
+                items.append(txt)
         if "nb_t" in cls:
             pnotes.top = items
         elif "nb_m" in cls:

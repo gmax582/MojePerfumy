@@ -41,7 +41,7 @@ from src.perfumehub_importer import (
 )
 from src.ui.shop_dialogs import ALL_SHOPS_ID, NEW_SHOP_SENTINEL
 from src.ui.shop_picker_widget import populate_shop_target_combo, validate_new_shop_name
-from src.ui.widgets import set_plain_text_format
+from src.ui.widgets import install_no_wheel_without_focus, set_plain_text_format
 
 
 class _NumericSortItem(QTableWidgetItem):
@@ -427,6 +427,8 @@ class PerfumeHubImportDialog(QDialog):
             self._min_p100_spin.setValue(float(data["min_p100"]))
         if isinstance(data.get("max_p100"), (int, float)):
             self._max_p100_spin.setValue(float(data["max_p100"]))
+        if hasattr(self, "_max_items_spin") and isinstance(data.get("max_items"), (int, float)):
+            self._max_items_spin.setValue(int(data["max_items"]))
         for chk, key in (
             (self._chk_testers, "testers"),
             (self._chk_damaged, "damaged"),
@@ -459,15 +461,24 @@ class PerfumeHubImportDialog(QDialog):
         }
         self._set_setting("ph_import_prefs", json.dumps(payload, ensure_ascii=False))
 
-    def _apply_results_filter(self) -> None:
+    def _apply_results_filter(self, *, keep_visible_offer_idx: int | None = None) -> None:
+        from src.perfumehub_importer import is_damaged_variant  # noqa: PLC0415
+
         inc, exc = parse_search_query(self._search_edit.text())
         dup_mode = str(self._dup_filter_combo.currentData() or "") if hasattr(self, "_dup_filter_combo") else ""
         min_ml = float(self._min_ml_spin.value())
         min_p100 = float(self._min_p100_spin.value())
         max_p100 = float(self._max_p100_spin.value())
+        allow_testers = self._chk_testers.isChecked()
+        allow_damaged = self._chk_damaged.isChecked()
+        allow_refills = self._chk_refills.isChecked()
+        allow_sets = self._chk_sets.isChecked()
         for row in range(self._table.rowCount()):
             idx = self._offer_index_for_row(row)
             if idx is None:
+                continue
+            if keep_visible_offer_idx is not None and idx == keep_visible_offer_idx:
+                self._table.setRowHidden(row, False)
                 continue
             off = self._offers[idx]
             hay = normalize_search_text(f"{off.display_name} {off.brand} {off.gender_label}")
@@ -478,8 +489,13 @@ class PerfumeHubImportDialog(QDialog):
                     hidden = True
             if not hidden:
                 sel_var = self._chosen_variants.get(idx, off.best_variant)
+                kind_low = (sel_var.kind or "").strip().casefold()
                 if (
-                    sel_var.volume_ml < min_ml
+                    (kind_low == "tester" and not allow_testers)
+                    or (kind_low == "wkład" and not allow_refills)
+                    or (kind_low == "zestaw" and not allow_sets)
+                    or (not allow_damaged and is_damaged_variant(sel_var, product_name=off.display_name if len(off.matching_variants) == 1 else ""))
+                    or sel_var.volume_ml < min_ml
                     or (min_p100 > 0 and sel_var.per_100ml < min_p100)
                     or (max_p100 > 0 and sel_var.per_100ml > max_p100)
                 ):
@@ -502,7 +518,7 @@ class PerfumeHubImportDialog(QDialog):
             if it_st is not None:
                 it_st.setText(f"⚠ {dup}" if dup else "✓ Nowy")
         self._table.blockSignals(False)
-        self._update_selected_counter()
+        self._apply_results_filter()
 
     def _set_visible_new_checked(self) -> None:
         self._table.blockSignals(True)
@@ -516,7 +532,7 @@ class PerfumeHubImportDialog(QDialog):
             dup = self._is_duplicate_offer(self._offers[idx])
             it0.setCheckState(Qt.CheckState.Unchecked if dup else Qt.CheckState.Checked)
         self._table.blockSignals(False)
-        self._update_selected_counter()
+        self._apply_results_filter()
 
     def _set_all_checked(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
@@ -528,7 +544,7 @@ class PerfumeHubImportDialog(QDialog):
             if it0 is not None:
                 it0.setCheckState(state)
         self._table.blockSignals(False)
-        self._update_selected_counter()
+        self._apply_results_filter()
 
     def _update_selected_counter(self) -> None:
         selected = 0
@@ -634,7 +650,7 @@ class PerfumeHubImportDialog(QDialog):
                 )
                 self._table.blockSignals(False)
                 break
-        self._apply_results_filter()
+        self._apply_results_filter(keep_visible_offer_idx=offer_idx)
 
     def _on_match_found(self, offer_obj: object) -> None:
         if not isinstance(offer_obj, PerfumeHubImportedOffer):
@@ -672,6 +688,7 @@ class PerfumeHubImportDialog(QDialog):
         self._table.setItem(row, 4, QTableWidgetItem(f"⚠ {dup}" if dup else "✓ Nowy"))
         if len(offer_obj.matching_variants) > 1:
             combo = QComboBox()
+            install_no_wheel_without_focus(combo)
             for v in offer_obj.matching_variants:
                 combo.addItem(f"{v.volume_ml:g} ml ({v.kind}) — {v.price_pln:.0f} zł")
             combo.currentIndexChanged.connect(lambda vi, oi=offer_idx: self._on_variant_combo_changed(oi, vi))

@@ -232,13 +232,24 @@ class LayeringDialog(QDialog):
             self._refresh()
 
     def _switch_base_to(self, partner: Perfume) -> None:
-        for idx in range(self._base_combo.count()):
-            cand = self._base_combo.itemData(idx)
-            if isinstance(cand, Perfume) and (
-                (cand.id is not None and partner.id is not None and cand.id == partner.id) or cand is partner
-            ):
-                self._base_combo.setCurrentIndex(idx)
-                return
+        def _find_idx() -> int:
+            for idx in range(self._base_combo.count()):
+                cand = self._base_combo.itemData(idx)
+                if isinstance(cand, Perfume) and (
+                    (cand.id is not None and partner.id is not None and cand.id == partner.id) or cand is partner
+                ):
+                    return idx
+            return -1
+
+        idx = _find_idx()
+        if idx < 0 and hasattr(self, "_base_search") and self._base_search.text().strip():
+            self._base_search.blockSignals(True)
+            self._base_search.clear()
+            self._base_search.blockSignals(False)
+            self._populate_base_combo()
+            idx = _find_idx()
+        if idx >= 0:
+            self._base_combo.setCurrentIndex(idx)
 
     def _refresh(self) -> None:
         clear_layout_widgets(self._cards_box)

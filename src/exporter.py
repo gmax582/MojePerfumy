@@ -630,11 +630,21 @@ def export_json(
     include_notes = "user_notes" in active_fields
     include_ratings = "user_rating_tier" in active_fields
     if shops:
-        ser_shops = [
-            {"name": s.name, "notes": s.notes if include_notes else ""}
-            for s in shops
-            if s.name.strip()
-        ]
+        ser_shops = []
+        for s in shops:
+            if not s.name.strip():
+                continue
+            entry_s: dict[str, object] = {
+                "name": s.name,
+                "notes": s.notes if include_notes else "",
+                "shipping_cost_pln": round(max(0.0, float(s.shipping_cost_pln or 0.0)), 2),
+                "free_shipping_threshold_pln": (
+                    round(float(s.free_shipping_threshold_pln), 2)
+                    if s.free_shipping_threshold_pln is not None
+                    else None
+                ),
+            }
+            ser_shops.append(entry_s)
         if ser_shops:
             payload["shops"] = ser_shops
     perfume_by_id = {int(p.id): p for p in items if p.id is not None}
@@ -974,6 +984,9 @@ def export_xlsx(perfumes: Iterable[Perfume], filepath: str | Path) -> Path:
             c4.font = link_font
 
     ws.freeze_panes = "A2"
+    if items:
+        last_col = ws.cell(row=1, column=len(xlsx_columns)).column_letter
+        ws.auto_filter.ref = f"A1:{last_col}{len(items) + 1}"
     for col_idx, (_h, w) in enumerate(xlsx_columns, 1):
         col_letter = ws.cell(row=1, column=col_idx).column_letter
         ws.column_dimensions[col_letter].width = w

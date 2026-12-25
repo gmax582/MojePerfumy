@@ -211,7 +211,23 @@ class AccordBarsWidget(QWidget):
             row.setObjectName("AccordRow")
             row.setStyleSheet("#AccordRow { background: transparent; }")
             row.setCursor(Qt.CursorShape.PointingHandCursor)
+            row.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             row.setToolTip(f"Kliknij, aby filtrować po akordzie „{accord.name}”")
+            row.mousePressEvent = lambda ev, nm=accord.name: (  # type: ignore[method-assign]
+                self.termClicked.emit(nm) if ev.button() == Qt.MouseButton.LeftButton else None
+            )
+
+            def _make_key_handler(nm: str, _orig=row.keyPressEvent):
+                def _on_key(ev) -> None:
+                    if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                        self.termClicked.emit(nm)
+                        ev.accept()
+                        return
+                    _orig(ev)
+
+                return _on_key
+
+            row.keyPressEvent = _make_key_handler(accord.name)  # type: ignore[method-assign]
             rl = QHBoxLayout(row)
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(8)

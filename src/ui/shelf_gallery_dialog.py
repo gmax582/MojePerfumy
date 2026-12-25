@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -117,9 +117,10 @@ def render_shelf_poster_png(
                 painter.setPen(QColor(palette.text))
                 elided = painter.fontMetrics().elidedText(p.display_title, Qt.TextElideMode.ElideRight, tile_w - 14)
                 painter.drawText(QRect(x + 7, ty + 120, tile_w - 14, 24), Qt.AlignmentFlag.AlignCenter, elided)
-                pct = 100 if p.remaining_pct is None else max(0, min(100, int(p.remaining_pct)))
-                painter.fillRect(QRect(x + 12, ty + 150, tile_w - 24, 6), QColor(palette.border))
-                painter.fillRect(QRect(x + 12, ty + 150, int((tile_w - 24) * pct / 100.0), 6), QColor(palette.accent))
+                if p.remaining_pct is not None:
+                    pct = max(0, min(100, int(p.remaining_pct)))
+                    painter.fillRect(QRect(x + 12, ty + 150, tile_w - 24, 6), QColor(palette.border))
+                    painter.fillRect(QRect(x + 12, ty + 150, int((tile_w - 24) * pct / 100.0), 6), QColor(palette.accent))
             rows = max(1, (len(items) + cols - 1) // cols)
             y += rows * (tile_h + 12) + 8
     finally:
@@ -147,6 +148,11 @@ class ShelfGalleryDialog(QDialog):
         self._on_jump = on_jump_perfume
         self._palette = palette
         self._last_cols = 0
+        self._pixmap_cache: dict[tuple[str, int, int], QPixmap] = {}
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._render_shelves)
         self._build_ui()
         self._render_shelves()
 
@@ -187,7 +193,7 @@ class ShelfGalleryDialog(QDialog):
         self._search_edit = QLineEdit()
         self._search_edit.setClearButtonEnabled(True)
         self._search_edit.setPlaceholderText("🔎 Szukaj flakonu po nazwie lub marce...")
-        self._search_edit.textChanged.connect(self._render_shelves)
+        self._search_edit.textChanged.connect(self._search_timer.start)
         self._chk_hide_empty = QCheckBox("Ukryj puste (0%)")
         self._chk_hide_empty.toggled.connect(self._render_shelves)
         self._chk_full_only = QCheckBox("Tylko pełne flakony")
@@ -297,9 +303,20 @@ class ShelfGalleryDialog(QDialog):
                 img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 img_lbl.setFixedHeight(92)
                 if p.image_local_path and Path(p.image_local_path).exists():
-                    pm = QPixmap(p.image_local_path)
-                    if not pm.isNull():
-                        img_lbl.setPixmap(pm.scaled(tile_w - 20, 88, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                    c_key = (p.image_local_path, tile_w - 20, 88)
+                    scaled_pm = self._pixmap_cache.get(c_key)
+                    if scaled_pm is None:
+                        pm = QPixmap(p.image_local_path)
+                        if not pm.isNull():
+                            scaled_pm = pm.scaled(
+                                tile_w - 20,
+                                88,
+                                Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
+                            self._pixmap_cache[c_key] = scaled_pm
+                    if scaled_pm is not None and not scaled_pm.isNull():
+                        img_lbl.setPixmap(scaled_pm)
                 else:
                     img_lbl.setText("🧴")
                 cl.addWidget(img_lbl)

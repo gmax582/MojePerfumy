@@ -247,7 +247,10 @@ class PixmapCache:
             return
         with cls._gen_lock:
             if len(cls._path_generations) >= cls._MAX_PATH_GENERATIONS:
-                cls._global_generation += 1
+                cls._global_generation = max(
+                    cls._global_generation,
+                    max(cls._path_generations.values(), default=0),
+                ) + 1
                 cls._path_generations.clear()
             else:
                 cur_gen = max(cls._global_generation, cls._path_generations.get(path, 0))

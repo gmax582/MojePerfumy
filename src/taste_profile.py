@@ -262,7 +262,7 @@ def predict_taste_score(perfume: Perfume, report: TasteProfileReport) -> TastePr
             elif d < -0.08:
                 neg_hits.append((d * 0.65, f"marka: {brand_clean} ({d:+.2f})"))
 
-    adj = (total_delta / max(1.0, hits_weight * 0.55)) if hits_weight > 0 else 0.0
+    adj = (total_delta / max(1.0, hits_weight)) if hits_weight > 0 else 0.0
     pred = max(0.5, min(10.0, report.baseline_score + adj))
     coverage_pct = round((matched_features / total_features) * 100.0) if total_features > 0 else 0
     match_pct = max(0, min(100, coverage_pct))
@@ -314,7 +314,7 @@ def compute_scent_map_2d(
         for k, val in build_accord_vector(p, max_accords=6, default_pct=55.0, scale_100=True).items():
             v[f"a:{k}"] = val * 1.4
             freq[f"a:{k}"] += 1
-        for nk in sorted(build_note_set(p))[:10]:
+        for nk in sorted(build_note_set(p)):
             v[f"n:{nk}"] = 0.55
             freq[f"n:{nk}"] += 1
         raw_vecs.append(v)

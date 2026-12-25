@@ -99,11 +99,11 @@ class DetailPanelParfumoMixin:
         pf_flow = FlowLayout(pf_flow_holder, margin=0, h_spacing=14, v_spacing=8)
         self._pf_spins: dict[str, tuple[QDoubleSpinBox, float]] = {}
         for attr, label, mn, mx, dec, suf in (
-            ("parfumo_scent", "Zapach", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_longevity", "Trwałość", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_sillage", "Projekcja", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_bottle", "Flakon", _NONE_RATING, 10.0, 1, " /10"),
-            ("parfumo_value", "Cena/Jakość", _NONE_RATING, 10.0, 1, " /10"),
+            ("parfumo_scent", "Zapach", _NONE_RATING, 10.0, 2, " /10"),
+            ("parfumo_longevity", "Trwałość", _NONE_RATING, 10.0, 2, " /10"),
+            ("parfumo_sillage", "Projekcja", _NONE_RATING, 10.0, 2, " /10"),
+            ("parfumo_bottle", "Flakon", _NONE_RATING, 10.0, 2, " /10"),
+            ("parfumo_value", "Cena/Jakość", _NONE_RATING, 10.0, 2, " /10"),
             ("parfumo_masculine", "Masculine", _NONE_PCT, 100.0, 0, " %"),
             ("parfumo_modern", "Modern", _NONE_PCT, 100.0, 0, " %"),
         ):
@@ -230,6 +230,11 @@ class DetailPanelParfumoMixin:
             if pasted_url:
                 self._perfume.parfumo_url = pasted_url
                 self._render_header_and_links(self._perfume, update_name=False)
+            if "Parfumo" not in self._perfume.enrichment_sources:
+                self._perfume.enrichment_sources.append("Parfumo")
+            if self._perfume.enrichment_status in ("", "pending", "not_found", "partial", "error"):
+                self._perfume.enrichment_status = "done"
+                self._perfume.enrichment_error = ""
         finally:
             self._loading = False
 
@@ -250,7 +255,7 @@ class DetailPanelParfumoMixin:
         for k in found_keys:
             lbl, is_pct = labels_map[k]
             val = float(parsed[k])  # type: ignore[literal-required]
-            parts.append(f"{lbl} {round(val)}%" if is_pct else f"{lbl} {val:.1f}")
+            parts.append(f"{lbl} {round(val)}%" if is_pct else f"{lbl} {val:.2f}".rstrip("0").rstrip("."))
         if pasted_url:
             parts.append("Link URL")
         msg = f"✓ Wklejono z Parfumo ({len(parts)}): " + " · ".join(parts)

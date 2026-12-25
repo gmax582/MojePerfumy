@@ -44,14 +44,15 @@ class _WeatherFetchThread(QThread):
 
     weatherLoaded = Signal(object)
 
-    def __init__(self, city: str, parent: QWidget | None = None) -> None:
+    def __init__(self, city: str, *, force: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._city = city
+        self._force = force
 
     def run(self) -> None:
         from src.weather_service import fetch_weather_for_city  # noqa: PLC0415
 
-        self.weatherLoaded.emit(fetch_weather_for_city(self._city))
+        self.weatherLoaded.emit(fetch_weather_for_city(self._city, force=self._force))
 
 
 class SotdDialog(QDialog):
@@ -147,10 +148,19 @@ class SotdDialog(QDialog):
         with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
             self._db.set_setting(self._auto_weather_setting_key(), "1" if checked else "0")
 
+    def _sync_subtitle_top_k(self) -> None:
+        if hasattr(self, "_sub_lbl") and hasattr(self, "_top_k_combo"):
+            val = int(self._top_k_combo.currentData() or 3)
+            self._sub_lbl.setText(
+                f"Dobiera Top {val} zapachy z Twojej kolekcji na podstawie pory roku, pory dnia, rankingu Areny "
+                "oraz historii aplikacji z Dziennika."
+            )
+
     def _on_top_k_changed(self) -> None:
         val = int(self._top_k_combo.currentData() or 3)
         with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
             self._db.set_setting(self._top_k_setting_key(), str(val))
+        self._sync_subtitle_top_k()
         self._refresh_recommendations()
 
     def _on_capsule_pool_changed(self) -> None:
@@ -199,14 +209,14 @@ class SotdDialog(QDialog):
 
         hdr = QLabel("✨ Co dziś nałożyć?")
         hdr.setProperty("sectionTitle", True)
-        sub = QLabel(
+        self._sub_lbl = QLabel(
             "Dobiera Top 3 zapachy z Twojej kolekcji na podstawie pory roku, pory dnia, rankingu Areny "
             "oraz historii aplikacji z Dziennika."
         )
-        sub.setProperty("muted", True)
-        sub.setWordWrap(True)
+        self._sub_lbl.setProperty("muted", True)
+        self._sub_lbl.setWordWrap(True)
         root.addWidget(hdr)
-        root.addWidget(sub)
+        root.addWidget(self._sub_lbl)
 
         today_iso = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
         worn_today = [
@@ -278,6 +288,7 @@ class SotdDialog(QDialog):
             if k_idx >= 0:
                 self._top_k_combo.setCurrentIndex(k_idx)
         self._top_k_combo.currentIndexChanged.connect(self._on_top_k_changed)
+        self._sync_subtitle_top_k()
 
         self._capsule_combo = QComboBox()
         self._capsule_combo.setToolTip("Ogranicz propozycje dnia do zapisanej Kapsuły / Tacy Miesiąca lub wyjazdu")
@@ -293,6 +304,7 @@ class SotdDialog(QDialog):
         self._capsule_combo.currentIndexChanged.connect(self._on_capsule_pool_changed)
 
         btn_reroll = QPushButton("🎲 Losuj")
+        btn_reroll.setToolTip("Losuje kolejną pulę propozycji, pomijając już pokazane aż do przejrzenia całej listy")
         btn_reroll.clicked.connect(self._on_reroll_clicked)
 
         fl.addWidget(self._season_combo)
@@ -620,7 +632,10 @@ class SotdDialog(QDialog):
             self._btn_weather.setEnabled(True)
             self._btn_weather.setText("🌦 Pobierz pogodę")
         if weather is None:
-            self._weather_lbl.setText("Nie udało się pobrać pogody (brak sieci lub nieznane miasto).")
+            from src.weather_service import last_weather_error  # noqa: PLC0415
+
+            err = last_weather_error(self._weather_city_edit.text().strip())
+            self._weather_lbl.setText(err or "Nie udało się pobrać pogody (brak sieci lub nieznane miasto).")
             return
         self._current_weather = weather
         summary = weather.summary_text()  # type: ignore[attr-defined]
@@ -644,7 +659,7 @@ class SotdDialog(QDialog):
         self._btn_weather.setEnabled(False)
         self._btn_weather.setText("Pobieram...")
         self._weather_lbl.setText("Łączę z Open-Meteo...")
-        t = _WeatherFetchThread(city, self)
+        t = _WeatherFetchThread(city, force=True, parent=self)
         t.weatherLoaded.connect(self._apply_weather_result)
         self._weather_thread = t
         t.start()
@@ -658,7 +673,7 @@ class SotdDialog(QDialog):
             return
         with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
             self._db.set_setting(self._weather_city_key, city)
-        self._apply_weather_result(fetch_weather_for_city(city))
+        self._apply_weather_result(fetch_weather_for_city(city, force=True))
 
     def _on_wear_today(self, perfume_id: int, *, confirm_duplicate: bool = False) -> None:
         today_iso = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
@@ -694,22 +709,12 @@ class SotdDialog(QDialog):
         self.selected_reminder_minutes = int(self._remind_combo.currentData() or 0) if hasattr(self, "_remind_combo") else 0
         self.deducted_ml_info: str = ""
         if hasattr(self, "_chk_auto_deduct") and self._chk_auto_deduct.isChecked():
-            from src.models import parse_volume_ml  # noqa: PLC0415
+            from src.ledger_analytics import apply_spray_deduction  # noqa: PLC0415
 
-            p_cur = self._db.get_perfume(perfume_id)
-            if p_cur is not None:
-                vol_ml = parse_volume_ml(p_cur.volume)
-                if vol_ml and vol_ml > 0:
-                    sprays = int(self._sprays_spin.value()) if hasattr(self, "_sprays_spin") else self._sprays_per_wear_default()
-                    used_ml = sprays / 10.0
-                    cur_pct = 100.0 if p_cur.remaining_pct is None else float(p_cur.remaining_pct)
-                    cur_ml = (cur_pct / 100.0) * float(vol_ml)
-                    new_ml = max(0.0, cur_ml - used_ml)
-                    new_pct = max(0, min(100, round((new_ml / float(vol_ml)) * 100.0)))
-                    p_cur.remaining_pct = new_pct
-                    with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
-                        self._db.update_perfume(p_cur)
-                        self.deducted_ml_info = f"−{used_ml:.1f} ml → {new_pct}%"
+            sprays = int(self._sprays_spin.value()) if hasattr(self, "_sprays_spin") else self._sprays_per_wear_default()
+            with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+                _pct_changed, info_txt = apply_spray_deduction(self._db, perfume_id, sprays)
+                self.deducted_ml_info = info_txt
         self.accept()
 
     def _on_jump_to(self, perfume_id: int) -> None:

@@ -34,7 +34,7 @@ from src.name_cleaner import parse_perfume_list
 from src.ui.shop_dialogs import NEW_SHOP_SENTINEL
 from src.ui.shop_picker_widget import populate_shop_target_combo, validate_new_shop_name
 from src.ui.theme import DARK_PALETTE, ThemePalette
-from src.ui.widgets import set_plain_text_format, show_plain_message
+from src.ui.widgets import FlowLayout, set_plain_text_format, show_plain_message
 
 SAMPLE_BULK_TEXT = """Lattafa Asad (1ml)
 1. Dior Sauvage EDP 100ml
@@ -215,8 +215,10 @@ class BulkImportTab(QWidget):
         self._shop_picker_row.hide()
         ll.addWidget(self._shop_picker_row)
 
-        defaults_row = QHBoxLayout()
-        defaults_row.setSpacing(8)
+        defaults_host = QWidget()
+        defaults_host.setObjectName("BulkDefaultsHost")
+        defaults_host.setStyleSheet("#BulkDefaultsHost { background: transparent; }")
+        defaults_row = FlowLayout(defaults_host, margin=0, h_spacing=8, v_spacing=6)
         d_lbl = QLabel("Domyślnie (gdy brak w linii):")
         d_lbl.setProperty("muted", True)
         self._default_kind_combo = QComboBox()
@@ -241,7 +243,7 @@ class BulkImportTab(QWidget):
         for t_code in ("S", "A", "B", "C", "D"):
             self._default_tier_combo.addItem(f"Tier {t_code}", t_code)
         self._btn_overwrite_defaults = QPushButton("Zastosuj do zazn.")
-        self._btn_overwrite_defaults.setToolTip("Nadpisuje pojemność, formę i cenę we wszystkich zaznaczonych wierszach")
+        self._btn_overwrite_defaults.setToolTip("Nadpisuje pojemność, formę, cenę, tagi i Tier we wszystkich zaznaczonych wierszach")
         self._btn_overwrite_defaults.clicked.connect(self._apply_defaults_overwrite_checked)
         defaults_row.addWidget(d_lbl)
         defaults_row.addWidget(self._default_kind_combo)
@@ -250,8 +252,7 @@ class BulkImportTab(QWidget):
         defaults_row.addWidget(self._default_tags_edit)
         defaults_row.addWidget(self._default_tier_combo)
         defaults_row.addWidget(self._btn_overwrite_defaults)
-        defaults_row.addStretch()
-        ll.addLayout(defaults_row)
+        ll.addWidget(defaults_host)
 
         self._chk_skip_dups = QCheckBox("Pomiń perfumy, które już są na docelowej liście")
         self._chk_skip_dups.setChecked(True)
@@ -320,12 +321,20 @@ class BulkImportTab(QWidget):
         self._table.itemChanged.connect(self._on_table_item_changed)
         self._table.setItemDelegateForColumn(2, _ItemKindDelegate(self._table))
         self._row_override_checked: dict[int, bool] = {}
+        warn_row = QHBoxLayout()
+        warn_row.setSpacing(8)
         self._manual_edits_warn_lbl = set_plain_text_format(QLabel(""))
         self._manual_edits_warn_lbl.setProperty("tone", "warning")
         self._manual_edits_warn_lbl.setWordWrap(True)
         self._manual_edits_warn_lbl.hide()
+        self._btn_reparse_force = QPushButton("↺ Przeparsuj")
+        self._btn_reparse_force.setToolTip("Ponownie parsuje tekst z lewej strony (zastąpi ręczne poprawki w tabeli)")
+        self._btn_reparse_force.clicked.connect(self.refresh_preview)
+        self._btn_reparse_force.hide()
+        warn_row.addWidget(self._manual_edits_warn_lbl, 1)
+        warn_row.addWidget(self._btn_reparse_force)
         rl.addWidget(self._table, 1)
-        rl.addWidget(self._manual_edits_warn_lbl)
+        rl.addLayout(warn_row)
 
         bottom_bar = QHBoxLayout()
         bottom_bar.addStretch()
@@ -422,15 +431,19 @@ class BulkImportTab(QWidget):
             self._btn_restore_last.show()
         self._has_manual_edits = False
         self._manual_edits_warn_lbl.hide()
+        if hasattr(self, "_btn_reparse_force"):
+            self._btn_reparse_force.hide()
         self._input_edit.clear()
 
     def _on_preview_timer_timeout(self) -> None:
         if self._has_manual_edits and self._parsed_entries:
             self._manual_edits_warn_lbl.setText(
                 "⚠ Wprowadzono ręczne poprawki w tabeli — zmiana tekstu po lewej ich jeszcze nie nadpisała. "
-                "Aby ponownie sparsować cały tekst, wyczyść listę lub kliknij „Przywróć ostatnią listę”."
+                "Kliknij „↺ Przeparsuj”, aby ponownie sparsować cały tekst."
             )
             self._manual_edits_warn_lbl.show()
+            if hasattr(self, "_btn_reparse_force"):
+                self._btn_reparse_force.show()
             return
         self.refresh_preview()
 
@@ -448,6 +461,8 @@ class BulkImportTab(QWidget):
         self._cleared_fields = set()
         self._has_manual_edits = False
         self._manual_edits_warn_lbl.hide()
+        if hasattr(self, "_btn_reparse_force"):
+            self._btn_reparse_force.hide()
         def_kind = str(self._default_kind_combo.currentData() or "").strip()
         def_vol = self._default_vol_edit.text().strip()
         def_price = self._default_price_edit.text().strip()
@@ -726,7 +741,9 @@ class BulkImportTab(QWidget):
         def_kind = str(self._default_kind_combo.currentData() or "").strip()
         def_vol = self._default_vol_edit.text().strip()
         def_price = self._default_price_edit.text().strip()
-        if not (def_kind or def_vol or def_price):
+        def_tags = self.default_batch_tags()
+        def_tier = self.default_batch_tier()
+        if not (def_kind or def_vol or def_price or def_tags or def_tier):
             return
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
@@ -758,6 +775,14 @@ class BulkImportTab(QWidget):
         finally:
             self._table.setUpdatesEnabled(True)
             self._updating_table = False
+        if def_tags or def_tier:
+            parts: list[str] = []
+            if def_tags:
+                parts.append(f"tagi: {', '.join(def_tags)}")
+            if def_tier:
+                parts.append(f"Tier {def_tier}")
+            base_lbl = self._summary_lbl.text().split(" · domyślne przy imporcie:")[0]
+            self._summary_lbl.setText(f"{base_lbl} · domyślne przy imporcie: {', '.join(parts)}")
 
     def restore_last_imported_text(self) -> None:
         if self._last_imported_text:
