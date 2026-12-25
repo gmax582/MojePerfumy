@@ -7,7 +7,7 @@
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/UI-PySide6%20(Qt%206)-41CD52?logo=qt&logoColor=white)
 ![SQLite](https://img.shields.io/badge/Baza-SQLite%20(offline--first)-003B57?logo=sqlite&logoColor=white)
-![Tests](https://img.shields.io/badge/Testy-380%2B%20pytest-F59E0B)
+![Tests](https://img.shields.io/badge/Testy-508%20pytest-F59E0B)
 ![Userscripts](https://img.shields.io/badge/Tampermonkey-Parfumo%20%2B%20Fragrantica-10B981)
 ![Platform](https://img.shields.io/badge/Platforma-Windows%20%7C%20Linux%20%7C%20macOS-6366F1)
 
@@ -74,6 +74,7 @@
 11. [FAQ i rozwiązywanie problemów](#11-faq-i-rozwiązywanie-problemów)
 12. [Architektura projektu, dane SQLite i rozwój](#12-architektura-projektu-dane-sqlite-i-rozwój)
 13. [Prywatność i bezpieczeństwo](#13-prywatność-i-bezpieczeństwo)
+14. [Historia ostatnich ulepszeń UX i QoL (v21–audyt UX)](#14-historia-ostatnich-ulepszeń-ux-i-qol-v21audyt-ux)
 
 ---
 
@@ -85,7 +86,7 @@
 - **Dwa niezależne sposoby układania rankingu:** klasyczny ręczny ranking *drag & drop* (przeciąganie kart jak klocków) **oraz** niezależny matematyczny ranking **Bradley-Terry (MAP)** w **Arenie Testów**, którego punkty pojawiają się jako kompaktowa pigułka `⚔ 1869` na kafelkach przetestowanych perfum w Kolekcji.
 - **Sprytne zakupy bez dubli i przepłacania:** czyszczenie wklejanych ofert sklepowych, filtr usuwający to, co już masz (z ochroną flankerów typu *Elixir / Intense / Qahwa*), detektor podobieństw do posiadanych flakonów, porównywarka *„Gdzie najtaniej?”*, koszyk budżetowy, optymalizator podziału paczek oraz Strażnik Cen z historią i wykrywaniem historycznych minimów (**ATL**).
 - **Pełny cykl życia flakonu:** od pomysłu na Liście Życzeń i odlewki testowej, przez zakup w Księdze Transakcji, śledzenie maceracji/PAO, codzienne logowanie z pogodą Open-Meteo i obliczanie **Cost-Per-Wear**, po sprzedaż dekantów w **Kreatorze Straganu** i wydruk etykiet **A4 PDF**.
-- **W pełni wieloprofilowa:** osobne kolekcje, motywy (*Dark Obsidian Gold* / *Light Ivory Atelier*), sklepy, sesje Areny i ustawienia dla każdego domownika, opcjonalnie chronione PIN-em (PBKDF2-HMAC-SHA256 z blokadą czasową prób).
+- **W pełni wieloprofilowa:** osobne kolekcje, motywy (*Dark Obsidian Gold* / *Light Ivory Atelier*), sklepy, sesje Areny i ustawienia per profil (w tym separator CSV, domyślna wysyłka Straganu i progi PAO), opcjonalnie chronione PIN-em (PBKDF2-HMAC-SHA256 z blokadą czasową prób).
 - **Ominięcie barier antybotowych legalną drogą:** gdy Fragrantica lub Parfumo blokują bezpośrednie żądania HTTP z aplikacji desktopowej, dołączone dwa skrypty **Tampermonkey** i lokalny mostek `127.0.0.1:47621` z jednorazowym tokenem przesyłają dane prosto z Twojej zwykłej karty w przeglądarce.
 
 ---
@@ -227,10 +228,10 @@ Główny widok pracy z posiadanymi flakonami, odlewkami i próbkami.
 - **Smart Chips i własne zapisane widoki:**
   - 5 wbudowanych chipów 1-klik: **`📉 Kończące się ≤20%`**, **`🧪 Odlewki/próbki`**, **`⭐ Bez oceny`**, **`⚔️ Nieprzetestowane`**, **`🕰️ Nienoszone >30d`** (ponowne kliknięcie czyści filtry).
   - **`💾 Zapisz widok`** zapamiętuje aktywny zestaw filtrów i ewentualne sortowanie widoku (nazwa do `28` znaków, maks. **`16` zapisanych widoków** na profil). PPM na chipie **`🔖 <nazwa>`** pozwala zmienić nazwę, nadpisać lub usunąć widok.
-- **12 opcji sortowania (`Sortuj ranking...`):**
-  1. *Inteligentnie (Fragr. + Parfumo + trwałość)*, 2. *Wg mojej oceny (malejąco)*, 3. *Wg Tieru (S→D)*, 4. *Wg oceny Fragrantica*, 5. *Wg oceny Parfumo*, 6. *Wg trwałości (Parfumo / Fragr.)*, 7. *Wg ceny za 100 ml (rosnąco)*, 8. *Wg ceny za 100 ml (malejąco)*, 9. *Wg poziomu płynu (najmniej)*, 10. *Wg poziomu płynu (najwięcej)*, 11. *Wg rankingu Areny Testów*, 12. *Alfabetycznie A→Z*.
+- **20 opcji sortowania (`Sortuj ranking...`):**
+  *Inteligentnie (Fragr. + Parfumo + trwałość)*, *Wg mojej oceny (malejąco / rosnąco)*, *Wg Tieru (S→D)*, *Wg oceny Fragrantica*, *Wg liczby głosów Fragrantica*, *Wg oceny Parfumo*, *Wg relacji jakość/cena (Parfumo)*, *Wg trwałości (Parfumo / Fragr.)*, *Wg projekcji (sillage)*, *Wg ceny całkowitej (rosnąco / malejąco)*, *Wg ceny za 100 ml (rosnąco / malejąco)*, *Wg poziomu płynu (najmniej / najwięcej)*, *Wg roku premiery (najnowsze)*, *Wg daty dodania (najnowsze)*, *Wg rankingu Areny Testów*, *Alfabetycznie A→Z* *(na Liście Życzeń i w Sklepach dodatkowo `Wg dopasowania do gustu (Kolekcja)` zamiast poziomu płynu)*.
 - **Zachowanie *Drag & Drop* i Undo:**
-  - **Bez aktywnych filtrów:** przeciągasz pojedynczą kartę (przy ≥ 2 zaznaczonych przeciąganie jest zablokowane), działają **`↑` (`Alt+↑`)**, **`↓` (`Alt+↓`)**, **`#1`**, a sortowanie trwale zapisuje kolejność w bazie po potwierdzeniu (z przyciskiem **`↩ Cofnij sortowanie`**).
+  - **Bez aktywnych filtrów:** przeciągasz pojedynczą kartę (przy ≥ 2 zaznaczonych przeciąganie jest zablokowane), działają **`↑` (`Alt+↑`)**, **`↓` (`Alt+↓`)**, **`#1`** (przesuwają cały zaznaczony blok z zachowaniem kolejności i zaznaczenia), a sortowanie trwale zapisuje kolejność w bazie po potwierdzeniu (z przyciskiem **`↩ Cofnij sortowanie`**).
   - **Z aktywnymi filtrami:** *drag & drop* oraz `↑`/`↓`/`#1` są wyłączone, opcja *Wg rankingu Areny Testów* jest nieaktywna, numery na kartach pokazują oryginalną pozycję w rankingu (`rank_position + 1`), a sortowanie działa wyłącznie tymczasowo w bieżącym widoku.
   - **`Ctrl+Z`** cofa do **`15` ostatnich operacji** (`MAX_UNDO_STACK = 15`), ale podczas pisania w polu tekstowym lub spinboxie grzecznie oddaje obsługę edytorowi tekstu.
 
@@ -243,10 +244,11 @@ Prawa część zakładki Kolekcji, Listy Życzeń i Sklepów z **autozapisem po 
 - **Nagłówek i akcje:** okładka `98×130 px` z menu **`🖼 Okładka ▾`** (*Wklej ze schowka*, *Wybierz plik `.png/.jpg/.jpeg/.webp/.bmp`*, *Usuń zdjęcie*), edytowalny tytuł, klikalny badge **`#N`** (ustawienie dokładnej pozycji), przyciski linków (**`Fragrantica.pl ↗`**, **`Fragrantica.com ↗`**, **`Parfumo ↗`**, **`Scento ↗`**, **`PerfumeHub ↗`**) oraz akcje: **`🔄 Odśwież z sieci` (`F5`)**, **`🔗 Linki / Szukaj`**, **`🧴 Start`**, **`⚔️ Arena`**, **`🧪 Layering`**, przenoszenie/kopiowanie między listami i **`🗑 Usuń`**.
 - **Nawigacja `Skocz do:`** — szybkie przewinięcie do sekcji: *Ocena i notatki*, *Dziennik*, *Ceny*, *Akordy i nuty*, *Parametry*.
 - **Moje notatki i ocena:** `Ocena` (`0.0–10.0`, krok `0.5`), `Tier` (`—`, `S–D`), `Pojemność` (+ presety `1ml`–`200ml`), `Forma`, `Cena`, `Pozostało` (tylko Kolekcja: `0–100%`, krok `5%`, przyciski **`−5%`**, **`+5%`**, **`100%`**), **9 szybkich tagów** (*Na co dzień*, *Wieczór*, *Randka*, *Biuro*, *Zima*, *Lato*, *Signature*, *Komplementy*, *Do dokupienia*), pole własnych tagów (wiele po przecinku, autouzupełnianie) oraz wieloliniowy opis stały / werdykt.
+- **Panel szczegółów z `Ctrl+Z`:** wyczyszczenie oceny, zmiana Tieru, przyciski poziomu płynu (`0%` / `100%` / `—`), nadpisanie wariantem PerfumeHub oraz czyszczenie danych Parfumo (razem z URL-em i statusem źródeł) tworzą pełny snapshot cofania; przełączenie zakładki zawsze wymusza wcześniejszy zapis zmian (`flush`), a szybkie przeskakiwanie strzałkami nie pokazuje wpisów poprzedniego perfuma na osi czasu.
 - **Dziennik testów i oś czasu projekcji (`↗ Otwórz w oknie`):**
   - **`🧴 Start aplikacji`** + 6 szybkich presetów miejsc/psików (*Nadgarstek 1/2 psik.*, *Szyja 2 psik.*, *Szyja + nadgarstki 4 psik.*, *Łokieć 1 psik.*, *Blotter 1 psik.*).
   - Fazy: *Otwarcie*, *Serce*, *Baza / Drydown*, *Projekcja*, *Zanik / Koniec* (puste pole automatycznie zapisuje *„Zapach wygasł / niewyczuwalny”*), *Notatka*.
-  - Własna data/godzina (`Teraz`), **przypomnienia projekcji (`⏰ ▾`)**: `30 min`, `1h`, `2h`, `4h`, anulowanie.
+  - Własna data/godzina (`Teraz`), przepinanie wpisu na inny perfum z zachowaniem rekordu pogody, skróty **`Delete`**, **`F2`**, **`Ctrl+E`**, **`Ctrl+Z`**, **przypomnienia projekcji (`⏰ ▾`)**: `30 min`, `1h`, `2h`, `4h`, anulowanie.
   - 3 przyciski 1-klik: **`🌬️ Mocna projekcja`**, **`🫧 Bliskoskórny`**, **`⏳ Wygasł`**; zapis przez `Ctrl+Enter`; filtry (faza, `⚔️ Tylko z Areny`, szukanie z `-wyklucz`), cofanie usuniętego wpisu wraz z pogodą oraz **`📋 Kopiuj dziennik`**. Widok pokazuje ostatnie `40` wpisów (`20` w kompaktowym oknie) + *Pokaż wszystkie wpisy*.
 - **Ceny PerfumeHub (`zł / 100 ml`) i podobieństwa:** pole URL, **`🔄 Pobierz cenę`**, **`📈 Historia (N)`**, do `6` klikalnych wariantów pojemnościowych, porównywarka **„Gdzie najtaniej w Twoich sklepach?”** (do `5` przycisków sklepów) oraz karta **`🔍 Podobne zapachy już w Twojej Kolekcji`** (dla Listy Życzeń i Sklepów, próg **≥ 58%**, maks. 3 trafienia → klik porównuje 1-na-1).
 - **Sekcja rozwijana `▸ DANE Z PARFUMO (WPISZ RĘCZNIE)`:** przyciski `↗ Parfumo` i **`📋 Wklej z Parfumo` (`Ctrl+Shift+V`)** oraz 7 edytowalnych pól (*Zapach*, *Trwałość*, *Projekcja*, *Flakon*, *Cena/Jakość* `/10`, *Masculine %*, *Modern %* — gdzie `0%` jest poprawnie rozróżniane od braku danych).
@@ -260,15 +262,18 @@ Prawa część zakładki Kolekcji, Listy Życzeń i Sklepów z **autozapisem po 
 Pojawia się automatycznie po zaznaczeniu **co najmniej 2 pozycji** (`Ctrl+klik` lub `Shift+klik`) na liście Kolekcji, Listy Życzeń lub Sklepów:
 
 - **`Tier ▾`** (nadaj `S–D` lub wyczyść),
-- **`Forma / Poj. ▾`** (forma, szybka pojemność `1ml–200ml` lub własna; **w Kolekcji także `💧 Poziom flakonu`**: `100% / 75% / 50% / 25% / 10% / 0% / Własny % / Wyczyść`),
-- **`Tagi ▾`** (hurtowe dodawanie lub usuwanie tagu),
-- **`🔄 Odśwież`** (wsadowe pobieranie z sieci),
+- **`Ocena ▾`** (hurtowa zmiana/wyczyszczenie oceny własnej z pełnym `Ctrl+Z`),
+- **`Forma / Poj. ▾`** (forma, szybka pojemność `1ml–200ml`, własna pojemność/cena z walidacją; **w Kolekcji także `💧 Poziom flakonu`**: `100% / 75% / 50% / 25% / 10% / 0% / Własny % / Wyczyść`),
+- **`Tagi ▾`** (hurtowe dodawanie lub usuwanie wielu tagów po przecinku jako **1 wpis Undo**),
+- **`📋 Kopiuj ▾`** (*Czyste nazwy*, *Nazwy z pojemnością i ceną*, *Lista z linkami Fragrantica*),
+- **`🧳 Do Kapsuły`** (Kolekcja) oraz **`🔔 Alerty cen.`** (Lista Życzeń / Kolekcja),
+- **`🔄 Odśwież ▾`** (wszystkie źródła lub pojedyncze: *Fragrantica*, *Parfumo*, *PerfumeHub*),
 - **`⚖️ Porównaj`** (aktywne dla `2–4` pozycji),
 - **`⚔️ Na Arenę`** (w Kolekcji i na Liście Życzeń, dla `2–4` pozycji),
 - **`🛒 Do Koszyka`** (w Sklepie i na Liście Życzeń),
 - **Przenoszenie i kopiowanie** między Kolekcją, Listą Życzeń i Sklepami (oraz **`🏪 Przenieś ▾`** między sklepami),
 - **`📤 Inny profil ▾`** (przy ≥ 2 profilach: wysłanie specyfikacji do Kolekcji, Życzeń lub Sklepu innego domownika),
-- **`🗑 Usuń`** (`Delete`) oraz **`✕`** (zwiń zaznaczenie).
+- **`🗑 Usuń`** (`Delete`, działa również przy fokusie wewnątrz paska) oraz **`✕`** (zwiń zaznaczenie).
 
 ---
 
@@ -293,7 +298,7 @@ Niezależne laboratorium porównań, w którym budujesz obiektywny ranking bez u
 - **`🙈 Ślepy test`:** chowa nazwy, zdjęcia, metadane, powody doboru i historyczne notatki kart — zostają wyłącznie etykiety `[A]–[D]` i strefy. Wskazówka: przed testem kliknij **`🔀 Losuj A–D`**, aby losowo wymieszać przypisanie do nadgarstków. Po zatwierdzeniu wyniku wyskakuje okno ujawnienia ze zmianą punktów.
 - **Testy w toku (`⏳ Testy w toku (N)`):** kliknij **`⏳ Zapisz test w toku`** (opcjonalnie z **`🧴 Zapisz godzinę aplikacji`**) i ustaw **`⏰ Przypomnij ▾`** (`30m / 1h / 2h / 4h`). Licznik aktywnych sesji świeci w menu bocznym (`⚔️ Arena Testów (N)`).
 - **Remisy i szybkie ocenianie:** `Zezwalaj na remisy (np. dwa 2. miejsca)` (gdy wyłączone, wybranie zajętego miejsca automatycznie zamienia sloty) oraz **`⚡ Tylko 1. miejsce (reszta remis 2.)`**. Checkbox **`📝 Dopisz notatki z kart do Dziennika`** automatycznie kopiuje obserwacje slotów do Dziennika każdego zapachu.
-- **Narzędzia rundy:** **`📅 Plan serii rund`** (generuje `1–20` rund bez powtarzania par, domyślnie `5`, może zapisać zaznaczone jako testy w toku), **`⚖️ Porównaj`**, na każdym slocie **`🕒 Notatki`**, **`📌` (przypnij)**, **`🎲` (przelosuj slot)**, **`🔍` (wybierz ręcznie)**, **`👁` (skocz)**, **`🚫` (wyklucz z losowań Areny)**.
+- **Narzędzia rundy i szybka korekta:** **`⇄` oraz Drag & Drop kart** (bezpośrednia zamiana dowolnych dwóch slotów A–D z przeniesieniem perfum, notatek, miejsc i przypięć — także w Ślepym Teście, przy zachowaniu fizycznych etykiet stref), **cofanie na toascie (`↩ Cofnij`)** dla zamiany slotów, rerollu, ręcznej podmiany, usunięcia slotu, przelosowania i wyczyszczenia miejsc, toast **`"↩ Popraw wynik"`** po zatwierdzeniu rundy, **`📅 Plan serii rund`** (generuje `1–20` rund bez powtarzania par, domyślnie `5`, może zapisać zaznaczone jako testy w toku), **`⚖️ Porównaj`**, na każdym slocie **`🕒 Notatki`**, **`📌` (przypnij)**, **`🎲` (przelosuj slot)**, **`🔍` (wybierz ręcznie)**, **`👁` (skocz)**, **`🚫` (wyklucz z losowań Areny)**.
 
 #### Jak działa matematyka (Bradley-Terry MAP)
 
@@ -325,7 +330,7 @@ Idealne do szybkiego wrzucenia listy 10–200 zapachów z notatnika, Excela, for
 - **Co wyciąga jako metadane przed czyszczeniem:** linki wszystkich 5 portali (*Fragrantica PL/COM, Parfumo, PerfumeHub, Scento*), **pojemność** (`ml`, `fl. oz.`, `50/100ml`, `ok.`), **formę** (*Odlewka*, *Próbka*, *Tester*, *Miniatura*, *Zestaw*, *Flakon*), **koncentrację** (*Extrait*, *Elixir*, *Parfum*, *EDP*, *EDT*, *EDC*) oraz **cenę** (`zł`, `PLN`, `EUR`, `USD`, `GBP` — stawki za 1 ml typu `1.70 zł/ml` są ignorowane jako szum).
 - **Co usuwa, a co chroni:** usuwa emoji, numerację (`1.`, `01 -`, `#12`, `•`), nawiasy pomocnicze (poza stężeniem np. `(EDP)`), frazy sklepowe (*woda perfumowana*, *bez korka*, *BNIB*, *no box*, *w folii*, *ubytek*, *SKU:...*, *batch:...*), **ale chroni** liczby w nazwach (*Baccarat Rouge 540*, *Santal 33*, *212*, *Molecule 02*, *No. 5*, *4711*, *007*) i słowa typu *Original* (*Creed Original Vetiver*). Wiersze pisane CAPS LOCKIEM poprawia inteligentnie (*Title Case* z zachowaniem `YSL`, `JPG`, `MFK`, `PDM`, `EDP`, `D&G`, liczb rzymskich oraz `de`/`la`/`pour`).
 - **Ochrona przed błędnymi duplikatami (`smart`):** normalizuje diakrytyki i ligatury (`ł→l`, `œ→oe`, `ß→ss`), rozwija aliasy (`BR540`, `CDNIM`, `ADG`, `SWY`, `Christian Dior→Dior`, `Paco Rabanne→Rabanne`), toleruje literówki (`SequenceMatcher ≥ 0.80`), **ale blokuje fałszywe duplikaty** przy różnych koncentracjach, liczbach/rocznikach i tokenach flankerów (*Elixir*, *Bourbon*, *Zanzibar*, *Qahwa*, *Intense*, *Noir*, *Sport*, *Homme/Femme*…).
-- **Podgląd i edycja:** 6-kolumnowa tabela (*Oczyszczona nazwa*, *Pojemność*, *Forma*, *Status*, *Surowy wpis*, *Cena*) z ostrzeżeniem, że ręczne edycje chronią tabelę przed nadpisaniem; opcje domyślne (*Forma/Poj./Cena* → *Zastosuj do zazn.*), przycisk **`↩ Przywróć ostatnią listę`**, wybór celu (*Kolekcja* / *Lista Życzeń* / *Sklep* — istniejący lub nowy do `48` znaków) oraz automatyczne pobieranie danych w tle.
+- **Podgląd i edycja:** 7-kolumnowa tabela (*Oczyszczona nazwa*, *Pojemność*, *Forma*, *Status*, *Surowy wpis*, *Cena*, *zł/100ml* — kolumna `zł/100ml` tylko do odczytu i sortowalna numerycznie) z obsługą klawisza **`Delete`** oraz ostrzeżeniem, że ręczne edycje chronią tabelę przed nadpisaniem; akcje zbiorcze i import działają wyłącznie na widocznych wierszach filtra (z jawnymi licznikami na przyciskach); opcje domyślne (*Forma/Poj./Cena/Tagi/Tier* → *Zastosuj do zazn.*), przycisk **`↩ Przywróć ostatnią listę`**, wybór celu (*Kolekcja* / *Lista Życzeń* / *Sklep* — istniejący lub nowy do `48` znaków; w Sklepie działa również tryb `merge_empty` z Undo) oraz automatyczne pobieranie danych w tle.
 
 ---
 
@@ -337,7 +342,7 @@ Dwie podzakładki (`src/ui/wishlist_tab.py`):
    - **`smart`** *(Zalecany)* — wykrywa literówki, chroni flankery i koncentracje.
    - **`strict`** — wyłącznie dokładne nazwy po oczyszczeniu.
    - **`aggressive`** — usuwa również zbliżone warianty/koncentracje (`≥ 0.65`).
-   - Opcjonalnie usuwa też pozycje z Listy Życzeń i duplikaty wewnątrz samej listy (np. `2ml` i `100ml`). Czystą listę możesz przefiltrować, edytować, skopiować, wyeksportować (`.txt/.json/.csv`), wysłać do **Sklepu** albo na **Listę Życzeń**; usunięte duplikaty pokazują przyczynę i `%` pewności oraz pozwalają na **`↩ Przywróć zaznaczone`**.
+   - Opcjonalnie usuwa też pozycje z Listy Życzeń i duplikaty wewnątrz samej listy (np. `2ml` i `100ml`). Obsługuje wczytanie plików `cp1250` (do `2 MB`), dropdown `ITEM_KINDS` w kolumnie *Forma*, dopasowanie *„W sklepach”* przez `PerfumeMatchIndex`, akcje wyłącznie na widocznych wierszach filtra (z licznikami na przyciskach), stos Undo (`Ctrl+Z`) i potwierdzenie przed nadpisaniem ręcznych edycji, oznaczanie wysłanych wierszy ikoną `✓` (blokada duplikatów) oraz eksport `.txt/.csv` i pełny `.json` (`full`). Usunięte duplikaty pokazują przyczynę i `%` pewności oraz pozwalają na **`↩ Przywróć zaznaczone`**.
 2. **`⭐ Moja Lista Życzeń (N)`** — pełny odpowiednik Kolekcji (szybkie dodawanie z kontrolą duplikatów, Drag & Drop priorytetów, `BatchActionBar`, `PerfumeDetailPanel`, filtry, Smart Chips: `💰 Z ceną / 100 ml`, `🧪 Odlewki/próbki`, `⭐ Bez oceny`, `🔍 Brak linku`, do `16` zapisanych widoków) plus skrót do **`🛒 Koszyk`**.
 
 ---
@@ -397,7 +402,7 @@ Globalny rejestr wszystkich aplikacji i obserwacji (`src/ui/wear_log_tab.py`, `s
 - **Passa dni:** zliczana od dzisiaj (lub wczoraj, jeśli dziś jeszcze nic nie zalogowano) i wyświetlana przy `≥ 2` dniach z rzędu (`🔥 Passa: N dzień/dni`), obok *Top 3* najczęściej noszonych zapachów.
 - **Filtry:** zakres (*Ostatnie 7 / 30 / 90 dni*, *Ten miesiąc*, *Ten rok*, *Własny od–do*, *Wszystkie*), typ/faza (*Projekcja i zanik*, *Tylko z Areny Testów*, *Z zapisaną pogodą*, oraz każda z 7 faz osobno), wyszukiwarka z `-wyklucz`.
 - **Pogoda przy wpisach:** automatycznie dopisuje znacznik `[🌧/🌡 <temp>°C <wilg>% <warunki> <miasto>]` na początku obserwacji, jeśli wpis zalogowano przez SOTD z pobraną pogodą Open-Meteo.
-- **Szybkie logowanie, edycja i undo:** **`＋ Zaloguj aplikację`** (z przyciskiem `↺ Ostatnio noszony` i opcjonalnym włączeniem Listy Życzeń/Sklepów), **`✎ Edytuj` (`F2` / `Ctrl+E`)**, **`🗑 Usuń` (`Delete`, wielokrotny wybór)** oraz **`↩ Cofnij` (`Ctrl+Z`)** — przywraca usunięte wpisy **wraz z rekordami pogody**.
+- **Szybkie logowanie, edycja i undo:** **`＋ Zaloguj aplikację`** (z przyciskiem `↺ Ostatnio noszony`, `Teraz`, presetami miejsca aplikacji, kontrolą duplikatu dla `"start"` i opcjonalnym włączeniem Listy Życzeń/Sklepów), **`✎ Edytuj` (`F2` / `Ctrl+E`)** z możliwością przepięcia wpisu na inny perfum z zachowaniem pogody, **`🗑 Usuń` (`Delete`, wielokrotny wybór)** oraz **`↩ Cofnij` (`Ctrl+Z`)** — przywraca usunięte wpisy **wraz z rekordami pogody**.
 - **Eksport:** **`📋 Kopiuj (Markdown)`** oraz **`💾 Eksportuj...`** do **`.md`** albo **`.csv`** (`utf-8-sig`, separator `;`). *(Brak eksportu do `.json` bezpośrednio z tej podzakładki).*
 
 ---
@@ -459,7 +464,7 @@ Jeśli serwisy blokują bezpośrednie zapytania z Pythona, dwa dołączone skryp
 | Skrypt | Wersja | Obsługiwane domeny | Skrót w przeglądarce | TTL sesji |
 | :--- | :---: | :--- | :---: | :---: |
 | [`scripts/moje_perfumy_parfumo.user.js`](scripts/moje_perfumy_parfumo.user.js) | `2.2.0` | `parfumo.com`, `.net`, `.de` (`/Perfumes/*`, `/Parfums/*`, `/s_perfumes_x.php*`) | **`Alt+M`** | `10 min` *(redirect: `25 s`)* |
-| [`scripts/moje_perfumy_fragrantica.user.js`](scripts/moje_perfumy_fragrantica.user.js) | `1.0.1` | `fragrantica.pl` (`/perfumy/*`, `/szukaj/*`), `fragrantica.com` (`/perfume/*`) | *(brak — przycisk)* | `15 min` *(redirect: `25 s`)* |
+| [`scripts/moje_perfumy_fragrantica.user.js`](scripts/moje_perfumy_fragrantica.user.js) | `1.0.1` | `fragrantica.pl` (`/perfumy/*`, `/szukaj/*`), `fragrantica.com` (`/perfume/*`) | **`Alt+M`** | `15 min` *(redirect: `25 s`)* |
 
 **Instalacja krok po kroku:**
 1. Zainstaluj rozszerzenie **Tampermonkey** w Chrome / Edge / Firefox / Brave.
@@ -485,9 +490,9 @@ Wszystkie poniższe narzędzia uruchomisz z górnego paska (`Co dziś nałożyć
 Dobieracz **Top 3 / Top 5 / Top 10** zapachów na dziś (`src/ui/sotd_dialog.py`, `src/sotd_recommender.py`, `src/weather_service.py`):
 
 - **Filtry:** pora roku (domyślnie auto wg miesiąca), pora dnia (`Dzień` dla `6:00–16:59`, inaczej `Noc / Wieczór`), pole okazji/tagu/akordu/nuty (+ klikalne chipy **Top 6** tagów), **`Tylko pełne flakony`** (wyklucza próbki/odlewki/miniatury i `≤ 10 ml`), **`Pomiń z ost. X dni`** (`0–60`, domyślnie `5`), przycisk **`🎲 Losuj`** (omija już pokazane, aż przejrzy całą pulę).
-- **Pogoda Open-Meteo (bez klucza API, `30-min` cache, pobierana wyłącznie ręcznie):** wpisz miasto (zapamiętywane per profil) i kliknij **`🌦 Pobierz pogodę`**. Pobiera `temperature_2m`, `relative_humidity_2m`, `precipitation`, `wind_speed_10m` i `weather_code`. Przelicza temperaturę odczuwalną (`temp − 2°C` przy wietrze `≥ 25 km/h`) i automatycznie ustawia sezon (`≤ 7°C` Zima, `7–15°C` Jesień, `15–22°C` Wiosna, `≥ 22°C` Lato), wyświetla wskazówki (np. *deszcz / wysoka wilgotność / silny wiatr*), a przy deszczu `≥ 0.5 mm` lub wilgotności `≥ 75%` premiuje projekcję `≤ 6.5` (`+4 pkt`) i lekko karze mocarzy `≥ 8.5` (`−3.5 pkt`).
+- **Pogoda Open-Meteo (bez klucza API, `30-min` cache; auto-pobranie respektuje cache):** wpisz miasto (zapamiętywane per profil) i kliknij **`🌦 Pobierz pogodę`** (albo **`✕ Wyczyść pogodę`**). Pobiera `temperature_2m`, `relative_humidity_2m`, `precipitation`, `wind_speed_10m` i `weather_code`. Przelicza temperaturę odczuwalną (`temp − 2°C` przy wietrze `≥ 25 km/h`) i automatycznie ustawia sezon (`≤ 7°C` Zima, `7–15°C` Jesień, `15–22°C` Wiosna, `≥ 22°C` Lato — bez nadpisywania ręcznie wybranej pory roku), wyświetla wskazówki (np. *deszcz / wysoka wilgotność / silny wiatr*), a przy deszczu **`≥ 0.2 mm`** (lub `condition` `deszcz`/`burza`) albo wilgotności **`≥ 75%`** premiuje projekcję `≤ 6.5` (`+4 pkt`) i lekko karze mocarzy `≥ 8.5` (`−3.5 pkt`).
 - **Punktacja (`recommend_sotd`):** baza `50` + sezon (`+0..32`, `≥ 55%` wyświetla powód) + pora dnia (`+0..20`) + trafienie w tag (`+28`) / akord (`+18`) / nutę (`+14`, a gdy pole niepuste — filtruje wyłącznie dopasowane) + jakość (priorytet Arena BT `−15..+28`, potem ocena własna, potem Fragrantica) + bonus za Tier (`S:+18, A:+12, B:+6, C:+1, D:−4`) + rotacja (kara za ostatnie `X` dni, bonus `+do 14` dla nienoszonych `≥ 14` dni) + mały losowy szum `0..4.5`.
-- **Akcje:** **`🧴 Zakładam dziś!`** (pyta przy duplikacie z dzisiaj, zapisuje wpis `start` z opcjonalną notatką i snapshotem pogody!), **`👁 Pokaż`**, **`🧪` (Layering)**, **`✕ Nie dziś`** (dzienna lista odrzuceń per profil z **`↩ Cofnij odrzucenie`** i **`↺ Resetuj pominięte`**).
+- **Akcje i ergonomia:** przypinanie kart **`📌`** (nie znikają przy losowaniu), **`← Poprzednie`** (historia losowań), skróty **`R`** (losuj), **`1–3`** (wybór karty) i **`Ctrl+Z`**, **`🧴 Zakładam dziś!`** (pyta przy duplikacie z dzisiaj, zapisuje wpis `start` z opcjonalną notatką i snapshotem pogody, a po zamknięciu okna daje toast **`"↩ Cofnij"`** przywracający notatkę i ewentualnie odjęty `%` / akumulator `worn_ml_acc`), **`👁 Pokaż`**, **`🧪` (Layering)**, **`✕ Nie dziś`** (dzienna lista odrzuceń per profil z **`↩ Cofnij odrzucenie`** i **`↺ Resetuj pominięte`**).
 
 ### 7.2 Turniej pucharowy 4/8/16/32
 
@@ -507,8 +512,7 @@ Okno **`⚖️ Porównaj`** (`src/ui/compare_perfumes_dialog.py`) uruchamiane z 
 
 - Porównuje **`2` do `4` zapachów** obok siebie (gdy > 4, przycina z ostrzeżeniem; przycisk **`✕ Usuń z porównania`** redukuje do min. 2).
 - U góry podsumowuje **`✦ Wspólne akordy`** i **`✦ Wspólne nuty`** (do 12).
-- **15 wierszy** (*Perfum*, *Arena Testów*, *Oceny / Tier*, *Cena*, *Trwałość*, *Projekcja*, *Pory roku*, *Główne akordy*, *Nuty głowy/serca/bazy*, *Perfumiarz*, *Rodzina*, *Płeć*, *Tagi* + ew. *Nuty ogólne*). Pory roku pokazuje od **`≥ 45%`**, porę dnia od **`≥ 55%`**.
-- Podświetla zwycięzców (`🏆` na zielono) w Arenie, najniższej cenie `zł/100ml`, trwałości, projekcji i ocenach (obsługuje remisy).
+- **Wiersze i zwycięzcy:** rozdzielono wiersze **`👤 Moja ocena / Tier`** oraz **`🌐 Ocena społeczności`** (dzięki czemu ocena z portalu nie wygrywa z Twoją własną oceną), ceny mają adnotację źródła (`własna` / `szac. PH`) i zwycięstwo cenowe jest przyznawane tylko dla porównywalnego źródła. Pory roku pokazuje od **`≥ 45%`**, porę dnia od **`≥ 55%`**; zwycięzcy podświetlani są na zielono z ikoną `🏆` (obsługa remisów).
 - Checkbox **`Tylko różnice`** ukrywa identyczne wiersze (działa także w **`📋 Kopiuj tabelę (Markdown)`**), a przycisk **`⚔️ Przetestuj tę grupę w Arenie`** wysyła zapachy z Kolekcji/Życzeń prosto na stół Areny.
 
 ### 7.4 Garderoba kapsułowa, Taca Miesiąca i wyjazd
@@ -518,7 +522,7 @@ Okno **`⚖️ Porównaj`** (`src/ui/compare_perfumes_dialog.py`) uruchamiane z 
 - **2 tryby:** **`📅 Taca Miesiąca`** oraz **`✈️ Wyjazd (bagaż)`** (uwzględnia zapotrzebowanie **`0.5 ml/dzień`**, liczbę dni `1–60`, łączny limit `0–500 ml` oraz opcję *Ukryj bez pojemności*).
 - **Parametry:** pora roku (lub *auto*), liczba pozycji (`2–16`, domyślnie `6`), *Preferuj odlewki/próbki*.
 - **Algorytm różnorodności (*set-cover*):** przydziela kolejno do `6` ról (*Dzień / Casual*, *Biuro / Czysty*, *Wieczór / Wyjście*, *Specjalna okazja*, *Świeży kontrast*, *Komfortowy / Baza*), odejmując karę `−max_sim × 38` za podobieństwo cosinusowe akordów do już wybranych pozycji — dzięki czemu nie dostaniesz pięciu klonów tego samego DNA!
-- **Zarządzanie:** ręczne dodawanie/usuwanie (z cofaniem), zapis/aktualizacja/wczytywanie kapsuł w bazie, śledzenie postępu użycia w okresie (`X/Y zapachów · ✓ noszony / ○ czeka`), ostrzeżenie o przekroczeniu limitu ml oraz **`📋 Kopiuj listę pakowania`**.
+- **Zarządzanie:** ręczne dodawanie (z ostrzeżeniem o limicie ml i potwierdzeniem dla pustych flakonów `0%`), zamiana z zachowaniem roli slotu i limitu `max_total_ml`, usuwanie z cofaniem **`Ctrl+Z`**, ostrzeżenie o niezapisanych zmianach również przy przycisku **`Zamknij`**, blokada duplikatów nazw kapsuł, śledzenie postępu użycia w okresie (`X/Y zapachów · ✓ noszony / ○ czeka`) oraz **`📋 Kopiuj listę pakowania`**.
 
 ### 7.5 Eksport kalendarza rotacji (`.ics`, RFC 5545)
 
@@ -534,8 +538,8 @@ Okno **`⚖️ Porównaj`** (`src/ui/compare_perfumes_dialog.py`) uruchamiane z 
 
 `ShoppingCartDialog` (`src/ui/shopping_cart_dialog.py`, `src/shopping_cart.py`):
 
-- Łączy **Listę Życzeń i wszystkie Sklepy** (zaznaczenia i parametry zapisują się per profil w `cart_state_p<id>`).
-- **Priorytety:** *najlepsza cena/100ml*, *najwyższy Tier / ocena*, *kolejność na liście*. Źródło ceny: własna cena, a w razie braku szacunek z PerfumeHub (nie używa odlewki PH `< 15 ml` jako ceny flakonu!).
+- Łączy **Listę Życzeń i wszystkie Sklepy** (zaznaczenia, ilości sztuk **`qty`**, lokalne korekty cen **`price_overrides`** i przełącznik szacunków PH zapisują się per profil w `cart_state_p<id>`).
+- **Priorytety:** *najlepsza cena/100ml*, *najwyższy Tier / ocena*, *kolejność na liście*. Możesz wpisać lokalną cenę w dowolnym wierszu (natychmiast przelicza `zł/100ml`, alerty i sumy), ustawić ilość `qty` (uwzględnianą w sortowaniu, schowku, auto-doborze, Kolekcji i Księdze) oraz cofnąć auto-dobór lub czyszczenie (**`↩ Cofnij` / `Ctrl+Z`**).
 - **`🚚 Wylicz wysyłkę`** sumuje koszty przesyłek dla zaznaczonych pozycji ze sklepów z uwzględnieniem progów darmowej dostawy.
 - **`✨ Dobierz pod budżet`** zachłannie kompletuje najkorzystniejszy zestaw mieszczący się w budżecie (`0–50 000 zł`) bez dublowania pary `(nazwa, forma)`.
 - **Kolumna `Alerty`:** od razu ostrzega, jeśli ten sam zapach jest **taniej w innym sklepie** (różnica `> 1 zł/100ml`) albo jest **podobny do posiadanego flakonu** (próg **≥ 72%**).
@@ -557,7 +561,7 @@ Okno **`⚖️ Porównaj`** (`src/ui/compare_perfumes_dialog.py`) uruchamiane z 
 
 `DealsCenterDialog` (`src/ui/deals_center_dialog.py`, `src/price_watchlist.py`) i `PriceHistoryDialog` (`src/ui/price_history_dialog.py`):
 
-- **Reguły alertów:** ustaw dla dowolnego perfuma z Kolekcji lub Życzeń docelową cenę `zł/100ml` oraz minimalny spadek (`1–90%`, domyślnie `10%`); przycisk **`🔔 Alert dla całej Listy Życzeń`** zakłada reguły hurtowo.
+- **Reguły alertów:** ustaw dla dowolnego perfuma z Kolekcji lub Życzeń docelową cenę `zł/100ml` oraz minimalny spadek (`1–90%`, domyślnie `10%`); ostrzega przed nadpisaniem istniejącej / ponownym włączeniem wyłączonej reguły, wspiera cofanie usuwania (**`Ctrl+Z`**) oraz hurtowe **`🔔 Alert dla całej Listy Życzeń`**.
 - **4 typy wykrywanych okazji:**
   - *Osiągnięto cel* (`cur_p100 ≤ target_per_100ml + 0.01`),
   - *Spadek vs średnia* (bez własnej reguły próg domyślny **`−5.0%`**, wymaga `≥ 2` odczytów spójnej pojemności),
@@ -597,16 +601,17 @@ Okno **`⚖️ Porównaj`** (`src/ui/compare_perfumes_dialog.py`) uruchamiane z 
 `LedgerDialog` (`src/ui/ledger_dialog.py`, `src/ledger_analytics.py`):
 
 - **Górne KPI:** *Zrealizowane zakupy* (+ *YTD*), *Wysyłki*, *Odzysk*, *Bilans netto* (`zakupy + wysyłki − sprzedaż`), *Zamówione w drodze* (`szt.` i `zł`) oraz *Śr. koszt/noszenie* (plus osobny wiersz KPI dla przefiltrowanego widoku).
-- **Zakładka `📒 Transakcje i paczki`:** 5 typów (*Zakup*, *Sprzedaż*, *Wysyłka / szkło*, *Prezent otrzym.*, *Prezent oddany*), 3 statusy (*W drodze* `ordered` — wyłączony z bilansu zrealizowanego i YTD, *Dostarczona*, *Zakończona*), przycisk **`↳ Cena/poj.`**, masowa zmiana statusu, batch code, nr paczki, szukanie bez polskich znaków z `-wyklucz`, cofanie usunięć i eksport **CSV (`;`, `utf-8-sig`, opcja przecinka PL)**.
-- **Zakładka `📊 Cost-Per-Wear i zużycie`:** koszt bazowy netto z Księgi (`buy − sell`, fallback na wycenę perfuma), **`CPW = basis / wear_count`**, prognoza miesięcy pozostałych do denka (`est_months_left`, wymaga `wear_count ≥ 2` i `≥ 7` dni rozpiętości; stała `10 psików = 1 ml`, domyślnie **`4.0 psiki/użycie`**, regulowane `1–20`), eksport CSV.
+- **Zakładka `📒 Transakcje i paczki`:** 5 typów (*Zakup*, *Sprzedaż*, *Wysyłka / szkło*, *Prezent otrzym.*, *Prezent oddany*), 3 statusy (*W drodze* `ordered`, *Dostarczona*, *Zakończona*), walidacja kwoty `> 0 zł` dla `buy`/`sell`/`shipping` (`0 zł` dozwolone dla prezentów), zachowanie własnej nazwy w edytowalnym polu *Perfum*, przycisk **`↳ Cena/poj.`**, **`📬 Odbierz paczkę`** z potwierdzeniem i cofaniem **`Ctrl+Z`**, masowa zmiana statusu, batch code, nr paczki, dokładny filtr `initial_perfume_id`, szukanie bez polskich znaków z `-wyklucz`, cofanie usunięć z zachowaniem `created_at` i eksport **CSV (`;`, `utf-8-sig`, klucz profilowy `export_csv_decimal_comma_p<id>`)**.
+- **Zakładka `📊 Cost-Per-Wear i zużycie`:** koszt bazowy netto z Księgi (`buy − sell`, fallback na wycenę perfuma), **`CPW = basis / wear_count`**, prognoza miesięcy pozostałych do denka (`est_months_left`, wymaga `wear_count ≥ 2` i `≥ 7` dni rozpiętości; stała `10 psików = 1 ml`, domyślnie **`4.0 psiki/użycie`**, regulowane `1–20`), chipy filtrujące (w tym *Najwyższy CPW* sortowane malejąco) i eksport CSV.
+- **Zakładka `📈 Podsumowanie`:** sortowalne tabele miesięczne i per sklep (kolumny *Sprzedaż* i *Bilans netto*), filtr roku wraz z opcją ***Wszystkie lata*** oraz eksport **`📋 Kopiuj raport (MD)`** zawsze dla aktualnie otwartej zakładki.
 
 ### 7.12 Dziennik maceracji, kodów partii (batch) i PAO
 
 `BatchTrackerDialog` (`src/ui/batch_tracker_dialog.py`, `src/batch_tracker.py`):
 
-- Zapisuje kod partii (do `48` znaków; daty produkcji i otwarcia wprowadzasz **ręcznie** — brak wbudowanego dekodera marek), status (*⏳ Odpoczywa*, *✓ Gotowy*, *🕰 Dojrzały*) oraz pilnuje spójności (`opened ≥ produced`) i duplikatów kodu.
-- **Checkpointy maceracji:** dolna tabela historii testów (`Data`, `Trwałość 0–24 h`, `Obserwacja`) z automatycznym wyliczaniem przyrostu **`Δ trwałości`** między pierwszym i ostatnim wpisem (np. `+2.5 h`).
-- **Progi i alerty PAO:** **`36 mies.`** dla zapachów, których pierwsze 3 akordy zawierają świeże grupy (*citrus/cytrusowy, aquatic/wodny, green/zielony, ozonic/ozonowy*), **`60 mies.`** dla pozostałych. Alert zgłasza przekroczenie sugerowanego PAO albo informuje, że partia *Odpoczywa już ≥ 2 mies. — gotowa do ponownego testu!*.
+- Zapisuje kod partii (do `48` znaków) oraz status (*⏳ Odpoczywa*, *✓ Gotowy*, *🕰 Dojrzały*); zawiera **wbudowany offline dekoder kodów partii (`decode_batch_code_hint`)** dla popularnych schematów (z ostrzeżeniem przy datach późniejszych niż data otwarcia lub z przyszłości), osierocone partie oznacza jako `[archiwum]`, pilnuje spójności (`opened ≥ produced`) i duplikatów kodu.
+- **Checkpointy maceracji:** dolna tabela historii testów (`Data`, `Trwałość 0–24 h`, `Obserwacja`) z automatycznym wyliczaniem przyrostu **`Δ trwałości`** między pierwszym i ostatnim wpisem (np. `+2.5 h`) oraz potwierdzeniem i **`Ctrl+Z`** przy usuwaniu.
+- **Progi i alerty PAO (per profil, `batch_pao_thresholds_p<id>`):** **`36 mies.`** dla zapachów, których pierwsze 3 akordy zawierają świeże grupy (*citrus/cytrusowy, aquatic/wodny, green/zielony, ozonic/ozonowy*), **`60 mies.`** dla pozostałych. Alert zgłasza przekroczenie sugerowanego PAO albo informuje, że partia *Odpoczywa już ≥ 2 mies. — gotowa do ponownego testu!*.
 - Akcje: filtr *⚠ Tylko z alertem PAO/test*, cofanie zmian/usunięć, skrót do Etykiet oraz **`📋 Kopiuj raport (MD)`**.
 
 ### 7.13 Asystent przeglądu kolekcji (Declutter)
@@ -711,7 +716,7 @@ Obsługuje podgląd przed naprawą, **`🔧 Napraw zaznaczone`**, **`Napraw wszy
 | Skrót | Gdzie działa | Akcja |
 | :--- | :--- | :--- |
 | **`Ctrl+K`** | Cała aplikacja | Otwiera Szybki skok i paletę 37 komend |
-| **`Ctrl+F`** | Aktywna zakładka | Fokus na wyszukiwarkę |
+| **`Ctrl+F`** | Aktywna zakładka (w tym Dziennik i wszystkie 3 podzakładki Areny) | Fokus na wyszukiwarkę |
 | **`Ctrl+N`** | Kolekcja / listy | Fokus na szybkie dodawanie |
 | **`Alt+↑` / `Alt+↓`** | Listy (bez filtrów) | Przesuń zaznaczony zapach o 1 pozycję w górę / dół |
 | **`Delete`** | Listy perfum / tabele | Usuń zaznaczenie *(na listach nie koliduje z polami edycji)* |
@@ -720,9 +725,11 @@ Obsługuje podgląd przed naprawą, **`🔧 Napraw zaznaczone`**, **`Napraw wszy
 | **`Ctrl+Shift+P`** | Cała aplikacja | Otwórz menedżer profili domowników |
 | **`Ctrl+Shift+V`** | Cała aplikacja | Wklej dane Parfumo ze schowka |
 | **`Ctrl+Enter`** | Notatki w panelu / Arena Testów | Zapisz wpis do Dziennika / zatwierdź rundę Areny |
-| **`F2` / `Ctrl+E`** | Dziennik noszenia | Edytuj zaznaczony wpis |
+| **`F2` / `Ctrl+E`** | Dziennik noszenia / Oś czasu | Edytuj zaznaczony wpis |
+| **`R` / `1–3` / `Ctrl+Z`** | Doradca Dnia (`SOTD`) | Przelosuj / wybierz kartę / cofnij odrzucenie lub losowanie |
 | **`1–4` / `Spacja` / `Enter`** | Trener Nosa | Odpowiedź w quizie / następna podpowiedź / odsłoń lub dalej |
-| **`Shift+Enter`** | Wynik w `Ctrl+K` | Natychmiast zaloguj dzisiejsze noszenie (dla Kolekcji) |
+| **`Shift+Enter`** | Wynik w `Ctrl+K` | Natychmiast zaloguj dzisiejsze noszenie (dla Kolekcji i Listy Życzeń) |
+| **`Ctrl+O`** | Wynik w `Ctrl+K` | Otwórz główny link perfuma w przeglądarce |
 | **`Alt+Enter`** | Wynik w `Ctrl+K` | Przypnij w Arenie Testów (Kolekcja / Życzenia) lub dodaj do Koszyka (Sklep) |
 | **`Alt+M`** | Przeglądarka (Parfumo / Fragrantica) | Wyślij otwartą stronę zapachu do MojePerfumy |
 
@@ -839,7 +846,7 @@ MojePerfumy/
 │   ├── shared/bridge_common.js           # Wspólny blok JS synchronizowany do obu skryptów
 │   └── sync_userscripts.py               # Synchronizacja i kontrola (--check)
 ├── src/
-│   ├── database.py, db_schema.py, db_*_mixin.py  # Warstwa SQLite (18 mixinów domenowych)
+│   ├── database.py, db_schema.py, db_*_mixin.py  # Warstwa SQLite (17 mixinów domenowych)
 │   ├── models.py, profiles.py, profile_compare.py
 │   ├── name_cleaner.py, deduplicator.py, tabular_importer.py, perfumehub_importer.py
 │   ├── enrichment/              # fragrantica, parfumo, perfumehub, scento, scoring, http_client, service
@@ -855,7 +862,7 @@ MojePerfumy/
 │   ├── exporter.py, backup_merge.py, pocket_html_exporter.py, lan_companion.py
 │   ├── logging_config.py, text_utils.py, url_utils.py
 │   └── ui/                      # Zakładki, dialogi, delegaty kart, widgety, motywy Dark/Light
-├── tests/                       # Ponad 45 plików testowych (380+ testów pytest)
+├── tests/                       # 58 plików testowych (508 testów pytest)
 └── docs/screenshots/            # 22 zrzuty ekranu demo użyte w tym README
 ```
 
@@ -887,17 +894,12 @@ python scripts/sync_userscripts.py --check
 
 ---
 
-## 14. Pakiet ulepszeń Quality of Life (v21)
+## 14. Historia ostatnich ulepszeń UX i QoL (v21–audyt UX)
 
-- **Doradca Dnia (`SOTD`)**: naprawione wyświetlanie `Top 5` / `Top 10`, pamięć wyboru `Top K`, wybór puli z zapisanej **Kapsuły / Tacy Miesiąca**, przypomnienie `⏰ za 30 min`.
-- **Opcjonalne odliczanie zużycia płynu (`psiki → %`)**: domyślnie wyłączone (`OFF`), dostępne w `SOTD`, `Dzienniku noszenia` i szybkim logowaniu (przelicznik `10 psik. = 1 ml`).
-- **Symetria zakładek Listy Życzeń i Sklepów**: odznaki oraz filtrowanie/sortowanie po **Arenie Testów** na Liście Życzeń; filtr `Tier S–D`, sortowanie po Tierze/Mojej ocenie/Arenie oraz limit **`≤ Cena całkowita (zł)`** w Sklepach.
-- **Inspektor i menu PPM**: klikalna **Marka** i **Perfumiarz (Nos)** filtrujące listę (`Shift+klik` wyklucza) + 1-klikowe przejścia do **Zamienników DNA**, **Straganu** i **Księgi Transakcji**.
-- **Pasek akcji zbiorczych (`BatchActionBar`)**: hurtowa edycja **Ceny (`zł`)** z `Ctrl+Z`, przycisk **`📋 Kopiuj ▾`** (*Czyste nazwy / Poj.+cena / Linki*), zbiorcze dodawanie do **Kapsuły** i **Alertów cenowych**.
-- **Arena Testów i Odkrywca**: filtr tekstowy/marki (`-wyklucz`) i Tieru dla puli pojedynków + różnica **`Δ vs Kolekcja #`** w rankingu; w Odkrywcy kolumna offline **`DNA %`**, status **`[Sklep]`** oraz *Porównaj z najbliższym w Kolekcji*.
-- **Filtr sklepowy, Koszyk i Optymalizator**: kolumna **`zł/100ml`** i przycisk *Dodaj do Kolekcji* w Filtrze sklepowym; menu PPM w Koszyku (*Podmień na tańszą ofertę*, *Porównaj z podobnym w Kolekcji*) i dwukierunkowy mostek z Optymalizatorem Multi-Shop.
-- **Księga Transakcji**: przycisk **`📬 Odbierz paczkę`** (status `completed`, przeniesienie z Listy Życzeń do Kolekcji `100%` z ceną/pojemnością i rejestracja kodu `batch`) oraz filtrowanie `initial_perfume_id`.
-- **Stragan i Importy**: wielokrotne zaznaczanie rezerwacji, generator **`🧾 Podsumowania PM`** z pamięcią kosztu wysyłki; domyślne **Tagi i Tier** dla partii w *Wklej i Dodaj* oraz `Ctrl+Z` + auto-wzbogacanie online w imporcie CSV/TSV/XLSX.
-- **Garderoba Kapsułowa i `.ics`**: zmiana kolejności rotacji (`↑` / `↓`), *Porównaj (2–4)* i bezpośredni eksport kapsuły do `.ics`.
-- **Katalog HTML, LAN Companion, `Ctrl+K` i Analityka**: wyszukiwanie wielowyrazowe z `-wyklucz` (bez diakrytyków) i sortowanie na telefonie; ostatnio używane komendy, `Ctrl+C`, `Ctrl+D` i dynamiczne podpowiedzi w `Ctrl+K`; *Filtruj Kolekcję* / *Kopiuj dossier (MD)* w Atlasie Nut oraz **`🧪 Stragan`** na kartach Declutter.
+- **Pakiet QoL v21:** `Top 5` / `Top 10` i wybór puli z Kapsuły w `SOTD`; opcjonalne odliczanie zużycia płynu (`psiki → %`); symetria filtrów/sortowania Areny na Liście Życzeń i w Sklepach; klikalna marka i perfumiarz; `BatchActionBar` (`Cena`, `Kopiuj ▾`, `Do Kapsuły`, `Alerty cen.`); kolumna `DNA %` w Odkrywcy; `zł/100ml` w Dedupe; `📬 Odbierz paczkę` w Księdze; podsumowanie PM i pamięć wysyłki w Straganie; domyślne tagi/tier w *Wklej i Dodaj*; sortowanie i `-wyklucz` w katalogu HTML / LAN; ostatnie komendy, `Ctrl+C`, `Ctrl+D`, `Ctrl+O` w `Ctrl+K`.
+- **Audyt UX (16 punktów, 50/50 ergonomia + spójność/logika):**
+  - *Wspólna podstawa:* `resolve_sprays_per_wear`, przepinanie wpisów w `update_perfume_note` z zachowaniem pogody, `list_transactions(perfume_id=...)`, `preserve_created_at`, zapis ręcznych akordów/nut w `update_user_fields`, sortowanie `taste_match` i sentinel w `read_profile_pref` + polskie etykiety tooltipów zapisanych widoków.
+  - *Awarie i utrata danych:* naprawa `rank_place` w H2H, `list_transactions(perfume_id=...)` w Straganie, `apply_spray_deduction` w Dzienniku/Kapsułach/SOTD, `top_k=1` w Koszyku, `merge_empty` w Sklepie z Undo, rozdzielona walidacja `.pl` vs `.com` i potwierdzenia czyszczenia linków oraz podsumowanie kaskady usuwania perfuma.
+  - *Ergonomia i szybka korekta:* zamiana slotów `⇄` / D&D i toast `"↩ Popraw wynik"` w Arenie; `Ctrl+Z` dla dyskretnych akcji i ochrona przed wyścigiem 65 ms w Panelu szczegółów; skróty `Delete`/`F2`/`Ctrl+E`/`Ctrl+Z` i `Teraz` w Osi czasu; 1× Undo zbiorczych tagów, przywracanie `user_rating` i `Delete` na `BatchActionBar`; akcje tylko na widocznych wierszach w *Wklej i Dodaj* i Dedupe (z Undo); `qty`, `price_overrides`, indeks `_line_by_id` i Undo w Koszyku; przypinanie `📌`, cofanie losowań i założenia zapachu w SOTD; strażnik `Zamknij` i limit ml w Kapsułach.
+  - *Spójność, profile i stany brzegowe:* pełne opcje sortowania i `parse_search_query` we wszystkich wyszukiwarkach; post-filtry w locie i `_DiscoveryNameItem` w Odkrywcy; izolacja profili (`export_csv_decimal_comma`, `decant_default_shipping_pln`, `batch_pao_thresholds`); przekazywanie `hide_empty`/`full_bottles_only` ze Statystyk, `@mam @notino` i `Shift+Enter` dla `wishlist` w `Ctrl+K`, rozdzielona `Moja ocena` vs `Ocena społeczności` w Porównywarce; akumulator ułamkowych ml w Straganie, zakładka `Podsumowanie` i MD w Księdze, sortowanie `None` zawsze na dole w Okazjach i BatchTrackerze, `cp1250` w Dedupe, puste stany i dezaktywacja nieaktywnych przycisków oraz poprawa zawijania nazw w `ProfileTileCard`.
 
