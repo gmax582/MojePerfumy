@@ -508,11 +508,37 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         pid = self._db.active_profile_id
         return f"arena_gen_prefs_p{int(pid)}" if pid is not None else "arena_gen_prefs"
 
+    def _reset_arena_controls_to_defaults(self) -> None:
+        for combo, default_val in (
+            (self._group_size_combo, 4),
+            (self._strategy_combo, "optimal"),
+            (self._spot_combo, "skin"),
+            (self._pool_combo, "owned"),
+            (self._cooldown_combo, 2),
+            (self._season_combo, ""),
+            (self._kind_combo, ""),
+            (self._tier_combo, ""),
+            (self._tag_combo, ""),
+        ):
+            idx = combo.findData(default_val)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        for chk, default_chk in (
+            (self._chk_skip_empty, True),
+            (self._chk_match_vibe, True),
+            (self._chk_log_start, False),
+            (self._chk_sync_card_notes, True),
+            (self._chk_allow_ties, False),
+        ):
+            chk.setChecked(default_chk)
+        self._last_group_size = int(self._group_size_combo.currentData() or 4)
+        self._pending_tag_pref = ""
+
     def _load_arena_prefs(self) -> None:
         import json  # noqa: PLC0415
 
         self._loading_arena_prefs = True
         try:
+            self._reset_arena_controls_to_defaults()
             raw = self._db.get_setting(self._arena_prefs_key(), "")
             if not raw:
                 return
@@ -533,6 +559,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                     idx = combo.findData(data[key])
                     if idx >= 0:
                         combo.setCurrentIndex(idx)
+            self._last_group_size = int(self._group_size_combo.currentData() or 4)
             for chk, key in (
                 (self._chk_skip_empty, "skip_empty"),
                 (self._chk_match_vibe, "match_vibe"),
@@ -621,6 +648,14 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if hasattr(self, "_deleted_history_stack"):
             self._deleted_history_stack.clear()
         self._last_deleted_sessions = []
+        self._pending_tag_pref = ""
+        self._prefs_need_reload = True
+        if hasattr(self, "_pool_search_edit"):
+            self._pool_search_edit.clear()
+        for attr in ("_ranking_search_edit", "_history_search_edit"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.clear()
         if hasattr(self, "_update_hist_undo_button"):
             self._update_hist_undo_button()
         for card in self._slot_cards:
@@ -679,6 +714,9 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
 
     def refresh(self) -> None:
         self._dirty = False
+        if getattr(self, "_prefs_need_reload", False):
+            self._prefs_need_reload = False
+            self._load_arena_prefs()
         if self._current_items:
             self._sync_notes_from_cards()
         self._sessions = self._db.list_ranking_sessions()
@@ -869,7 +907,9 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self.refresh_if_dirty()
         if not self._confirm_discard_round_work():
             return False
-        clean_ids = list(dict.fromkeys(int(pid) for pid in perfume_ids))[:4]
+        by_id = self._all_perfumes_map()
+        valid_ids = set(by_id) | {int(p.id) for p in self._db.list_perfumes(None) if p.id is not None}
+        clean_ids = [pid for pid in dict.fromkeys(int(x) for x in perfume_ids) if pid in valid_ids][:4]
         if len(clean_ids) < 2:
             return False
         spot_preset = str(self._spot_combo.currentData() or "skin")
@@ -890,12 +930,22 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             )
             for idx, pid in enumerate(clean_ids)
         ]
+        new_gs = len(clean_ids)
+        idx_gs = self._group_size_combo.findData(new_gs)
+        if idx_gs >= 0:
+            self._group_size_combo.blockSignals(True)
+            try:
+                self._group_size_combo.setCurrentIndex(idx_gs)
+            finally:
+                self._group_size_combo.blockSignals(False)
+        self._last_group_size = new_gs
         self._render_current_cards()
         self._session_status_lbl.setText(
             f"⚔️ Grupa ręczna ({len(clean_ids)} zapachy) — przyznaj miejsca i zatwierdź wynik."
         )
         self._subtabs.setCurrentIndex(0)
         self.toastRequested.emit(f"⚔️ Załadowano {len(clean_ids)} wybranych zapachów na Arenę Testów")
+        return True
 
     def _export_arena_share_png(self) -> None:
         from pathlib import Path  # noqa: PLC0415
@@ -1334,6 +1384,8 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             self._pool_perfumes(),
             self._stats_by_id,
             exclude_ids={it.perfume_id for it in self._current_items},
+            flagged_excluded_ids=self._excluded_ids,
+            extra_candidates=list(self._all_perfumes_map().values()),
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.selected_perfume_id is None:
@@ -1375,6 +1427,8 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             self._pool_perfumes(),
             self._stats_by_id,
             exclude_ids=other_ids,
+            flagged_excluded_ids=self._excluded_ids,
+            extra_candidates=list(self._all_perfumes_map().values()),
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_perfume_id is not None:
@@ -1424,21 +1478,28 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             items=list(self._current_items),
         )
         was_new = self._editing_session_id is None
-        saved = (
-            self._db.update_ranking_session(sess)
-            if self._editing_session_id is not None
-            else self._db.create_ranking_session(sess)
-        )
-        if self._chk_log_start.isChecked():
-            existing_start = (
-                self._db.count_perfume_notes_by_ids(
-                    [it.perfume_id for it in self._current_items],
-                    since_iso=(saved.created_at or "")[:10],
-                )
-                if not was_new
-                else {}
+        try:
+            saved = (
+                self._db.update_ranking_session(sess)
+                if self._editing_session_id is not None
+                else self._db.create_ranking_session(sess)
             )
-            if was_new or not any(existing_start.values()):
+        except ValueError as exc:
+            show_plain_message(
+                self,
+                "Nie można zapisać testu",
+                str(exc),
+                icon=QMessageBox.Icon.Warning,
+            )
+            return
+        if self._chk_log_start.isChecked():
+            has_start_note = False
+            if not was_new and saved.id is not None:
+                for it in self._current_items:
+                    if any(n.entry_type == "start" for n in self._db.list_perfume_notes(it.perfume_id, session_id=saved.id)):
+                        has_start_note = True
+                        break
+            if was_new or not has_start_note:
                 now_local = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
                 for it in self._current_items:
                     spot_txt = f" ({it.spot_label})" if it.spot_label else ""
@@ -1565,7 +1626,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                 diff = new_st.display_score - old_pts
                 sign = "+" if diff >= 0 else ""
                 summary_parts.append(f"{p.display_title} ({sign}{diff} pkt → #{new_st.rank_index})")
-        summary_txt = " · ".join(summary_parts[:2])
+        summary_txt = " · ".join(summary_parts)
         self.toastRequested.emit(f"✓ Zapisano wynik: {summary_txt}" if summary_txt else "✓ Zapisano wynik")
         if was_blind and blind_reveal_items:
             reveal_lines: list[str] = []

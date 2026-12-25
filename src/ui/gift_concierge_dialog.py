@@ -409,7 +409,11 @@ class GiftConciergeDialog(QDialog):
             history_notes=self._history_edit.text().strip(),
         )
         if self._editing_recipient_id is not None:
-            self._db.update_gift_recipient(self._editing_recipient_id, rec)
+            updated = self._db.update_gift_recipient(self._editing_recipient_id, rec)
+            if updated is None:
+                self._status_lbl.setText("⚠ Nie udało się zaktualizować profilu (mógł zostać usunięty).")
+                self._refresh_saved()
+                return
             saved_id = self._editing_recipient_id
             self._status_lbl.setText(f"✓ Zaktualizowano profil „{name}”")
         else:

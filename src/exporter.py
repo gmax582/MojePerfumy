@@ -904,6 +904,20 @@ def export_xlsx(perfumes: Iterable[Perfume], filepath: str | Path) -> Path:
     parf_col = headers.index("Link Parfumo") + 1
     ph_col = headers.index("Link PerfumeHub") + 1
     scento_col = headers.index("Link Scento") + 1
+    wrap_cols = {
+        headers.index(h) + 1
+        for h in ("Główne akordy", "Nuty głowy", "Nuty serca", "Nuty bazy", "Moje notatki", "Nuty ogólne", "Tagi")
+    }
+    wrap_align = Alignment(wrap_text=True, vertical="top")
+    num_formats = {
+        **{headers.index(h) + 1: "0.0" for h in ("Moja ocena", "Trwałość (/10)", "Projekcja (/10)", "Cena/Jakość (/10)", "Parfumo Zapach (/10)")},
+        headers.index("Fragrantica (/5)") + 1: "0.00",
+        headers.index("Cena PerfumeHub (zł)") + 1: '#,##0.00 "zł"',
+        headers.index("Cena / 100 ml (zł)") + 1: '#,##0.00 "zł"',
+        headers.index("Pozostało (%)") + 1: '0"%"',
+        headers.index("Masculine %") + 1: '0"%"',
+        headers.index("Modern %") + 1: '0"%"',
+    }
 
     for row_offset, (rank_num, p) in enumerate(zip(ranks, items, strict=True), 1):
         frag_link = p.fragrantica_url or p.fragrantica_en_url
@@ -965,6 +979,10 @@ def export_xlsx(perfumes: Iterable[Perfume], filepath: str | Path) -> Path:
                     cell.quotePrefix = True
             else:
                 cell.value = val
+            if col_idx in wrap_cols:
+                cell.alignment = wrap_align
+            elif col_idx in num_formats and isinstance(val, (int, float)):
+                cell.number_format = num_formats[col_idx]
 
         if _is_safe_hyperlink(frag_link):
             c = ws.cell(row=row_num, column=frag_col)

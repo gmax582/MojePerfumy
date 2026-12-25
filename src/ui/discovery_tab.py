@@ -758,16 +758,19 @@ class DiscoveryTab(QWidget):
     def _compute_dna_match_pct(self, accords: list[str]) -> int | None:
         if not accords or self._get_owned is None:
             return None
-        owned = self._get_owned()
-        if not owned:
-            return None
         from src.models import Accord, Perfume  # noqa: PLC0415
         from src.profile_compare import (  # noqa: PLC0415
             build_collection_accord_vector,
             score_candidate_recommendation,
         )
 
-        my_acc, _ = build_collection_accord_vector(owned, weighted_by_preference=True)
+        if getattr(self, "_dna_cache_active", False):
+            my_acc = self._cached_dna_acc_vec
+        else:
+            owned = self._get_owned()
+            if not owned:
+                return None
+            my_acc, _ = build_collection_accord_vector(owned, weighted_by_preference=True)
         if not my_acc:
             return None
         cand = Perfume(
@@ -876,8 +879,18 @@ class DiscoveryTab(QWidget):
         wish_idx = self._get_match_index("wishlist")
         incl_shop = hasattr(self, "_exclude_shop_cb") and self._exclude_shop_cb.isChecked()
         shop_idx = self._get_match_index("shop") if incl_shop else None
+        owned_frag_urls: set[str] = set()
+        if self._get_owned is not None:
+            for op in self._get_owned():
+                for raw_u in (op.fragrantica_url, op.fragrantica_en_url):
+                    clean_u = (raw_u or "").split("#")[0].split("?")[0].rstrip("/").casefold()
+                    if clean_u:
+                        owned_frag_urls.add(clean_u)
 
-        def _checker(name: str, _frag_url: str) -> bool:
+        def _checker(name: str, frag_url: str) -> bool:
+            clean_u = (frag_url or "").split("#")[0].split("?")[0].rstrip("/").casefold()
+            if clean_u and clean_u in owned_frag_urls:
+                return True
             if not name or not name.strip():
                 return False
             if owned_idx.find_match(name) is not None:
@@ -914,6 +927,17 @@ class DiscoveryTab(QWidget):
             breaker, limiter = self._get_shared_http_controls()
 
         existing_checker = self._make_existing_checker() if criteria.exclude_existing else None
+        self._dna_cache_active = False
+        self._cached_dna_acc_vec: dict[str, float] = {}
+        if self._get_owned is not None:
+            owned_now = self._get_owned()
+            if owned_now:
+                from src.profile_compare import build_collection_accord_vector  # noqa: PLC0415
+
+                self._cached_dna_acc_vec, _ = build_collection_accord_vector(
+                    owned_now, weighted_by_preference=True
+                )
+            self._dna_cache_active = True
         self._progress_bar.setRange(0, max(1, criteria.max_checked))
         self._progress_bar.setValue(0)
         self._status_label.setText("Uruchamiam odkrywanie...")
@@ -948,6 +972,8 @@ class DiscoveryTab(QWidget):
         self._seen_result_keys.clear()
         self._added_result_keys.clear()
         self._added_keys_by_list.clear()
+        self._dna_cache_active = False
+        self._cached_dna_acc_vec = {}
         self._last_progress_summary = ""
         self._table.setRowCount(0)
         self._stats_label.setText("")
@@ -1009,6 +1035,8 @@ class DiscoveryTab(QWidget):
             rej.append(f"płeć {prog.rejected_gender}")
         if prog.rejected_accords:
             rej.append(f"akordy {prog.rejected_accords}")
+        if prog.rejected_fetch:
+            rej.append(f"błąd pobierania {prog.rejected_fetch}")
         if prog.skipped_existing:
             rej.append(f"już masz {prog.skipped_existing}")
         if rej:
@@ -1022,6 +1050,8 @@ class DiscoveryTab(QWidget):
 
     def _on_discovery_finished(self, summary: DiscoverySummary) -> None:
         self._worker = None
+        self._dna_cache_active = False
+        self._cached_dna_acc_vec = {}
         self._table.setSortingEnabled(True)
         self._set_running_ui(False)
         self._update_action_buttons()
@@ -1206,8 +1236,9 @@ class DiscoveryTab(QWidget):
                 self._table.setRowHidden(row, False)
                 continue
             name_txt = self._table.item(row, 0).text() if self._table.item(row, 0) else ""
+            gender_txt = self._table.item(row, 3).text() if self._table.item(row, 3) else ""
             acc_txt = self._table.item(row, 7).text() if self._table.item(row, 7) else ""
-            hay = normalize_search_text(f"{name_txt} {acc_txt}")
+            hay = normalize_search_text(f"{name_txt} {gender_txt} {acc_txt}")
             hide = any(tok not in hay for tok in inc) or any(tok in hay for tok in exc)
             self._table.setRowHidden(row, hide)
         self._update_action_buttons()
@@ -1340,10 +1371,11 @@ class DiscoveryTab(QWidget):
             self._compare_with_closest_owned(selected[0])
         elif chosen == act_info:
             r = selected[0]
+            rating_info = f"{r.fragrantica_rating:.2f} ★" if r.fragrantica_rating is not None else "—"
             lines = [
                 f"Nazwa: {r.display_name}",
                 f"Rok: {r.release_year or '—'} · Płeć: {r.gender_label or '—'}",
-                f"Ocena: {r.fragrantica_rating:.2f} ★ ({r.fragrantica_votes} głosów)",
+                f"Ocena: {rating_info} ({r.fragrantica_votes} głosów)",
             ]
             if r.accords:
                 lines.append("Akordy: " + ", ".join(r.accords[:8]))

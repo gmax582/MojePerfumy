@@ -32,10 +32,19 @@ class UndoController:
         if list_type in (None, "wishlist"):
             self.pre_sort_wishlist_order = None
 
+    def _sync_last_deleted_snapshot(self) -> None:
+        for idx in range(len(self.stack) - 1, -1, -1):
+            if self.stack[idx].get("kind") == "delete":
+                snaps = self.stack[idx].get("snapshots") or []
+                self.last_deleted_snapshot = list(snaps) if snaps else None
+                return
+        self.last_deleted_snapshot = None
+
     def push(self, entry: dict[str, Any]) -> None:
         self.stack.append(entry)
         if len(self.stack) > MAX_UNDO_STACK:
             del self.stack[:-MAX_UNDO_STACK]
+            self._sync_last_deleted_snapshot()
 
     def pop_matching_auto_sort(self, list_type: str | None = None) -> None:
         for idx in range(len(self.stack) - 1, -1, -1):
@@ -52,7 +61,7 @@ class UndoController:
         for idx in range(len(self.stack) - 1, -1, -1):
             if self.stack[idx].get("kind") == "delete":
                 entry = self.stack.pop(idx)
-                self.last_deleted_snapshot = None
+                self._sync_last_deleted_snapshot()
                 return list(entry.get("snapshots") or [])
         snaps = self.last_deleted_snapshot
         if snaps:
@@ -66,7 +75,7 @@ class UndoController:
             if self.stack[idx] is entry:
                 self.stack.pop(idx)
                 if entry.get("kind") == "delete":
-                    self.last_deleted_snapshot = None
+                    self._sync_last_deleted_snapshot()
                 return True
         return False
 
@@ -87,32 +96,75 @@ class UndoController:
         target_list: str,
         reload_list_cb: Callable[[str], None],
     ) -> int:
+        from src.db_schema import utc_now_iso  # noqa: PLC0415
+
         affected_lists: set[str] = {target_list} if target_list else set()
         restored_by_bucket: dict[tuple[str, int | None], list[tuple[int, int]]] = {}
         restored_count = 0
-        valid_shop_ids = {int(s.id) for s in db.list_shops() if s.id is not None}
-        for pid, old_lt, old_sid, old_rank in prev_positions:
-            if db.get_perfume(pid) is None:
-                continue
-            bucket_sid = old_sid if old_lt == "shop" else None
-            if old_lt == "shop" and (bucket_sid is None or bucket_sid not in valid_shop_ids):
-                continue
-            db.move_to_list(pid, old_lt, target_shop_id=bucket_sid)
-            affected_lists.add(old_lt)
-            restored_by_bucket.setdefault((old_lt, bucket_sid), []).append((old_rank, pid))
-            restored_count += 1
-        for (old_lt, bucket_sid), items_to_place in restored_by_bucket.items():
-            current_items = db.list_perfumes(old_lt, shop_id=bucket_sid)
-            moved_ids = {pid for _rank, pid in items_to_place}
-            ordered_ids = [int(p.id) for p in current_items if p.id is not None and int(p.id) not in moved_ids]
-            for old_rank, pid in sorted(items_to_place, key=lambda pair: pair[0]):
-                pos = max(0, min(old_rank, len(ordered_ids)))
-                ordered_ids.insert(pos, pid)
-            if ordered_ids:
+        pid_prof = db._resolve_profile_id()
+        now = utc_now_iso()
+        with db._conn:
+            valid_shop_ids = {
+                int(r["id"])
+                for r in db._conn.execute("SELECT id FROM shops WHERE profile_id = ?", (pid_prof,)).fetchall()
+            }
+            old_buckets: set[tuple[str, int | None]] = set()
+            for pid, old_lt, old_sid, old_rank in prev_positions:
+                if old_lt not in ("owned", "wishlist", "shop"):
+                    continue
+                row = db._conn.execute(
+                    "SELECT list_type, shop_id FROM perfumes WHERE id = ? AND profile_id = ?",
+                    (int(pid), pid_prof),
+                ).fetchone()
+                if row is None:
+                    continue
+                cur_lt = str(row["list_type"])
+                cur_sid = int(row["shop_id"]) if row["shop_id"] is not None else None
+                bucket_sid = old_sid if old_lt == "shop" else None
+                if old_lt == "shop" and (bucket_sid is None or bucket_sid not in valid_shop_ids):
+                    continue
+                if cur_lt != old_lt or (old_lt == "shop" and cur_sid != bucket_sid):
+                    if cur_lt == "owned" and old_lt != "owned":
+                        db._conn.execute(
+                            "UPDATE perfumes SET list_type = ?, shop_id = ?, remaining_pct = NULL, updated_at = ? "
+                            "WHERE id = ? AND profile_id = ?",
+                            (old_lt, bucket_sid, now, int(pid), pid_prof),
+                        )
+                    else:
+                        db._conn.execute(
+                            "UPDATE perfumes SET list_type = ?, shop_id = ?, updated_at = ? "
+                            "WHERE id = ? AND profile_id = ?",
+                            (old_lt, bucket_sid, now, int(pid), pid_prof),
+                        )
+                    old_buckets.add((cur_lt, cur_sid if cur_lt == "shop" else None))
+                affected_lists.add(old_lt)
+                restored_by_bucket.setdefault((old_lt, bucket_sid), []).append((old_rank, int(pid)))
+                restored_count += 1
+            for cur_lt, cur_sid in old_buckets:
+                db._reindex_in_tx(cur_lt, pid_prof, shop_id=cur_sid)
+            for (old_lt, bucket_sid), items_to_place in restored_by_bucket.items():
                 if old_lt == "shop" and bucket_sid is not None:
-                    db.reorder_perfumes(ordered_ids, list_type="shop", shop_id=bucket_sid)
-                elif old_lt != "shop":
-                    db.reorder_perfumes(ordered_ids, list_type=old_lt)
+                    cur_rows = db._conn.execute(
+                        "SELECT id FROM perfumes WHERE profile_id = ? AND list_type = 'shop' AND shop_id = ? "
+                        "ORDER BY rank_position ASC, id ASC",
+                        (pid_prof, bucket_sid),
+                    ).fetchall()
+                else:
+                    cur_rows = db._conn.execute(
+                        "SELECT id FROM perfumes WHERE profile_id = ? AND list_type = ? "
+                        "ORDER BY rank_position ASC, id ASC",
+                        (pid_prof, old_lt),
+                    ).fetchall()
+                moved_ids = {pid for _rank, pid in items_to_place}
+                ordered_ids = [int(r["id"]) for r in cur_rows if int(r["id"]) not in moved_ids]
+                for old_rank, pid in sorted(items_to_place, key=lambda pair: pair[0]):
+                    pos = max(0, min(old_rank, len(ordered_ids)))
+                    ordered_ids.insert(pos, pid)
+                if ordered_ids:
+                    db._conn.executemany(
+                        "UPDATE perfumes SET rank_position = ? WHERE id = ? AND profile_id = ?",
+                        [(idx, p_id, pid_prof) for idx, p_id in enumerate(ordered_ids)],
+                    )
         for lt in affected_lists:
             if lt in ("owned", "wishlist", "shop"):
                 reload_list_cb(lt)

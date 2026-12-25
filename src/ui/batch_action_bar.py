@@ -55,6 +55,8 @@ class BatchActionBar(QFrame):
         self._current_shop_id: int | None = None
         self._move_shop_menu: QMenu | None = None
         self._btn_move_shop: QPushButton | None = None
+        self._quick_tags: list[str] = list(QUICK_TAGS)
+        self._item_kinds: list[str] = list(ITEM_KINDS)
 
         self.setProperty("card", "subtle")
         self._build_ui()
@@ -203,7 +205,7 @@ class BatchActionBar(QFrame):
 
     def _build_form_menu(self) -> QMenu:
         menu = QMenu(self)
-        for kind in ITEM_KINDS:
+        for kind in self._item_kinds:
             if not kind:
                 continue
             act = menu.addAction(f"Forma: {escape_qt_mnemonic(kind)}")
@@ -244,7 +246,7 @@ class BatchActionBar(QFrame):
     def _build_tags_menu(self) -> QMenu:
         menu = QMenu(self)
         add_sub = menu.addMenu("＋ Dodaj tag")
-        for tag in QUICK_TAGS:
+        for tag in self._quick_tags:
             act = add_sub.addAction(escape_qt_mnemonic(tag))
             act.triggered.connect(lambda _=False, t=tag: self.addTagRequested.emit(t))
         add_sub.addSeparator()
@@ -252,7 +254,7 @@ class BatchActionBar(QFrame):
         act_custom_add.triggered.connect(self._prompt_add_tag)
 
         rem_sub = menu.addMenu("− Usuń tag")
-        for tag in QUICK_TAGS:
+        for tag in self._quick_tags:
             act = rem_sub.addAction(escape_qt_mnemonic(tag))
             act.triggered.connect(lambda _=False, t=tag: self.removeTagRequested.emit(t))
         rem_sub.addSeparator()
@@ -316,6 +318,29 @@ class BatchActionBar(QFrame):
                 if in_range
                 else f"Wybierz od 2 do 4 pozycji, aby wysłać na Arenę (obecnie: {self._count})"
             )
+
+    def set_dynamic_options(
+        self,
+        *,
+        quick_tags: list[str] | None = None,
+        item_kinds: list[str] | None = None,
+    ) -> None:
+        if quick_tags is not None:
+            new_tags = list(dict.fromkeys([t for t in quick_tags if t and t.strip()]))
+            if new_tags != self._quick_tags:
+                self._quick_tags = new_tags
+                old_menu = self._btn_tags.menu()
+                self._btn_tags.setMenu(self._build_tags_menu())
+                if old_menu is not None:
+                    old_menu.deleteLater()
+        if item_kinds is not None:
+            new_kinds = list(dict.fromkeys([k for k in item_kinds if k and k.strip()]))
+            if new_kinds != self._item_kinds:
+                self._item_kinds = new_kinds
+                old_form = self._btn_form.menu()
+                self._btn_form.setMenu(self._build_form_menu())
+                if old_form is not None:
+                    old_form.deleteLater()
 
     def set_other_profiles(self, profiles: list[UserProfile]) -> None:
         self._other_profiles = [p for p in profiles if p.id is not None]

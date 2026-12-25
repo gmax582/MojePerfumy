@@ -48,11 +48,27 @@ _PL_TRANS = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACEL
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
+_FORBIDDEN_INVISIBLE_CHARS = frozenset(
+    {
+        "\u200b", "\u200c", "\u200d", "\u200e", "\u200f",
+        "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+        "\u2066", "\u2067", "\u2068", "\u2069", "\ufeff",
+    }
+)
+
+
+def _is_forbidden_control_char(ch: str, *, allow_space_tab: bool = False) -> bool:
+    code = ord(ch)
+    if allow_space_tab and ch in (" ", "\t"):
+        return False
+    return code < 32 or code == 127 or (0x80 <= code <= 0x9F) or ch in _FORBIDDEN_INVISIBLE_CHARS
+
+
 def validate_profile_name(name: str) -> str:
-    """Waliduje i normalizuje nazwę profilu użytkownika (1–32 znaki, bez znaków kontrolnych)."""
+    """Waliduje i normalizuje nazwę profilu użytkownika (1–32 znaki, bez znaków kontrolnych/niewidocznych)."""
     if not isinstance(name, str):
         raise ValueError("Nazwa profilu musi być tekstem.")
-    if any(ord(ch) < 32 and ch not in (" ", "\t") for ch in name) or "\x7f" in name:
+    if any(_is_forbidden_control_char(ch, allow_space_tab=True) for ch in name):
         raise ValueError("Nazwa profilu zawiera niedozwolone znaki kontrolne.")
     cleaned = " ".join(name.strip().split())
     if not cleaned:
@@ -94,7 +110,8 @@ def validate_pin_hint(hint: str | None) -> str:
     """Czyści i przycina opcjonalną podpowiedź do PIN-u/hasła."""
     if not isinstance(hint, str):
         return ""
-    cleaned = " ".join(hint.strip().split())
+    stripped = "".join(ch for ch in hint if not _is_forbidden_control_char(ch, allow_space_tab=True))
+    cleaned = " ".join(stripped.strip().split())
     return cleaned[:MAX_PIN_HINT_LEN]
 
 

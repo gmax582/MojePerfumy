@@ -28,15 +28,16 @@ from src.enrichment.fragrantica import (
 )
 from src.enrichment.http_client import DEFAULT_HEADERS, HttpClient
 from src.enrichment.perfumehub import (
+    _DAMAGED_VAR_RE,
     PerfumeHubData,
     PerfumeHubVariant,
     _is_perfumehub_url,
     is_valid_perfumehub_page,
-    search_perfumehub_candidates,
+    search_perfumehub_candidates_ex,
 )
 from src.logging_config import get_logger
 from src.models import Accord, PerformanceMetrics, Perfume, PerfumeNotes
-from src.text_utils import strip_diacritics
+from src.text_utils import canonicalize_scent_token, strip_diacritics
 from src.url_utils import safe_urlparse
 
 _log = get_logger("discovery")
@@ -127,12 +128,16 @@ FRAGRANTICA_GROUPS: tuple[tuple[str, str], ...] = (
 
 _DEFAULT_POPULAR_GROUP_SLUGS: tuple[str, ...] = tuple(slug for slug, _label in FRAGRANTICA_GROUPS)
 
+_PH_GENDER_RE_FEMALE_PL = re.compile(r"(?:dla[- ]kobiet|\bdamsk\w*)", re.IGNORECASE)
+_PH_GENDER_RE_MALE_PL = re.compile(r"(?:dla[- ]m[eę][zż]czyzn|\bm[eę]sk\w*)", re.IGNORECASE)
 _PH_GENDER_RE_FEMALE = re.compile(r"(?:dla[- ]kobiet|\bwoman\b|\bwomen\b|\bfemme\b|\bdamsk\w*)", re.IGNORECASE)
 _PH_GENDER_RE_MALE = re.compile(r"(?:dla[- ]m[eę][zż]czyzn|\bman\b|\bmen\b|\bhomme\b|\bm[eę]sk\w*)", re.IGNORECASE)
+_PH_POSSESSIVE_RE = re.compile(r"\b(?:man|woman|men|women)['’]s\b", re.IGNORECASE)
 _PH_GENDER_RE_UNISEX = re.compile(
     r"(?:\bunisex\b|dla[- ]kobiet[- ]i[- ]m[eę][zż]czyzn|kobiet\s+i\s+m[eę][zż]czyzn|women\s+and\s+men)",
     re.IGNORECASE,
 )
+_PH_STRIP_PREFIX_RE = re.compile(r"^(?:odlewka|pr[oó]bka|perfumy)\b\s*[-–:,]?\s*", re.IGNORECASE)
 _PH_STRIP_SUFFIX_RE = re.compile(
     r"\b(?:woda\s+perfumowana|woda\s+toaletowa|woda\s+kolo[nń]ska|ekstrakt\s+perfum|perfumy|mgie[lł]ka|"
     r"dla\s+kobiet(?:\s+i\s+m[eę][zż]czyzn)?|dla\s+m[eę][zż]czyzn|unisex|tester|zestaw|odlewka|pr[oó]bka)\b.*$",
@@ -319,9 +324,18 @@ def parse_perfumehub_decant_candidates(html: str) -> list[tuple[str, str, str]]:
         raw_title = alt_txt or h5_txt or unquote(safe_urlparse(href).path.strip("/")).replace("-", " ")
 
         hint_src = strip_diacritics(f"{unquote(href)} {raw_title}")
-        has_f = bool(_PH_GENDER_RE_FEMALE.search(hint_src))
-        has_m = bool(_PH_GENDER_RE_MALE.search(hint_src))
-        if _PH_GENDER_RE_UNISEX.search(hint_src) or (has_f and has_m):
+        hint_clean = _PH_POSSESSIVE_RE.sub(" ", hint_src)
+        has_f_pl = bool(_PH_GENDER_RE_FEMALE_PL.search(hint_clean))
+        has_m_pl = bool(_PH_GENDER_RE_MALE_PL.search(hint_clean))
+        has_f = bool(_PH_GENDER_RE_FEMALE.search(hint_clean))
+        has_m = bool(_PH_GENDER_RE_MALE.search(hint_clean))
+        if _PH_GENDER_RE_UNISEX.search(hint_clean) or (has_f_pl and has_m_pl):
+            g_hint = "unisex"
+        elif has_f_pl:
+            g_hint = "female"
+        elif has_m_pl:
+            g_hint = "male"
+        elif has_f and has_m:
             g_hint = "unisex"
         elif has_f:
             g_hint = "female"
@@ -330,7 +344,13 @@ def parse_perfumehub_decant_candidates(html: str) -> list[tuple[str, str, str]]:
         else:
             g_hint = ""
 
-        clean_name = _PH_STRIP_SUFFIX_RE.sub("", raw_title).strip(" -–|,")
+        clean_name = raw_title.strip()
+        while True:
+            stripped_pref = _PH_STRIP_PREFIX_RE.sub("", clean_name).strip(" -–|,")
+            if stripped_pref == clean_name or not stripped_pref:
+                break
+            clean_name = stripped_pref
+        clean_name = _PH_STRIP_SUFFIX_RE.sub("", clean_name).strip(" -–|,")
         if not clean_name:
             clean_name = raw_title.strip()
         out.append((href, clean_name, g_hint))
@@ -358,7 +378,14 @@ def resolve_gender_key(data: FragranticaData) -> tuple[str, str]:
             if math.isfinite(v) and v > 0.0:
                 valid_votes[k] = v
         if valid_votes:
-            best_key = max(valid_votes, key=valid_votes.get)  # type: ignore[arg-type]
+            max_v = max(valid_votes.values())
+            tied = [k for k in GENDER_KEYS if k in valid_votes and abs(valid_votes[k] - max_v) <= 1e-9]
+            if len(tied) == 1:
+                best_key = tied[0]
+            elif ("female" in tied and "male" in tied) or ("female_unisex" in tied and "male_unisex" in tied) or "unisex" in tied:
+                best_key = "unisex"
+            else:
+                best_key = tied[0]
             return best_key, GENDER_LABELS[best_key]
 
     header_gender = strip_diacritics(str(data.get("gender") or "")).lower()
@@ -404,17 +431,29 @@ def matches_fragrantica_criteria(data: FragranticaData, criteria: DiscoveryCrite
 
     if criteria.accord_keywords:
         accords_raw = data.get("accords") or []
-        accord_names = [
-            strip_diacritics(a.name if isinstance(a, Accord) else str(a)).lower()
-            for a in accords_raw
-        ]
+        accord_names_raw = [a.name if isinstance(a, Accord) else str(a) for a in accords_raw]
         notes_obj = data.get("notes")
-        notes_hay = ""
-        if isinstance(notes_obj, PerfumeNotes):
-            notes_hay = strip_diacritics(" ".join(notes_obj.all_notes())).lower()
-        hay = " ".join(accord_names) + " " + notes_hay
-        keywords = [strip_diacritics(k).lower().strip() for k in criteria.accord_keywords if k.strip()]
-        if keywords and not any(kw in hay for kw in keywords):
+        notes_raw = list(notes_obj.all_notes()) if isinstance(notes_obj, PerfumeNotes) else []
+        all_items = accord_names_raw + notes_raw
+        canon_items = {canonicalize_scent_token(x) for x in all_items if x and str(x).strip()}
+        hay = strip_diacritics(" ".join(all_items)).lower()
+        keywords = [k.strip() for k in criteria.accord_keywords if k.strip()]
+
+        def _kw_matches(raw_kw: str) -> bool:
+            canon_kw = canonicalize_scent_token(raw_kw)
+            if canon_kw and canon_kw in canon_items:
+                return True
+            norm_kw = strip_diacritics(raw_kw).lower()
+            if not norm_kw:
+                return False
+            pat = (
+                rf"\b{re.escape(norm_kw)}\w{{0,3}}\b"
+                if (len(norm_kw) >= 5 and " " not in norm_kw)
+                else rf"\b{re.escape(norm_kw)}\b"
+            )
+            return bool(re.search(pat, hay))
+
+        if keywords and not any(_kw_matches(kw) for kw in keywords):
             return False, "accords"
 
     return True, ""
@@ -429,7 +468,7 @@ def filter_matching_decants(
     for var in variants:
         if var.kind != "odlewka":
             continue
-        if not math.isfinite(var.volume_ml) or not math.isfinite(var.price_pln):
+        if not math.isfinite(var.volume_ml) or not math.isfinite(var.price_pln) or var.volume_ml <= 0 or var.price_pln <= 0:
             continue
         if var.volume_ml + 1e-6 < criteria.min_decant_ml:
             continue
@@ -455,7 +494,15 @@ def filter_matching_bottles(
     for var in variants:
         if var.kind not in ("flakon", "tester", "wkład"):
             continue
-        if not math.isfinite(var.volume_ml) or not math.isfinite(var.price_pln) or not math.isfinite(var.per_100ml):
+        if _DAMAGED_VAR_RE.search(var.label or ""):
+            continue
+        if (
+            not math.isfinite(var.volume_ml)
+            or not math.isfinite(var.price_pln)
+            or not math.isfinite(var.per_100ml)
+            or var.volume_ml <= 0
+            or var.price_pln <= 0
+        ):
             continue
         if var.volume_ml + 1e-6 < criteria.min_bottle_ml:
             continue
@@ -573,7 +620,8 @@ def build_perfume_from_discovery(result: DiscoveryResult, list_type: str = "wish
     )
     sources: list[str] = []
     if result.fragrantica_url:
-        sources.append("fragrantica")
+        host_f = (safe_urlparse(result.fragrantica_url).hostname or "").lower()
+        sources.append("Fragrantica.com" if host_f.endswith(".com") else "Fragrantica.pl")
 
     p = Perfume(
         name=result.display_name,
@@ -604,8 +652,8 @@ def build_perfume_from_discovery(result: DiscoveryResult, list_type: str = "wish
         p.metrics.perfumehub_offer_count = ph.offer_count
         p.metrics.perfumehub_variant_label = ph.variant_label
         p.metrics.perfumehub_variants = [v.to_dict() for v in ph.variants]
-        if "perfumehub" not in p.enrichment_sources:
-            p.enrichment_sources.append("perfumehub")
+        if "perfumehub" not in {s.casefold() for s in p.enrichment_sources}:
+            p.enrichment_sources.append("PerfumeHub")
     elif result.perfumehub_url:
         p.perfumehub_url = result.perfumehub_url
     return p
@@ -769,7 +817,11 @@ def _evaluate_ph_variants(
         # Sprawdź, czy istniał flakon >= min_bottle_ml, ale odpadł przez cenę za 100 ml
         if _has_price_100ml_filter(criteria):
             any_size_ok = any(
-                v.kind in ("flakon", "tester", "wkład") and v.volume_ml + 1e-6 >= criteria.min_bottle_ml
+                v.kind in ("flakon", "tester", "wkład")
+                and not _DAMAGED_VAR_RE.search(v.label or "")
+                and v.volume_ml > 0
+                and v.price_pln > 0
+                and v.volume_ml + 1e-6 >= criteria.min_bottle_ml
                 for v in all_variants
             )
             if any_size_ok:
@@ -807,9 +859,13 @@ def _check_perfumehub_by_name(
     if _is_cancelled(cancel_event):
         return None, [], [], "not_found", "", True, False
 
-    cands = search_perfumehub_candidates(http, cleaned_q, fallback_queries=fallback_queries)
-    if _is_cancelled(cancel_event):
+    cands, search_blocked, search_err, search_cancelled = search_perfumehub_candidates_ex(
+        http, cleaned_q, fallback_queries=fallback_queries
+    )
+    if search_cancelled or _is_cancelled(cancel_event):
         return None, [], [], "not_found", "", True, False
+    if search_blocked or search_err:
+        return None, [], [], "fetch_error", search_blocked, False, False
     if not cands or cands[0].score < 0.35:
         if cache is not None:
             cache.put_perfumehub(cache_key, None, [])
@@ -1307,14 +1363,6 @@ def _run_fragrantica_search_mode(ctx: _DiscoveryCtx) -> None:
                 ctx.emit_progress()
                 continue
 
-            if ctx.cache is not None and frag_url:
-                ctx.cache.put_fragrantica(
-                    frag_url,
-                    frag_stub,
-                    norm_name=strip_diacritics(clean_name).lower(),
-                    is_full=False,
-                )
-
             need_full_frag = need_accords or (spol == "unisex" and not unisex_all_selected and bool(criteria.allowed_genders))
             cached_full_prefetched: FragranticaData | None = None
             if need_full_frag and frag_url and frag_html_paused:
@@ -1324,6 +1372,14 @@ def _run_fragrantica_search_mode(ctx: _DiscoveryCtx) -> None:
                     progress.rejected_fetch += 1
                     ctx.emit_progress()
                     continue
+
+            if ctx.cache is not None and frag_url:
+                ctx.cache.put_fragrantica(
+                    frag_url,
+                    frag_stub,
+                    norm_name=strip_diacritics(clean_name).lower(),
+                    is_full=False,
+                )
 
             ph_data = None
             decants: list[PerfumeHubVariant] = []
@@ -1408,6 +1464,7 @@ def _run_fragrantica_search_mode(ctx: _DiscoveryCtx) -> None:
 
         if (
             (ctx.warning and not frag_html_paused)
+            or (frag_html_paused and need_accords)
             or ctx.cancelled()
             or len(ctx.results) >= criteria.max_results
             or progress.checked >= budget

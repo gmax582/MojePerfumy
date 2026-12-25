@@ -1145,9 +1145,9 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         self._update_window_title()
         self._load_saved_smart_views()
         self._discovery_tab.load_saved_criteria()
-        self._export_tab.load_saved_prefs()
         self._switch_page(0)
         self._reload_all()
+        self._export_tab.load_saved_prefs()
         self._restore_persisted_reminders()
 
     def _active_work_warnings(self) -> list[str]:
@@ -1652,10 +1652,48 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         )
         self._sync_available_shops_in_tabs()
         self._sync_batch_bar_profiles()
+        self._sync_batch_bar_dynamic_options()
         self._refresh_active_secondary_tab()
         if hasattr(self, "lan_companion") and self.lan_companion.is_running:
             self.lan_companion.set_items_snapshot([*self._owned_cache, *self._wishlist_cache, *self._shop_cache])
         self._refresh_lan_snapshot()
+
+    def _collect_dynamic_batch_options(self) -> tuple[list[str], list[str]]:
+        quick_tags = list(
+            dict.fromkeys(
+                [
+                    *QUICK_TAGS,
+                    *(
+                        t.strip()
+                        for p in (*self._owned_cache, *self._wishlist_cache, *self._shop_cache)
+                        for t in (p.user_tags or ())
+                        if t.strip()
+                    ),
+                ]
+            )
+        )
+        item_kinds = list(
+            dict.fromkeys(
+                [
+                    *ITEM_KINDS,
+                    *(
+                        p.item_kind.strip()
+                        for p in (*self._owned_cache, *self._wishlist_cache, *self._shop_cache)
+                        if p.item_kind and p.item_kind.strip()
+                    ),
+                ]
+            )
+        )
+        return quick_tags, item_kinds
+
+    def _sync_batch_bar_dynamic_options(self) -> None:
+        quick_tags, item_kinds = self._collect_dynamic_batch_options()
+        for tab_bar in (
+            self._collection_tab.batch_bar,
+            self._wishlist_tab.batch_bar,
+            self._shop_tab.batch_bar,
+        ):
+            tab_bar.set_dynamic_options(quick_tags=quick_tags, item_kinds=item_kinds)
 
     def _sync_available_shops_in_tabs(self) -> None:
         self._collection_tab.set_available_shops(self._shops_cache)
@@ -1754,31 +1792,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 on_copy_to_target=lambda tgt, sid: self._on_batch_copy_to_target(list_type, tgt, sid),
                 on_copy_to_profile=lambda pid, tl: self._on_batch_copy_to_profile(list_type, pid, tl),
                 on_delete=lambda: self._on_batch_delete(list_type),
-                quick_tags=list(
-                    dict.fromkeys(
-                        [
-                            *QUICK_TAGS,
-                            *(
-                                t.strip()
-                                for p in (*self._owned_cache, *self._wishlist_cache, *self._shop_cache)
-                                for t in (p.user_tags or ())
-                                if t.strip()
-                            ),
-                        ]
-                    )
-                ),
-                item_kinds=list(
-                    dict.fromkeys(
-                        [
-                            *ITEM_KINDS,
-                            *(
-                                p.item_kind.strip()
-                                for p in (*self._owned_cache, *self._wishlist_cache, *self._shop_cache)
-                                if p.item_kind and p.item_kind.strip()
-                            ),
-                        ]
-                    )
-                ),
+                quick_tags=self._collect_dynamic_batch_options()[0],
+                item_kinds=self._collect_dynamic_batch_options()[1],
                 on_copy_names=lambda: self._on_batch_copy_names(list_type),
                 on_copy_by_mode=lambda mode: self._on_batch_copy_names(list_type, mode=mode),
                 available_shops=self._shops_cache,
@@ -3224,16 +3239,17 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             if not res.fragrantica_en_url:
                 perfume.clear_fragrantica_fields()
                 perfume.enrichment_sources = [
-                    s for s in perfume.enrichment_sources if not s.startswith("Fragrantica") and s != "Scento API"
+                    s for s in perfume.enrichment_sources
+                    if not s.casefold().startswith("fragrantica") and s.casefold() != "scento api"
                 ]
         if res.fragrantica_en_cleared:
             perfume.fragrantica_en_url = ""
         if res.parfumo_cleared:
             perfume.clear_parfumo_fields()
-            perfume.enrichment_sources = [s for s in perfume.enrichment_sources if s != "Parfumo"]
+            perfume.enrichment_sources = [s for s in perfume.enrichment_sources if s.casefold() != "parfumo"]
         if res.perfumehub_cleared:
             perfume.clear_perfumehub_fields()
-            perfume.enrichment_sources = [s for s in perfume.enrichment_sources if s != "PerfumeHub"]
+            perfume.enrichment_sources = [s for s in perfume.enrichment_sources if s.casefold() != "perfumehub"]
 
         any_changed = (
             res.fragrantica_changed

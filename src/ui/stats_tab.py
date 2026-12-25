@@ -38,8 +38,8 @@ _PERFUMER_SPLIT_RE = re.compile(r"[,;/]+")
 _PERFUMER_IGNORE = frozenset({"", "-", "—", "n/a", "unknown", "nieznany", "brak"})
 
 
-def _extract_pln_price(p: Perfume) -> float | None:
-    val = estimate_perfume_value_pln(p, include_remaining_pct=True)
+def _extract_pln_price(p: Perfume, *, include_remaining_pct: bool = True) -> float | None:
+    val = estimate_perfume_value_pln(p, include_remaining_pct=include_remaining_pct)
     return val if (val is not None and val > 0) else None
 
 
@@ -446,8 +446,10 @@ class StatsTab(QWidget):
                 QApplication.restoreOverrideCursor()
 
     def _copy_stats_summary(self) -> None:
-        owned = getattr(self, "_last_stats_owned", None) or self._get_perfumes("owned")
-        wishlist = getattr(self, "_last_stats_wishlist", None) or self._get_perfumes("wishlist")
+        raw_owned = getattr(self, "_last_stats_owned", None)
+        owned = raw_owned if raw_owned is not None else self._get_perfumes("owned")
+        raw_wish = getattr(self, "_last_stats_wishlist", None)
+        wishlist = raw_wish if raw_wish is not None else self._get_perfumes("wishlist")
         total_val = sum(v for p in owned if (v := _extract_pln_price(p)) is not None)
         active_flt_bits: list[str] = []
         if hasattr(self, "_chk_exclude_empty") and self._chk_exclude_empty.isChecked():
@@ -626,16 +628,21 @@ class StatsTab(QWidget):
         mx = max(gender_counter.values())
         for gname, cnt in gender_counter.most_common(6):
             low = gname.lower()
-            if "stronę męską" in low:
+            if "stronę męską" in low or "more male" in low:
                 col, gkey = p.indigo, "male_unisex"
-            elif "stronę damską" in low:
+            elif "stronę damską" in low or "more female" in low:
                 col, gkey = p.pink, "female_unisex"
-            elif "męsk" in low or "mężczyzn" in low:
-                col, gkey = p.blue, "male"
-            elif "damsk" in low or "kobiet" in low:
-                col, gkey = p.pink, "female"
-            elif "unisex" in low:
+            elif (
+                "unisex" in low
+                or "uniseks" in low
+                or ("kobiet" in low and "mężczyzn" in low)
+                or ("women" in low and "men" in low)
+            ):
                 col, gkey = p.purple, "unisex"
+            elif "męsk" in low or "mężczyzn" in low or "men" in low:
+                col, gkey = p.blue, "male"
+            elif "damsk" in low or "kobiet" in low or "women" in low:
+                col, gkey = p.pink, "female"
             else:
                 col, gkey = p.purple, ""
             self._add_bar(
@@ -910,8 +917,8 @@ class StatsTab(QWidget):
 
     def _refresh_budget(self, owned: list[Perfume], wishlist: list[Perfume]) -> None:
         clear_layout_widgets(self._budget_box)
-        owned_prices = [v for p in owned if (v := _extract_pln_price(p)) is not None]
-        wish_prices = [v for p in wishlist if (v := _extract_pln_price(p)) is not None]
+        owned_prices = [v for p in owned if (v := _extract_pln_price(p, include_remaining_pct=True)) is not None]
+        wish_prices = [v for p in wishlist if (v := _extract_pln_price(p, include_remaining_pct=False)) is not None]
         if not owned_prices and not wish_prices:
             self._add_empty(
                 self._budget_box,

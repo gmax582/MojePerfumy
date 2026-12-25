@@ -605,7 +605,9 @@ class CapsulePlannerDialog(QDialog):
         )
         updated = self._db.update_capsule(self._loaded_capsule_id, cap)
         if updated is None:
-            self._db.replace_capsule_items(self._loaded_capsule_id, items)
+            self._status_lbl.setText("⚠ Nie udało się zaktualizować kapsuły (mogła zostać usunięta).")
+            self._refresh_saved()
+            return
         self._loaded_missing_count = 0
         self._dirty = False
         self._refresh_saved(select_id=self._loaded_capsule_id)

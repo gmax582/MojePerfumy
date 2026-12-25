@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -180,11 +181,15 @@ class ImportDatabaseMixin:
             raw_ship = raw_shop.get("shipping_cost_pln")
             ship_cost = 0.0
             if isinstance(raw_ship, (int, float)) and not isinstance(raw_ship, bool):
-                ship_cost = max(0.0, min(500.0, float(raw_ship)))
+                val_ship = float(raw_ship)
+                if math.isfinite(val_ship):
+                    ship_cost = round(max(0.0, min(500.0, val_ship)), 2)
             raw_thr = raw_shop.get("free_shipping_threshold_pln")
             free_thr: float | None = None
-            if isinstance(raw_thr, (int, float)) and not isinstance(raw_thr, bool) and float(raw_thr) >= 0.0:
-                free_thr = min(5000.0, float(raw_thr))
+            if isinstance(raw_thr, (int, float)) and not isinstance(raw_thr, bool):
+                val_thr = float(raw_thr)
+                if math.isfinite(val_thr) and val_thr >= 0.0:
+                    free_thr = round(min(5000.0, val_thr), 2)
             cf = clean_name.casefold()
             if cf in by_name:
                 sid = by_name[cf][0]
@@ -286,7 +291,7 @@ class ImportDatabaseMixin:
             resolved_sid: int | None = None
             if n_idx in idx_map and idx_map[n_idx] in new_session_id_by_idx:
                 resolved_sid = new_session_id_by_idx[idx_map[n_idx]]
-            elif note.session_id is not None and int(note.session_id) in existing_session_ids:
+            elif note_session_indices is None and note.session_id is not None and int(note.session_id) in existing_session_ids:
                 resolved_sid = int(note.session_id)
             note_rows.append((pid, int(note.perfume_id), resolved_sid, etype, content, ts))
         if note_rows:

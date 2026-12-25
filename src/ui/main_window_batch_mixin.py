@@ -599,6 +599,7 @@ class MainWindowBatchMixin:
         )
 
     def _apply_auto_sort(self, list_type: str, key: str) -> None:
+        self._flush_detail_for(list_type)
         items = self._owned_cache if list_type == "owned" else self._wishlist_cache
         if not items:
             return

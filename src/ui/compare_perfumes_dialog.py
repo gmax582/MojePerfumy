@@ -421,6 +421,7 @@ class ComparePerfumesDialog(QDialog):
             _tmp.setLayout(old_layout)
             _tmp.deleteLater()
         self._diff_row_widgets = []
+        self.setWindowTitle(f"⚖️ Porównanie zapachów ({len(self._perfumes)})")
         self._build_ui()
         if keep_only_diff and hasattr(self, "_chk_only_diff"):
             self._chk_only_diff.setChecked(True)

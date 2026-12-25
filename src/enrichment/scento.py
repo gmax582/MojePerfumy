@@ -53,7 +53,8 @@ def _query_scento_matches_ex(http: HttpClient, query: str) -> tuple[list[dict], 
         headers=DEFAULT_HEADERS,
     )
     if not res.ok:
-        return [], ("" if res.cancelled is True else res.blocked_reason), ("" if res.cancelled is True else res.error)
+        err = res.error or (f"HTTP {res.status_code}" if res.status_code >= 500 else "")
+        return [], ("" if res.cancelled is True else res.blocked_reason), ("" if res.cancelled is True else err)
     try:
         payload = json.loads(res.text)
     except (json.JSONDecodeError, TypeError):
@@ -76,7 +77,7 @@ def _query_scento_matches(http: HttpClient, query: str) -> list[dict]:
 
 def _extract_safe_slug(page_url: str) -> str:
     path_parts = [part for part in safe_urlparse(page_url).path.split("/") if part]
-    if not path_parts:
+    if len(path_parts) < 2 or path_parts[-2].lower() not in ("perfume", "perfumes", "parfum", "parfums"):
         return ""
     slug = path_parts[-1].strip()
     if not slug or slug in (".", "..") or not _VALID_SLUG_RE.match(slug):
@@ -93,10 +94,11 @@ def _fetch_scento_detail_by_slug(
         headers=DEFAULT_HEADERS,
     )
     if not det_res.ok:
+        err = det_res.error or (f"HTTP {det_res.status_code}" if det_res.status_code >= 500 else "")
         return (
             None,
             ("" if det_res.cancelled is True else det_res.blocked_reason),
-            ("" if det_res.cancelled is True else det_res.error),
+            ("" if det_res.cancelled is True else err),
         )
     try:
         det = json.loads(det_res.text)
@@ -196,6 +198,8 @@ def fetch_scento_ex(
         for m in matches:
             title = f"{m.get('house') or ''} {m.get('name') or ''}".strip()
             page = str(m.get("page") or "")
+            if not _extract_safe_slug(page):
+                continue
             sc = max(_score_candidate(query, title, page), _score_candidate(score_ref, title, page))
             if sc > best_score:
                 best_score = sc

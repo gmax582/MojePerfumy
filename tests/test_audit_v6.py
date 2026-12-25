@@ -243,7 +243,7 @@ def test_scento_propagates_detail_error():
     mock_http = MagicMock()
     search_res = MagicMock(
         ok=True,
-        text=json.dumps({"results": [{"house": "Dior", "name": "Sauvage", "page": "https://www.scento.com/perfume/dior-sauvage"}]}),
+        text=json.dumps({"detail": {"matches": [{"house": "Dior", "name": "Sauvage", "page": "https://www.scento.com/perfume/dior-sauvage"}]}}),
         blocked_reason="",
         error="",
     )

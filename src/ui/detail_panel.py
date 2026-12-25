@@ -1293,7 +1293,7 @@ class PerfumeDetailPanel(DetailPanelParfumoMixin, DetailPanelSectionsMixin, QWid
         self._ph_url_edit.clear()
         self._ph_err_lbl.hide()
         self._perfume.clear_perfumehub_fields()
-        self._perfume.enrichment_sources = [s for s in self._perfume.enrichment_sources if s != "PerfumeHub"]
+        self._perfume.enrichment_sources = [s for s in self._perfume.enrichment_sources if s.casefold() != "perfumehub"]
         self._metrics_dirty = True
         self._render_header_and_links(self._perfume, update_name=False)
         self._render_price_section(self._perfume, preserve_url_input=False)

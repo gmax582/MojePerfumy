@@ -51,10 +51,20 @@ class _PickPerfumeDialog(QDialog):
         stats_by_id: dict[int, PerfumeRatingStats],
         *,
         exclude_ids: set[int] | None = None,
+        flagged_excluded_ids: set[int] | None = None,
+        extra_candidates: list[Perfume] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._candidates = [p for p in candidates if p.id is not None and int(p.id) not in (exclude_ids or set())]
+        self._exclude_ids = set(exclude_ids or ())
+        self._flagged_excluded_ids = {int(x) for x in (flagged_excluded_ids or ())}
+        self._base_candidates = [p for p in candidates if p.id is not None and int(p.id) not in self._exclude_ids]
+        base_pids = {int(p.id) for p in self._base_candidates if p.id is not None}
+        self._extra_candidates = [
+            p for p in (extra_candidates or ())
+            if p.id is not None and int(p.id) not in self._exclude_ids and int(p.id) not in base_pids
+        ]
+        self._candidates = list(self._base_candidates)
         self._stats_by_id = stats_by_id
         self.selected_perfume_id: int | None = None
 
@@ -77,6 +87,12 @@ class _PickPerfumeDialog(QDialog):
         self._chk_untested = QCheckBox("Tylko nieprzetestowane (0 testów)")
         self._chk_untested.toggled.connect(self._refill)
         flt_row.addWidget(self._chk_untested)
+        self._chk_other_lists: QCheckBox | None = None
+        if self._extra_candidates:
+            self._chk_other_lists = QCheckBox("Inne listy")
+            self._chk_other_lists.setToolTip("Uwzględnij też zapachy spoza bieżącego filtra puli")
+            self._chk_other_lists.toggled.connect(self._refill)
+            flt_row.addWidget(self._chk_other_lists)
         flt_row.addStretch()
         self._sort_combo = QComboBox()
         self._sort_combo.addItem("Sortuj: Domyślne", "default")
@@ -115,6 +131,12 @@ class _PickPerfumeDialog(QDialog):
         q = normalize_search_text(self._search.text())
         only_untested = self._chk_untested.isChecked()
         sort_mode = str(self._sort_combo.currentData() or "default")
+        include_extra = bool(self._chk_other_lists is not None and self._chk_other_lists.isChecked())
+        self._candidates = (
+            [*self._base_candidates, *self._extra_candidates]
+            if include_extra
+            else list(self._base_candidates)
+        )
 
         filtered: list[Perfume] = []
         for p in self._candidates:
@@ -166,7 +188,8 @@ class _PickPerfumeDialog(QDialog):
                 continue
             st = self._stats_by_id.get(int(p.id))
             meta = f"{st.display_score} pkt · {st.sessions_count} test." if (st and st.sessions_count > 0) else "nowy"
-            item = QListWidgetItem(f"{p.display_title}  ({meta})")
+            excl_mark = "  [wykluczony]" if int(p.id) in self._flagged_excluded_ids else ""
+            item = QListWidgetItem(f"{p.display_title}  ({meta}){excl_mark}")
             item.setData(Qt.ItemDataRole.UserRole, int(p.id))
             self._list.addItem(item)
         if self._list.count() > 0:
@@ -421,6 +444,11 @@ class HeadToHeadDialog(QDialog):
             empty.setProperty("muted", True)
             vl.addWidget(empty, 1)
         else:
+            self._h2h_search = QLineEdit()
+            self._h2h_search.setPlaceholderText("🔎 Filtruj rywali...")
+            self._h2h_search.setClearButtonEnabled(True)
+            self._h2h_search.textChanged.connect(self._apply_h2h_filter)
+            vl.addWidget(self._h2h_search)
             tbl = QTableWidget(len(records), 5)
             self._tbl = tbl
             tbl.setHorizontalHeaderLabels(["Rywal", "Wygrane", "Porażki", "Remisy", "Bilans"])
@@ -484,11 +512,21 @@ class HeadToHeadDialog(QDialog):
             self._tbl.selectRow(0)
             self._sync_rematch_btn()
 
+    def _apply_h2h_filter(self) -> None:
+        if self._tbl is None or not hasattr(self, "_h2h_search"):
+            return
+        q = self._h2h_search.text().strip().casefold()
+        for r in range(self._tbl.rowCount()):
+            it = self._tbl.item(r, 0)
+            txt = it.text().casefold() if it is not None else ""
+            self._tbl.setRowHidden(r, bool(q and q not in txt))
+        self._sync_rematch_btn()
+
     def _selected_opponent_id(self) -> int | None:
         if self._tbl is None:
             return None
         row = self._tbl.currentRow()
-        if row < 0:
+        if row < 0 or self._tbl.isRowHidden(row):
             return None
         it = self._tbl.item(row, 0)
         if it is None:

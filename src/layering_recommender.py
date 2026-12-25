@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from src.models import Perfume
 from src.scent_vectors import build_accord_vector, build_note_set, cosine_similarity, jaccard_similarity, vector_norm
-from src.text_utils import normalize_key
+from src.text_utils import canonicalize_scent_token
 
 _FRESH_ACCORDS = frozenset(
     {
@@ -45,7 +45,7 @@ def _norm_note_map(notes: Sequence[str]) -> dict[str, str]:
     for n in notes:
         if not n:
             continue
-        k = normalize_key(n)
+        k = canonicalize_scent_token(n)
         if k and k not in out:
             out[k] = n.strip()
     return out

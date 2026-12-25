@@ -460,13 +460,13 @@ def parse_perfumehub_search_html(html: str, query: str) -> list[CandidateLink]:
     return sorted(candidates.values(), key=lambda c: c.score, reverse=True)
 
 
-def search_perfumehub_candidates(
+def search_perfumehub_candidates_ex(
     http: HttpClient,
     query: str,
     *,
     fallback_queries: Iterable[str] = (),
-) -> list[CandidateLink]:
-    """Wyszukuje pasujące produkty w wyszukiwarce PerfumeHub.pl (/search?q=...)."""
+) -> tuple[list[CandidateLink], str, str, bool]:
+    """Wyszukuje oferty na perfumehub.pl i zwraca (kandydaci, blocked_reason, error, cancelled)."""
     raw_queries: list[str] = []
     seen_q: set[str] = set()
 
@@ -490,14 +490,22 @@ def search_perfumehub_candidates(
             _add_q(fq_ascii)
 
     best_by_url: dict[str, CandidateLink] = {}
+    last_blocked = ""
+    last_error = ""
+    cancelled = False
     for q_try in raw_queries[:4]:
         res = http.get(
             "https://perfumehub.pl/search",
             params={"q": q_try},
             headers=DEFAULT_HEADERS,
         )
+        if res.cancelled is True or getattr(http, "is_cancelled", False) is True:
+            cancelled = True
+            break
         if not res.ok or not res.text:
-            if res.error or res.blocked_reason:
+            if res.blocked_reason or res.error or res.status_code >= 500:
+                last_blocked = res.blocked_reason or ""
+                last_error = res.error or (f"HTTP {res.status_code}" if res.status_code >= 500 else "")
                 break
             continue
         # Zawsze oceniaj kandydatów względem oryginalnego `query` (zachowuje kary za złą koncentrację/flankera i `img[alt]`)
@@ -508,4 +516,17 @@ def search_perfumehub_candidates(
         if best_by_url and max(c.score for c in best_by_url.values()) >= 0.78:
             break
 
-    return sorted(best_by_url.values(), key=lambda c: c.score, reverse=True)
+    return sorted(best_by_url.values(), key=lambda c: c.score, reverse=True), last_blocked, last_error, cancelled
+
+
+def search_perfumehub_candidates(
+    http: HttpClient,
+    query: str,
+    *,
+    fallback_queries: Iterable[str] = (),
+) -> list[CandidateLink]:
+    """Wyszukuje oferty na perfumehub.pl (wrapper zwracający samą listę kandydatów)."""
+    cands, _blocked, _err, _cancelled = search_perfumehub_candidates_ex(
+        http, query, fallback_queries=fallback_queries
+    )
+    return cands

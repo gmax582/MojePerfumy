@@ -7,7 +7,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from src.db_schema import utc_now_iso
+from src.db_schema import iter_chunks, utc_now_iso
+
+VALID_TOURNAMENT_SIZES: tuple[int, ...] = (2, 4, 8, 16, 32)
+VALID_TOURNAMENT_SEEDINGS: tuple[str, ...] = ("bt", "rating", "tier", "random")
 
 
 @dataclass
@@ -44,6 +47,36 @@ class TournamentsDatabaseMixin:
 
         def _resolve_profile_id(self, profile_id: int | None = None) -> int: ...
 
+    def _validate_tournament_perfumes_in_tx(
+        self,
+        pid: int,
+        matches: Sequence[TournamentMatch],
+        *,
+        champion_id: int | None = None,
+    ) -> None:
+        ref_ids: set[int] = set()
+        for m in matches:
+            if m.winner_id is not None and m.winner_id not in (m.perfume_a_id, m.perfume_b_id):
+                raise ValueError(f"Zwycięzca meczu ({m.winner_id}) musi być jednym z uczestników.")
+            for val in (m.perfume_a_id, m.perfume_b_id, m.winner_id):
+                if val is not None:
+                    ref_ids.add(int(val))
+        if champion_id is not None:
+            ref_ids.add(int(champion_id))
+        if not ref_ids:
+            return
+        valid_ids: set[int] = set()
+        for chunk in iter_chunks(sorted(ref_ids)):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT id FROM perfumes WHERE profile_id = ? AND id IN ({placeholders})",
+                (pid, *chunk),
+            ).fetchall()
+            valid_ids.update(int(r["id"]) for r in rows)
+        missing = sorted(ref_ids - valid_ids)
+        if missing:
+            raise ValueError(f"Perfum o ID {missing[0]} nie należy do profilu {pid}.")
+
     def create_tournament(
         self,
         name: str,
@@ -55,13 +88,20 @@ class TournamentsDatabaseMixin:
         profile_id: int | None = None,
     ) -> TournamentRecord:
         pid = self._resolve_profile_id(profile_id)
+        t_size = int(size)
+        if t_size not in VALID_TOURNAMENT_SIZES:
+            raise ValueError(f"Nieprawidłowy rozmiar turnieju: {size!r}")
+        clean_seeding = (seeding or "bt").strip()[:24]
+        if clean_seeding not in VALID_TOURNAMENT_SEEDINGS:
+            raise ValueError(f"Nieprawidłowe rozstawienie turnieju: {seeding!r}")
         now = utc_now_iso()
         clean_name = (name or "Turniej").strip()[:80]
         with self._conn:
+            self._validate_tournament_perfumes_in_tx(pid, matches)
             cur = self._conn.execute(
                 "INSERT INTO tournaments (profile_id, name, size, seeding, champion_id, feed_arena, created_at) "
                 "VALUES (?, ?, ?, ?, NULL, ?, ?)",
-                (pid, clean_name, int(size), (seeding or "bt")[:24], 1 if feed_arena else 0, now),
+                (pid, clean_name, t_size, clean_seeding, 1 if feed_arena else 0, now),
             )
             tid = int(cur.lastrowid)
             self._conn.executemany(
@@ -130,7 +170,8 @@ class TournamentsDatabaseMixin:
                 (int(tournament_id), pid),
             ).fetchone()
             if owner is None:
-                return
+                raise ValueError(f"Turniej o ID {tournament_id} nie należy do profilu {pid}.")
+            self._validate_tournament_perfumes_in_tx(pid, matches, champion_id=champion_id)
             self._conn.execute(
                 "UPDATE tournaments SET champion_id = ? WHERE id = ? AND profile_id = ?",
                 (champion_id, int(tournament_id), pid),

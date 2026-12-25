@@ -16,6 +16,7 @@ _STRONG_CF_MARKERS: tuple[str, ...] = (
 )
 _TITLE_BLOCK_MARKERS: tuple[str, ...] = (
     "just a moment...",
+    "just a moment…",
     "access denied",
     "too many requests",
     "attention required!",
@@ -38,9 +39,9 @@ def is_soft_blocked(html: str) -> bool:
     head_low = html[:4000].lower()
     if any(marker in head_low for marker in _STRONG_CF_MARKERS):
         return True
-    m_title = _TITLE_RE.search(head_low)
+    m_title = _TITLE_RE.search(html[:16000].lower())
     if m_title is not None:
         title_txt = m_title.group(1)
         if any(marker in title_txt for marker in _TITLE_BLOCK_MARKERS):
             return True
-    return len(html) < 4096 and ("access denied" in head_low or "too many requests" in head_low)
+    return len(html) < 8192 and ("access denied" in head_low or "too many requests" in head_low)

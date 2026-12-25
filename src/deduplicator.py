@@ -106,6 +106,7 @@ _FILLER_TOKENS = frozenset(
 _STRONG_FLANKER_TOKENS = frozenset(
     {
         "elixir",
+        "electrique",
         "extrait",
         "intense",
         "intensely",

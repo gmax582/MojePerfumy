@@ -164,6 +164,11 @@ def _validate_and_stage_restore_db(src: Path) -> sqlite3.Connection:
                 "WHERE t.perfume_id IS NOT NULL AND t.profile_id != p.profile_id",
                 "transactions → perfumes",
             ),
+            (
+                "SELECT COUNT(*) FROM transactions t JOIN shops s ON s.id = t.shop_id "
+                "WHERE t.shop_id IS NOT NULL AND t.profile_id != s.profile_id",
+                "transactions → shops",
+            ),
             ("SELECT COUNT(*) FROM price_alerts WHERE profile_id NOT IN (SELECT id FROM profiles)", "price_alerts → profiles"),
             (
                 "SELECT COUNT(*) FROM price_alerts pa JOIN perfumes p ON p.id = pa.perfume_id "

@@ -466,12 +466,17 @@ class WearLogTab(QWidget):
         self._cal_scroll.setFixedHeight(self._calendar.sizeHint().height() + 18)
         root.addWidget(self._cal_scroll)
         self._sync_calendar_nav_buttons()
-        QTimer.singleShot(
-            0,
-            lambda: self._cal_scroll.horizontalScrollBar().setValue(
-                self._cal_scroll.horizontalScrollBar().maximum()
-            ),
-        )
+        def _scroll_cal_to_end() -> None:
+            cal_scroll = getattr(self, "_cal_scroll", None)
+            if cal_scroll is None:
+                return
+            try:
+                sb = cal_scroll.horizontalScrollBar()
+                sb.setValue(sb.maximum())
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(0, _scroll_cal_to_end)
         root.addWidget(self.table, 1)
 
     def _sync_calendar_nav_buttons(self) -> None:

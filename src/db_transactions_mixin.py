@@ -62,6 +62,58 @@ class TransactionsDatabaseMixin:
             shop_name=str(row["shop_name"] or "") if "shop_name" in keys else "",
         )
 
+    def _validate_tx_fields(self, tx: LedgerTransaction, pid: int) -> tuple[str, str, float, float | None, str, int | None, int | None]:
+        raw_type = (tx.tx_type or "").strip()
+        if not raw_type:
+            tx_type = "buy"
+        elif raw_type in VALID_TX_TYPES:
+            tx_type = raw_type
+        else:
+            raise ValueError(f"Nieprawidłowy typ transakcji: {tx.tx_type!r}")
+        raw_status = (tx.status or "").strip()
+        if not raw_status:
+            status = "completed"
+        elif raw_status in VALID_TX_STATUSES:
+            status = raw_status
+        else:
+            raise ValueError(f"Nieprawidłowy status transakcji: {tx.status!r}")
+        amount = float(tx.amount_pln)
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError("Kwota transakcji musi być nieujemną liczbą.")
+        vol: float | None = None
+        if tx.volume_ml is not None:
+            raw_vol = float(tx.volume_ml)
+            if not math.isfinite(raw_vol):
+                raise ValueError("Pojemność transakcji musi być skończoną liczbą.")
+            if raw_vol > 0:
+                vol = round(raw_vol, 2)
+        today_str = datetime.now(tz=UTC).astimezone().date().isoformat()
+        raw_date = (tx.tx_date or today_str).strip()[:20]
+        try:
+            if len(raw_date) == 10:
+                datetime.strptime(raw_date, "%Y-%m-%d").replace(tzinfo=UTC)
+            else:
+                datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"Nieprawidłowy format daty transakcji: {tx.tx_date!r}") from exc
+        perf_id = int(tx.perfume_id) if tx.perfume_id is not None else None
+        if perf_id is not None:
+            owner_p = self._conn.execute(
+                "SELECT 1 FROM perfumes WHERE id = ? AND profile_id = ?",
+                (perf_id, pid),
+            ).fetchone()
+            if owner_p is None:
+                raise ValueError(f"Perfum o ID {perf_id} nie należy do profilu {pid}.")
+        shop_id = int(tx.shop_id) if tx.shop_id is not None else None
+        if shop_id is not None:
+            owner_s = self._conn.execute(
+                "SELECT 1 FROM shops WHERE id = ? AND profile_id = ?",
+                (shop_id, pid),
+            ).fetchone()
+            if owner_s is None:
+                raise ValueError(f"Sklep o ID {shop_id} nie należy do profilu {pid}.")
+        return tx_type, status, round(amount, 2), vol, raw_date, perf_id, shop_id
+
     def add_transaction(
         self,
         tx: LedgerTransaction,
@@ -69,16 +121,9 @@ class TransactionsDatabaseMixin:
         profile_id: int | None = None,
     ) -> LedgerTransaction:
         pid = self._resolve_profile_id(profile_id)
-        tx_type = tx.tx_type if tx.tx_type in VALID_TX_TYPES else "buy"
-        status = tx.status if tx.status in VALID_TX_STATUSES else "completed"
-        amount = float(tx.amount_pln)
-        if not math.isfinite(amount) or amount < 0:
-            raise ValueError("Kwota transakcji musi być nieujemną liczbą.")
-        vol = float(tx.volume_ml) if (tx.volume_ml is not None and math.isfinite(tx.volume_ml) and tx.volume_ml > 0) else None
-        today_str = datetime.now(tz=UTC).astimezone().date().isoformat()
-        tx_date = (tx.tx_date or today_str).strip()[:20]
         now = utc_now_iso()
         with self._conn:
+            tx_type, status, amount, vol, tx_date, perf_id, shop_id = self._validate_tx_fields(tx, pid)
             cur = self._conn.execute(
                 """
                 INSERT INTO transactions (
@@ -89,13 +134,13 @@ class TransactionsDatabaseMixin:
                 """,
                 (
                     pid,
-                    int(tx.perfume_id) if tx.perfume_id is not None else None,
-                    int(tx.shop_id) if tx.shop_id is not None else None,
+                    perf_id,
+                    shop_id,
                     (tx.perfume_name_snapshot or "").strip()[:160],
                     tx_type,
                     status,
-                    round(amount, 2),
-                    round(vol, 2) if vol is not None else None,
+                    amount,
+                    vol,
                     tx_date,
                     (tx.batch_code or "").strip()[:48],
                     (tx.tracking_note or "").strip()[:240],
@@ -151,15 +196,8 @@ class TransactionsDatabaseMixin:
         profile_id: int | None = None,
     ) -> LedgerTransaction | None:
         pid = self._resolve_profile_id(profile_id)
-        tx_type = tx.tx_type if tx.tx_type in VALID_TX_TYPES else "buy"
-        status = tx.status if tx.status in VALID_TX_STATUSES else "completed"
-        amount = float(tx.amount_pln)
-        if not math.isfinite(amount) or amount < 0:
-            raise ValueError("Kwota transakcji musi być nieujemną liczbą.")
-        vol = float(tx.volume_ml) if (tx.volume_ml is not None and math.isfinite(tx.volume_ml) and tx.volume_ml > 0) else None
-        today_str = datetime.now(tz=UTC).astimezone().date().isoformat()
-        tx_date = (tx.tx_date or today_str).strip()[:20]
         with self._conn:
+            tx_type, status, amount, vol, tx_date, perf_id, shop_id = self._validate_tx_fields(tx, pid)
             cur = self._conn.execute(
                 """
                 UPDATE transactions
@@ -168,13 +206,13 @@ class TransactionsDatabaseMixin:
                 WHERE id = ? AND profile_id = ?
                 """,
                 (
-                    int(tx.perfume_id) if tx.perfume_id is not None else None,
-                    int(tx.shop_id) if tx.shop_id is not None else None,
+                    perf_id,
+                    shop_id,
                     (tx.perfume_name_snapshot or "").strip()[:160],
                     tx_type,
                     status,
-                    round(amount, 2),
-                    round(vol, 2) if vol is not None else None,
+                    amount,
+                    vol,
                     tx_date,
                     (tx.batch_code or "").strip()[:48],
                     (tx.tracking_note or "").strip()[:240],
@@ -194,7 +232,9 @@ class TransactionsDatabaseMixin:
         profile_id: int | None = None,
     ) -> bool:
         pid = self._resolve_profile_id(profile_id)
-        clean_status = status if status in VALID_TX_STATUSES else "completed"
+        clean_status = (status or "").strip()
+        if clean_status not in VALID_TX_STATUSES:
+            raise ValueError(f"Nieprawidłowy status transakcji: {status!r}")
         with self._conn:
             cur = self._conn.execute(
                 "UPDATE transactions SET status = ? WHERE id = ? AND profile_id = ?",

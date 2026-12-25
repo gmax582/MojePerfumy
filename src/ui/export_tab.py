@@ -490,10 +490,16 @@ class ExportTab(QWidget):
                 idx_f = self._fmt_combo.findData("json")
                 if idx_f >= 0:
                     self._fmt_combo.setCurrentIndex(idx_f)
+                self._populate_templates("json")
+                self._on_template_changed()
                 self.set_json_export_options(UI_DEFAULT_JSON_EXPORT_FIELDS, omit_empty=False, include_extras=True)
-                self._chk_csv_decimal_comma.setChecked(
-                    self._get_setting("export_csv_decimal_comma", "1") == "1"
-                )
+                self._chk_csv_decimal_comma.blockSignals(True)
+                try:
+                    self._chk_csv_decimal_comma.setChecked(
+                        self._get_setting("export_csv_decimal_comma", "1") == "1"
+                    )
+                finally:
+                    self._chk_csv_decimal_comma.blockSignals(False)
             finally:
                 self._loading_prefs = False
             return
@@ -573,14 +579,12 @@ class ExportTab(QWidget):
             return False
         if self._preview_edit.find(query):
             self._find_status_lbl.setText("")
-            self._preview_edit.setFocus()
             return True
         cursor = self._preview_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.Start)
         self._preview_edit.setTextCursor(cursor)
         if self._preview_edit.find(query):
             self._find_status_lbl.setText("Od góry")
-            self._preview_edit.setFocus()
             return True
         full = self._last_full_text or ""
         if len(full) > MAX_PREVIEW_CHARS and query.casefold() in full.casefold():

@@ -40,6 +40,7 @@ class GiftIdea:
 
     perfume: Perfume
     i_own_it: bool = False
+    already_on_my_wishlist: bool = False
 
 
 @dataclass
@@ -433,7 +434,8 @@ def compare_profiles(
     gifts: list[GiftIdea] = []
     for other_w in other_wish_list:
         i_own = _find_best_index_match(other_w, my_owned_idx) is not None
-        gifts.append(GiftIdea(perfume=other_w, i_own_it=i_own))
+        on_my_wish = _find_best_index_match(other_w, my_wish_idx) is not None
+        gifts.append(GiftIdea(perfume=other_w, i_own_it=i_own, already_on_my_wishlist=on_my_wish))
 
     return ProfileComparisonReport(
         my_profile=my_profile,
@@ -468,7 +470,10 @@ def format_gift_wishlist_text(other_profile_name: str, gifts: Iterable[GiftIdea]
         if p.tier:
             meta.append(f"Tier {p.tier}")
         if p.price:
-            meta.append(p.price)
+            price_txt = p.price.strip()
+            has_currency = any(sym in price_txt.casefold() for sym in ("zł", "zl", "pln", "€", "eur", "$", "usd", "£", "gbp"))
+            is_num_only = bool(price_txt.replace(",", ".").replace(" ", "").replace(".", "", 1).isdigit())
+            meta.append(f"{price_txt} zł" if (is_num_only and not has_currency) else price_txt)
         elif p.metrics.perfumehub_best_per_100ml:
             meta.append(f"~{p.metrics.perfumehub_best_per_100ml:.0f} zł/100ml")
         if p.user_rating > 0:

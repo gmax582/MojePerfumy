@@ -86,8 +86,10 @@ class RankingDatabaseMixin:
         """Zapisuje nową sesję testową (test w toku lub zakończony) w bazie SQLite."""
         pid = self._resolve_profile_id(profile_id)
         status = session.status if session.status in VALID_SESSION_STATUSES else "active"
-        if len(session.items) < 2:
-            raise ValueError("Sesja testowa musi zawierać co najmniej 2 perfumy.")
+        if not (2 <= len(session.items) <= 4):
+            raise ValueError("Sesja testowa musi zawierać od 2 do 4 perfum.")
+        if status == "completed" and not any(it.rank_place is not None and int(it.rank_place) >= 1 for it in session.items):
+            raise ValueError("Zakończona sesja testowa musi mieć przyznane co najmniej jedno miejsce.")
         now = utc_now_iso()
         created_at = session.created_at or now
         completed_at = (session.completed_at or now) if status == "completed" else ""
@@ -131,8 +133,10 @@ class RankingDatabaseMixin:
         pid = self._resolve_profile_id(profile_id)
         sid = int(session.id)
         status = session.status if session.status in VALID_SESSION_STATUSES else "active"
-        if len(session.items) < 2:
-            raise ValueError("Sesja testowa musi zawierać co najmniej 2 perfumy.")
+        if not (2 <= len(session.items) <= 4):
+            raise ValueError("Sesja testowa musi zawierać od 2 do 4 perfum.")
+        if status == "completed" and not any(it.rank_place is not None and int(it.rank_place) >= 1 for it in session.items):
+            raise ValueError("Zakończona sesja testowa musi mieć przyznane co najmniej jedno miejsce.")
         now = utc_now_iso()
         completed_at = (session.completed_at or now) if status == "completed" else ""
         group_size = max(2, min(4, int(session.group_size or len(session.items))))
@@ -213,7 +217,7 @@ class RankingDatabaseMixin:
                     )
                 )
 
-        return [
+        sessions = [
             RankingSession(
                 id=int(r["id"]),
                 profile_id=int(r["profile_id"]),
@@ -228,6 +232,10 @@ class RankingDatabaseMixin:
             )
             for r in rows
         ]
+        from src.ranking_engine import _session_sort_key  # noqa: PLC0415
+
+        sessions.sort(key=_session_sort_key, reverse=True)
+        return sessions
 
     def delete_ranking_session(self, session_id: int, *, profile_id: int | None = None) -> bool:
         pid = self._resolve_profile_id(profile_id)
@@ -277,7 +285,7 @@ class RankingDatabaseMixin:
             return 0
         with self._conn:
             cur = self._conn.executemany(
-                "UPDATE perfumes SET tier = ?, updated_at = ? WHERE id = ? AND profile_id = ?",
-                params,
+                "UPDATE perfumes SET tier = ?, updated_at = ? WHERE id = ? AND profile_id = ? AND tier != ?",
+                [(t, now, pid_i, prof_i, t) for t, now, pid_i, prof_i in params],
             )
         return cur.rowcount

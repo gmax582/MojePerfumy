@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -44,10 +45,19 @@ class GiftsDatabaseMixin:
             created_at=str(row["created_at"] or ""),
         )
 
+    @staticmethod
+    def _clean_budget(raw: float | None) -> float | None:
+        if raw is None:
+            return None
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError("Budżet prezentowy musi być skończoną liczbą.")
+        return round(val, 2) if val > 0 else None
+
     def add_gift_recipient(self, rec: GiftRecipient, *, profile_id: int | None = None) -> GiftRecipient:
         pid = self._resolve_profile_id(profile_id)
         now = utc_now_iso()
-        bud = round(float(rec.budget_pln), 2) if (rec.budget_pln is not None and rec.budget_pln > 0) else None
+        bud = self._clean_budget(rec.budget_pln)
         with self._conn:
             cur = self._conn.execute(
                 """
@@ -77,7 +87,7 @@ class GiftsDatabaseMixin:
         profile_id: int | None = None,
     ) -> GiftRecipient | None:
         pid = self._resolve_profile_id(profile_id)
-        bud = round(float(rec.budget_pln), 2) if (rec.budget_pln is not None and rec.budget_pln > 0) else None
+        bud = self._clean_budget(rec.budget_pln)
         with self._conn:
             cur = self._conn.execute(
                 """

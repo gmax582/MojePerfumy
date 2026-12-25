@@ -110,6 +110,7 @@ class SidebarProfileCard(QFrame):
         super().__init__(parent)
         self._palette = palette
         self._profile = profile
+        self._pressed = False
         self.setObjectName("SidebarProfileCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -163,8 +164,15 @@ class SidebarProfileCard(QFrame):
         self._palette = palette
         self._avatar.set_avatar(border_color=palette.border_strong)
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+        super().mousePressEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+        was_pressed = self._pressed
+        self._pressed = False
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
             self.clicked.emit()
         super().mouseReleaseEvent(event)
 
@@ -195,6 +203,7 @@ class ProfileTileCard(QFrame):
         super().__init__(parent)
         self._profile = profile
         self._can_delete = can_delete
+        self._pressed = False
         self.setProperty("profileTile", True)
         self.setProperty("currentProfile", is_current)
         self.setMinimumSize(206, 228)
@@ -247,8 +256,16 @@ class ProfileTileCard(QFrame):
         name_lbl = plain_label(profile.name)
         name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         name_lbl.setWordWrap(True)
+        name_lbl.setMaximumWidth(196)
+        name_font = QFont("Segoe UI")
+        name_font.setBold(True)
+        name_font.setPixelSize(15)
+        name_lbl.setFont(name_font)
+        if " " not in profile.name and name_lbl.fontMetrics().horizontalAdvance(profile.name) > 192:
+            name_lbl.setText(name_lbl.fontMetrics().elidedText(profile.name, Qt.TextElideMode.ElideRight, 192))
+            name_lbl.setToolTip(plain_tooltip(profile.name))
         name_lbl.setStyleSheet("font-size: 15px; font-weight: 700; background: transparent;")
-        vl.addWidget(name_lbl)
+        vl.addWidget(name_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
         if profile.owned_count == 0 and profile.wishlist_count == 0 and profile.shop_count == 0 and profile.shops_count == 0:
             stats_txt = "Nowa, pusta kolekcja"
@@ -259,6 +276,8 @@ class ProfileTileCard(QFrame):
                 stats_txt += f" · {profile.shops_count} {shop_word} ({profile.shop_count})"
             elif profile.shop_count > 0:
                 stats_txt += f" · {profile.shop_count} w sklepie"
+            elif profile.shops_count == 1:
+                stats_txt += " · 1 pusty sklep"
         stats_lbl = plain_label(stats_txt)
         stats_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         stats_lbl.setWordWrap(True)
@@ -285,8 +304,15 @@ class ProfileTileCard(QFrame):
         act_del.triggered.connect(lambda: self.deleteRequested.emit(int(self._profile.id)))
         menu.exec(self._menu_btn.mapToGlobal(self._menu_btn.rect().bottomLeft()))
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and not self._menu_btn.geometry().contains(event.position().toPoint()):
+            self._pressed = True
+        super().mousePressEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._profile.id is not None:
+        was_pressed = self._pressed
+        self._pressed = False
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self._profile.id is not None:
             pos = event.position().toPoint()
             if self.rect().contains(pos) and not self._menu_btn.geometry().contains(pos):
                 self.selected.emit(int(self._profile.id))
@@ -307,6 +333,7 @@ class AddProfileTileCard(QFrame):
 
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._pressed = False
         self.setProperty("profileTile", True)
         self.setProperty("addTile", True)
         self.setMinimumSize(206, 228)
@@ -341,8 +368,15 @@ class AddProfileTileCard(QFrame):
         vl.addWidget(sub)
         vl.addStretch()
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+        super().mousePressEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+        was_pressed = self._pressed
+        self._pressed = False
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
             self.clicked.emit()
         super().mouseReleaseEvent(event)
 

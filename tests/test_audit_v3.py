@@ -84,7 +84,8 @@ def test_wear_analytics_latest_non_start_and_negative_tz():
         db.add_perfume_note(p.id, "Starsza uwaga", entry_type="note", created_at="2026-04-01T10:00:00")
         db.add_perfume_note(p.id, "Nowsza uwaga", entry_type="note", created_at="2026-05-10T18:00:00")
         summary = db.get_wear_analytics()
-        assert summary.last_worn_at[p.id] == "2026-05-10T18:00:00"
+        assert p.id not in summary.last_worn_at
+        assert summary.last_note_at[p.id] == "2026-05-10T18:00:00"
     finally:
         db.close()
 

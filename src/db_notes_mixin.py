@@ -29,7 +29,8 @@ class WearAnalyticsSummary:
     """Zagregowane statystyki realnego noszenia i zmierzonej trwałości z tabeli perfume_notes."""
 
     wear_counts: dict[int, int] = field(default_factory=dict)  # perfume_id -> liczba aplikacji ('start')
-    last_worn_at: dict[int, str] = field(default_factory=dict)  # perfume_id -> ostatni ISO timestamp noszenia
+    last_worn_at: dict[int, str] = field(default_factory=dict)  # perfume_id -> ostatni ISO timestamp noszenia ('start')
+    last_note_at: dict[int, str] = field(default_factory=dict)  # perfume_id -> ostatni ISO timestamp dowolnej notatki
     avg_longevity_hours: dict[int, float] = field(default_factory=dict)  # perfume_id -> średnia zmierzona trwałość (h)
     total_notes: int = 0
     total_wears: int = 0
@@ -149,10 +150,14 @@ class NotesDatabaseMixin:
         pid = self._resolve_profile_id(profile_id)
         fields = ["content = ?"]
         params: list[object] = [(content or "").strip()]
-        if entry_type is not None and entry_type in VALID_NOTE_ENTRY_TYPES:
+        if entry_type is not None:
+            if entry_type not in VALID_NOTE_ENTRY_TYPES:
+                raise ValueError(f"Nieprawidłowy typ wpisu notatki: {entry_type!r}")
             fields.append("entry_type = ?")
             params.append(entry_type)
-        if created_at is not None and created_at.strip():
+        if created_at is not None:
+            if not created_at.strip():
+                raise ValueError("Data/czas notatki nie może być pusta.")
             fields.append("created_at = ?")
             params.append(_canonical_note_timestamp(created_at))
         params.extend([int(note_id), pid])
@@ -265,6 +270,7 @@ class NotesDatabaseMixin:
 
         wear_counts: Counter[int] = Counter()
         last_worn_at: dict[int, str] = {}
+        last_note_at: dict[int, str] = {}
         avg_longevity: dict[int, float] = {}
 
         for perf_id, items in by_perfume.items():
@@ -299,9 +305,7 @@ class NotesDatabaseMixin:
                         _flush_span(cur_max_span_sec)
                         cur_start_dt = None
                         cur_max_span_sec = 0.0
-                if wear_counts[perf_id] == 0:
-                    # Gdy brak wpisów 'start', pamiętaj NAJNOWSZĄ (ostatnią w porządku chronologicznym) notatkę
-                    last_worn_at[perf_id] = ts_raw
+                last_note_at[perf_id] = ts_raw
 
             if cur_start_dt is not None:
                 _flush_span(cur_max_span_sec)
@@ -311,6 +315,7 @@ class NotesDatabaseMixin:
         return WearAnalyticsSummary(
             wear_counts=dict(wear_counts),
             last_worn_at=last_worn_at,
+            last_note_at=last_note_at,
             avg_longevity_hours=avg_longevity,
             total_notes=len(rows),
             total_wears=sum(wear_counts.values()),

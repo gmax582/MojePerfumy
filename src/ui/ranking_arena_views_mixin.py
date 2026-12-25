@@ -591,6 +591,8 @@ class RankingArenaViewsMixin:
         rows = sorted({idx.row() for idx in self.ranking_table.selectionModel().selectedRows()})
         ids: list[int] = []
         for r in rows:
+            if self.ranking_table.isRowHidden(r):
+                continue
             cell = self.ranking_table.item(r, 0)
             if cell is not None:
                 pid = cell.data(Qt.ItemDataRole.UserRole)
@@ -625,6 +627,15 @@ class RankingArenaViewsMixin:
             for idx, pid in enumerate(ids)
         ]
         self._session_note_edit.clear()
+        new_gs = len(ids)
+        idx_gs = self._group_size_combo.findData(new_gs)
+        if idx_gs >= 0:
+            self._group_size_combo.blockSignals(True)
+            try:
+                self._group_size_combo.setCurrentIndex(idx_gs)
+            finally:
+                self._group_size_combo.blockSignals(False)
+        self._last_group_size = new_gs
         self._render_current_cards()
         self._session_status_lbl.setText(f"⚔️ Dogrywka ręczna ({len(ids)} zapachy) — przyznaj miejsca i zatwierdź wynik.")
         self._subtabs.setCurrentIndex(0)
@@ -888,13 +899,17 @@ class RankingArenaViewsMixin:
         rows = sorted({idx.row() for idx in self.history_table.selectionModel().selectedRows()})
         ids: list[int] = []
         for r in rows:
+            if self.history_table.isRowHidden(r):
+                continue
             cell = self.history_table.item(r, 0)
             if cell is not None and isinstance(cell.data(Qt.ItemDataRole.UserRole), int):
                 ids.append(int(cell.data(Qt.ItemDataRole.UserRole)))
         if not ids:
-            sid = self._selected_history_session_id()
-            if sid is not None:
-                ids.append(sid)
+            row = self.history_table.currentRow()
+            if row >= 0 and not self.history_table.isRowHidden(row):
+                sid = self._selected_history_session_id()
+                if sid is not None:
+                    ids.append(sid)
         return ids
 
     def _clone_selected_history_session(self) -> None:
@@ -929,6 +944,8 @@ class RankingArenaViewsMixin:
             self.toastRequested.emit(message)
 
     def _undo_last_history_delete(self) -> None:
+        from src.db_schema import iter_chunks  # noqa: PLC0415
+
         stack = getattr(self, "_deleted_history_stack", [])
         if stack:
             sessions = stack.pop()
@@ -941,34 +958,44 @@ class RankingArenaViewsMixin:
             return
         self._update_hist_undo_button()
         restored = 0
+        skipped = 0
         for s in sessions:
             if len(s.items) < 2:
+                skipped += 1
                 continue
-            saved = self._db.create_ranking_session(
-                RankingSession(
-                    status=s.status,
-                    group_size=s.group_size,
-                    mode=s.mode,
-                    filter_label=s.filter_label,
-                    notes=s.notes,
-                    created_at=s.created_at,
-                    completed_at=s.completed_at,
-                    items=list(s.items),
+            try:
+                saved = self._db.create_ranking_session(
+                    RankingSession(
+                        status=s.status,
+                        group_size=s.group_size,
+                        mode=s.mode,
+                        filter_label=s.filter_label,
+                        notes=s.notes,
+                        created_at=s.created_at,
+                        completed_at=s.completed_at,
+                        items=list(s.items),
+                    )
                 )
-            )
+            except ValueError:
+                skipped += 1
+                continue
             note_ids = getattr(s, "_linked_note_ids_tmp", None)
             if note_ids and saved.id is not None:
                 with self._db._conn:
-                    placeholders = ",".join("?" for _ in note_ids)
-                    self._db._conn.execute(
-                        f"UPDATE perfume_notes SET session_id = ? WHERE id IN ({placeholders}) AND session_id IS NULL",
-                        [int(saved.id), *[int(nid) for nid in note_ids]],
-                    )
+                    for chunk in iter_chunks([int(nid) for nid in note_ids]):
+                        placeholders = ",".join("?" for _ in chunk)
+                        self._db._conn.execute(
+                            f"UPDATE perfume_notes SET session_id = ? WHERE id IN ({placeholders}) AND session_id IS NULL",
+                            [int(saved.id), *chunk],
+                        )
             restored += 1
             if getattr(s, "_was_blind_tmp", False):
                 self._set_session_blind_flag(saved.id, True)
         self.refresh()
-        self.toastRequested.emit(f"↩ Przywrócono usunięte sesje ({restored})")
+        if skipped:
+            self.toastRequested.emit(f"↩ Przywrócono sesje: {restored} (pominięto {skipped} — brakujące perfumy)")
+        else:
+            self.toastRequested.emit(f"↩ Przywrócono usunięte sesje ({restored})")
 
     def _selected_history_session_id(self) -> int | None:
         row = self.history_table.currentRow()

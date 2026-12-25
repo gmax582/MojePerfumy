@@ -833,7 +833,7 @@ class ProfileCompareDialog(QDialog):
             if self.current_report is not None and self.current_report.other_profile.id is not None:
                 other_pid = int(self.current_report.other_profile.id)
                 self._report_cache.pop(other_pid, None)
-                if any(m.id == perfume.id for m in self.current_report.other_owned):
+                if any(rec.perfume.id == perfume.id for rec in self.current_report.recommendations_to_try):
                     cur_try = int(self._kpi_try_val.text()) if self._kpi_try_val.text().isdigit() else 0
                     self._kpi_try_val.setText(str(cur_try + 1))
             self._status_lbl.setText(f"✓ Dodano „{perfume.display_title}” na Twoją Listę Życzeń.")

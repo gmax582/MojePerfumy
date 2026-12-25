@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from src.db_schema import utc_now_iso
+from src.db_schema import iter_chunks, utc_now_iso
 
 VALID_CAPSULE_KINDS: tuple[str, ...] = ("monthly_tray", "travel")
 
@@ -43,6 +44,40 @@ class CapsulesDatabaseMixin:
 
         def _resolve_profile_id(self, profile_id: int | None = None) -> int: ...
 
+    def _validate_capsule_items_in_tx(self, pid: int, items: Sequence[CapsuleItem]) -> list[tuple[int, str]]:
+        seen: set[int] = set()
+        deduped: list[tuple[int, str]] = []
+        for it in items:
+            perf_id = int(it.perfume_id)
+            if perf_id in seen:
+                continue
+            seen.add(perf_id)
+            deduped.append((perf_id, (it.role_label or "").strip()[:60]))
+        if not deduped:
+            return []
+        valid_ids: set[int] = set()
+        all_ids = [perf_id for perf_id, _ in deduped]
+        for chunk in iter_chunks(all_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT id FROM perfumes WHERE profile_id = ? AND id IN ({placeholders})",
+                (pid, *chunk),
+            ).fetchall()
+            valid_ids.update(int(r["id"]) for r in rows)
+        missing = [perf_id for perf_id in all_ids if perf_id not in valid_ids]
+        if missing:
+            raise ValueError(f"Perfum o ID {missing[0]} nie należy do profilu {pid}.")
+        return deduped
+
+    @staticmethod
+    def _clean_max_total_ml(raw: float | None) -> float | None:
+        if raw is None:
+            return None
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError("Limit pojemności kapsuły musi być skończoną liczbą.")
+        return round(val, 1) if val > 0 else None
+
     def create_capsule(
         self,
         capsule: FragranceCapsule,
@@ -53,8 +88,9 @@ class CapsulesDatabaseMixin:
         kind = capsule.kind if capsule.kind in VALID_CAPSULE_KINDS else "monthly_tray"
         name = (capsule.name or "Nowa kapsuła").strip()[:80]
         now = utc_now_iso()
-        max_ml = float(capsule.max_total_ml) if (capsule.max_total_ml is not None and capsule.max_total_ml > 0) else None
+        max_ml = self._clean_max_total_ml(capsule.max_total_ml)
         with self._conn:
+            validated = self._validate_capsule_items_in_tx(pid, capsule.items)
             cur = self._conn.execute(
                 """
                 INSERT INTO capsules (profile_id, name, kind, season, days, max_total_ml, created_at)
@@ -63,17 +99,10 @@ class CapsulesDatabaseMixin:
                 (pid, name, kind, (capsule.season or "").strip()[:24], max(1, int(capsule.days or 1)), max_ml, now),
             )
             cid = int(cur.lastrowid)
-            seen: set[int] = set()
-            to_insert: list[tuple[int, int, str]] = []
-            for it in capsule.items:
-                if it.perfume_id in seen:
-                    continue
-                seen.add(int(it.perfume_id))
-                to_insert.append((cid, int(it.perfume_id), (it.role_label or "").strip()[:60]))
-            if to_insert:
+            if validated:
                 self._conn.executemany(
                     "INSERT OR IGNORE INTO capsule_items (capsule_id, perfume_id, role_label) VALUES (?, ?, ?)",
-                    to_insert,
+                    [(cid, perf_id, role) for perf_id, role in validated],
                 )
         return self.get_capsule(cid, profile_id=pid)  # type: ignore[return-value]
 
@@ -126,18 +155,12 @@ class CapsulesDatabaseMixin:
             ).fetchone()
             if owner is None:
                 return
+            validated = self._validate_capsule_items_in_tx(pid, items)
             self._conn.execute("DELETE FROM capsule_items WHERE capsule_id = ?", (int(capsule_id),))
-            seen: set[int] = set()
-            to_insert: list[tuple[int, int, str]] = []
-            for it in items:
-                if it.perfume_id in seen:
-                    continue
-                seen.add(int(it.perfume_id))
-                to_insert.append((int(capsule_id), int(it.perfume_id), (it.role_label or "").strip()[:60]))
-            if to_insert:
+            if validated:
                 self._conn.executemany(
                     "INSERT OR IGNORE INTO capsule_items (capsule_id, perfume_id, role_label) VALUES (?, ?, ?)",
-                    to_insert,
+                    [(int(capsule_id), perf_id, role) for perf_id, role in validated],
                 )
 
     def update_capsule(
@@ -149,8 +172,9 @@ class CapsulesDatabaseMixin:
     ) -> FragranceCapsule | None:
         """Aktualizuje metadane kapsuły (nazwa, typ, sezon, dni, limit ml) oraz podmienia listę jej pozycji."""
         pid = self._resolve_profile_id(profile_id)
-        max_ml = float(capsule.max_total_ml) if (capsule.max_total_ml is not None and capsule.max_total_ml > 0) else None
+        max_ml = self._clean_max_total_ml(capsule.max_total_ml)
         with self._conn:
+            validated = self._validate_capsule_items_in_tx(pid, capsule.items)
             cur = self._conn.execute(
                 """
                 UPDATE capsules
@@ -159,10 +183,10 @@ class CapsulesDatabaseMixin:
                 """,
                 (
                     (capsule.name or "Kapsuła").strip()[:80],
-                    capsule.kind if capsule.kind in ("monthly_tray", "travel") else "monthly_tray",
+                    capsule.kind if capsule.kind in VALID_CAPSULE_KINDS else "monthly_tray",
                     (capsule.season or "").strip()[:24],
                     max(1, int(capsule.days or 1)),
-                    round(max_ml, 1) if max_ml is not None else None,
+                    max_ml,
                     int(capsule_id),
                     pid,
                 ),
@@ -170,17 +194,10 @@ class CapsulesDatabaseMixin:
             if cur.rowcount <= 0:
                 return None
             self._conn.execute("DELETE FROM capsule_items WHERE capsule_id = ?", (int(capsule_id),))
-            seen: set[int] = set()
-            to_insert: list[tuple[int, int, str]] = []
-            for it in capsule.items:
-                if it.perfume_id in seen:
-                    continue
-                seen.add(int(it.perfume_id))
-                to_insert.append((int(capsule_id), int(it.perfume_id), (it.role_label or "").strip()[:60]))
-            if to_insert:
+            if validated:
                 self._conn.executemany(
                     "INSERT OR IGNORE INTO capsule_items (capsule_id, perfume_id, role_label) VALUES (?, ?, ?)",
-                    to_insert,
+                    [(int(capsule_id), perf_id, role) for perf_id, role in validated],
                 )
         return self.get_capsule(capsule_id, profile_id=pid)
 

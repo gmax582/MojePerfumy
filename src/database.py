@@ -1005,11 +1005,18 @@ class PerfumeDatabase(
             if old_type == target_list_type and (target_list_type != "shop" or old_shop_id == resolved_shop_id):
                 return
             new_rank = self._next_rank(target_list_type, shop_id=resolved_shop_id, profile_id=prof_id)
-            self._conn.execute(
-                "UPDATE perfumes SET list_type = ?, shop_id = ?, rank_position = ?, updated_at = ? "
-                "WHERE id = ? AND profile_id = ?",
-                (target_list_type, resolved_shop_id, new_rank, _now_iso(), int(perfume_id), prof_id),
-            )
+            if old_type == "owned" and target_list_type != "owned":
+                self._conn.execute(
+                    "UPDATE perfumes SET list_type = ?, shop_id = ?, rank_position = ?, remaining_pct = NULL, updated_at = ? "
+                    "WHERE id = ? AND profile_id = ?",
+                    (target_list_type, resolved_shop_id, new_rank, _now_iso(), int(perfume_id), prof_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE perfumes SET list_type = ?, shop_id = ?, rank_position = ?, updated_at = ? "
+                    "WHERE id = ? AND profile_id = ?",
+                    (target_list_type, resolved_shop_id, new_rank, _now_iso(), int(perfume_id), prof_id),
+                )
             self._reindex_in_tx(old_type, prof_id, shop_id=old_shop_id if old_type == "shop" else None)
 
     @staticmethod
@@ -1026,6 +1033,8 @@ class PerfumeDatabase(
         clone.shop_id = None
         clone.shop_name = ""
         clone.rank_position = 0
+        if src.list_type == "owned" and target_list_type != "owned":
+            clone.remaining_pct = None
         clone.created_at = ""
         clone.updated_at = ""
         clone.enrichment_error = ""
@@ -1287,20 +1296,32 @@ class PerfumeDatabase(
                 resolved_shop_id, _ = self._resolve_shop_in_tx(pid=prof_id, explicit_shop_id=None)
 
             next_rank = self._next_rank(target_list_type, shop_id=resolved_shop_id, profile_id=prof_id)
-            update_params: list[tuple[object, ...]] = []
+            update_params_keep: list[tuple[object, ...]] = []
+            update_params_clear: list[tuple[object, ...]] = []
             for item_id, old_lt, old_sid in to_move:
                 affected_old_buckets.add((old_lt, old_sid if old_lt == "shop" else None))
-                update_params.append((target_list_type, resolved_shop_id, next_rank, now, item_id, prof_id))
+                row_p = (target_list_type, resolved_shop_id, next_rank, now, item_id, prof_id)
+                if old_lt == "owned" and target_list_type != "owned":
+                    update_params_clear.append(row_p)
+                else:
+                    update_params_keep.append(row_p)
                 next_rank += 1
 
-            self._conn.executemany(
-                "UPDATE perfumes SET list_type = ?, shop_id = ?, rank_position = ?, updated_at = ? "
-                "WHERE id = ? AND profile_id = ?",
-                update_params,
-            )
+            if update_params_keep:
+                self._conn.executemany(
+                    "UPDATE perfumes SET list_type = ?, shop_id = ?, rank_position = ?, updated_at = ? "
+                    "WHERE id = ? AND profile_id = ?",
+                    update_params_keep,
+                )
+            if update_params_clear:
+                self._conn.executemany(
+                    "UPDATE perfumes SET list_type = ?, shop_id = ?, rank_position = ?, remaining_pct = NULL, updated_at = ? "
+                    "WHERE id = ? AND profile_id = ?",
+                    update_params_clear,
+                )
             for old_lt, old_sid in affected_old_buckets:
                 self._reindex_in_tx(old_lt, prof_id, shop_id=old_sid)
-        return len(update_params)
+        return len(update_params_keep) + len(update_params_clear)
 
     def bulk_delete_perfumes(
         self,

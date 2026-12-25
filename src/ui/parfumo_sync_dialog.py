@@ -88,7 +88,7 @@ def _effective_fragrantica_url(perfume: Perfume) -> str:
 
 def _missing_fragrantica_data(perfume: Perfume) -> bool:
     has_url = bool(perfume.fragrantica_url or perfume.fragrantica_en_url)
-    has_src = any(s.startswith("Fragrantica") for s in perfume.enrichment_sources)
+    has_src = any(s.casefold().startswith("fragrantica") for s in perfume.enrichment_sources)
     return not has_url or not has_src
 
 
@@ -416,12 +416,25 @@ class _BaseBrowserAutoSyncDialog(QDialog):
             it.setHidden(bool(q and q not in it.text().casefold()))
 
     def _select_all_queue_items(self) -> None:
-        self._excluded_pids.clear()
+        has_filter = bool(hasattr(self, "_queue_search") and self._queue_search.text().strip())
+        if not has_filter:
+            self._excluded_pids.clear()
+        else:
+            for i in range(self._queue_list.count()):
+                it = self._queue_list.item(i)
+                if it.isHidden():
+                    continue
+                pid = it.data(Qt.ItemDataRole.UserRole)
+                if pid is not None:
+                    self._excluded_pids.discard(int(pid))
         self._recompute_selection()
 
     def _deselect_all_queue_items(self) -> None:
         for i in range(self._queue_list.count()):
-            pid = self._queue_list.item(i).data(Qt.ItemDataRole.UserRole)
+            it = self._queue_list.item(i)
+            if it.isHidden():
+                continue
+            pid = it.data(Qt.ItemDataRole.UserRole)
             if pid is not None:
                 self._excluded_pids.add(int(pid))
         self._recompute_selection()
@@ -804,4 +817,8 @@ class FragranticaAutoSyncDialog(_BaseBrowserAutoSyncDialog):
         return _effective_fragrantica_url(perfume)
 
     def _build_query(self, perfume: Perfume) -> str:
-        return perfume.name.strip() or perfume.display_title
+        if perfume.brand and perfume.official_name and perfume.brand.casefold() not in perfume.official_name.casefold():
+            return f"{perfume.brand} {perfume.official_name}".strip()
+        if perfume.official_name and (not perfume.brand or perfume.brand.casefold() in perfume.official_name.casefold()):
+            return perfume.official_name
+        return perfume.display_title

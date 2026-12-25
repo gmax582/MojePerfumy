@@ -354,7 +354,7 @@ def _solve_bayesian_bradley_terry(
 ) -> tuple[dict[int, float], dict[int, float]]:
     """Wyznacza globalne maksimum a posteriori (MAP) oraz dokładną niepewność Laplace'a modelu Bradley-Terry.
 
-    Dla składowych spójnych <= 300 węzłów stosuje pełny Newton-Raphson z rozkładem Cholesky'ego
+    Dla składowych spójnych <= 150 węzłów stosuje pełny Newton-Raphson z rozkładem Cholesky'ego
     (zbieżność kwadratowa w ~6-8 iteracjach i dokładna wariancja brzegowa (H^-1)_ii zamiast zaniżonej diagonalnej).
     """
     mu_map: dict[int, float] = {pid: DEFAULT_MU for pid in valid_ids}
@@ -754,7 +754,10 @@ def _build_pair_history(sessions: Sequence[RankingSession]) -> Counter[tuple[int
     for sess in sessions:
         if sess.status not in VALID_SESSION_STATUSES:
             continue
-        pids = list(dict.fromkeys(int(it.perfume_id) for it in sess.items))
+        if sess.status == "completed":
+            pids = list(dict.fromkeys(int(it.perfume_id) for it in sess.items if it.rank_place is not None and int(it.rank_place) >= 1))
+        else:
+            pids = list(dict.fromkeys(int(it.perfume_id) for it in sess.items))
         for i in range(len(pids)):
             for j in range(i + 1, len(pids)):
                 a, b = pids[i], pids[j]
