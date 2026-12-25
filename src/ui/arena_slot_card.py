@@ -233,7 +233,20 @@ class ArenaSlotCard(QFrame):
         return self._note_edit.toPlainText().strip()
 
     def set_note_text(self, text: str) -> None:
-        self._note_edit.setPlainText(text)
+        self._set_note_preserving_cursor(text)
+
+    def _set_note_preserving_cursor(self, text: str) -> None:
+        """Ustawia tekst notatki bez przeskakiwania kursora na początek (np. podczas odświeżenia karty w trakcie pisania)."""
+        edit = self._note_edit
+        current = edit.toPlainText()
+        if current == text or current.strip() == text.strip():
+            return
+        cur = edit.textCursor()
+        pos = cur.position()
+        edit.setPlainText(text)
+        cur = edit.textCursor()
+        cur.setPosition(min(pos, len(text)))
+        edit.setTextCursor(cur)
 
     def set_slot_data(
         self,
@@ -254,7 +267,7 @@ class ArenaSlotCard(QFrame):
         self._group_size = max(2, min(4, int(group_size)))
         self._place = place
         self._blind_mode = blind_mode
-        self._note_edit.setPlainText(note)
+        self._set_note_preserving_cursor(note)
         for pl, btn in self._place_btns.items():
             btn.setVisible(pl <= self._group_size)
             btn.setChecked(self._place == pl)

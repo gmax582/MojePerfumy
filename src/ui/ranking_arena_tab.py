@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -1269,6 +1269,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._editing_session_filter_label = str(snap.get("editing_session_filter_label") or "")
         self._editing_session_completed_at = str(snap.get("editing_session_completed_at") or "")
         self._session_note_edit.setPlainText(str(snap.get("session_note") or ""))
+        self._session_note_edit.moveCursor(QTextCursor.MoveOperation.End)
         new_gs = len(items)
         idx_gs = self._group_size_combo.findData(new_gs)
         if idx_gs >= 0:
@@ -1817,6 +1818,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             self._group_size_combo.blockSignals(False)
             self._last_group_size = len(valid_items)
         self._session_note_edit.setPlainText(target.notes)
+        self._session_note_edit.moveCursor(QTextCursor.MoveOperation.End)
         places = [it.rank_place for it in valid_items if it.rank_place is not None]
         self._chk_allow_ties.setChecked(len(places) != len(set(places)))
         if target.status == "active" and target.id is not None:
