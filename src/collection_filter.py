@@ -42,6 +42,36 @@ def parse_search_query(query: str) -> tuple[list[str], list[str]]:
     return include_tokens, exclude_tokens
 
 
+def format_filter_term(term: str, *, exclude: bool = False, quote_multiword: bool = False) -> str:
+    """Formatuje frazę (np. nutę, akord, markę) jako token zapytania z obsługą `-` i cudzysłowów."""
+    clean = (term or "").replace('"', " ").strip()
+    if not clean:
+        return ""
+    has_space = any(ch.isspace() for ch in clean)
+    if exclude:
+        return f'-"{clean}"' if has_space else f"-{clean}"
+    if quote_multiword and has_space:
+        return f'"{clean}"'
+    return clean
+
+
+def append_filter_term(existing: str, term: str) -> str:
+    """Dopisuje token do pola wyszukiwania bez duplikowania już obecnych terminów (case/diacritics-insensitive)."""
+    cur = (existing or "").strip()
+    clean_tok = (term or "").strip()
+    if not clean_tok:
+        return cur
+    if not cur:
+        return clean_tok
+    new_inc, new_exc = parse_search_query(clean_tok)
+    cur_inc, cur_exc = parse_search_query(cur)
+    if new_exc and all(t in cur_exc for t in new_exc):
+        return cur
+    if new_inc and all(t in cur_inc for t in new_inc):
+        return cur
+    return f"{cur} {clean_tok}"
+
+
 def tokenize_search_query(query: str) -> list[str]:
     """Rozbija zapytanie na znormalizowane tokeny wymagane (kompatybilność wsteczna)."""
     include_tokens, _exclude = parse_search_query(query)
@@ -89,7 +119,7 @@ def matches_gender_filter(p: Perfume, gender_f: str) -> bool:
     if gender_f == "male":
         return g in ("meski", "meskie", "dla mezczyzn", "male", "men", "for men", "masculine")
     if gender_f == "male_unisex":
-        if "strone meska" in g or g in ("male_unisex", "masculine unisex", "unisex (masculine)"):
+        if "strone meska" in g or "more male" in g or g in ("male_unisex", "masculine unisex", "unisex (masculine)"):
             return True
         if not g or g in ("unisex", "for women and men", "for men and women", "dla kobiet i mezczyzn", "dla mezczyzn i kobiet"):
             gv = p.metrics.gender_votes or {}
@@ -105,7 +135,7 @@ def matches_gender_filter(p: Perfume, gender_f: str) -> bool:
             "dla mezczyzn i kobiet",
         )
     if gender_f == "female_unisex":
-        if "strone damska" in g or g in ("female_unisex", "feminine unisex", "unisex (feminine)"):
+        if "strone damska" in g or "more female" in g or g in ("female_unisex", "feminine unisex", "unisex (feminine)"):
             return True
         if not g or g in ("unisex", "for women and men", "for men and women", "dla kobiet i mezczyzn", "dla mezczyzn i kobiet"):
             gv = p.metrics.gender_votes or {}
@@ -136,6 +166,31 @@ def _matches_haystack(
     if include_tokens and not all(tok in hay for tok in include_tokens):
         return False
     return not (exclude_patterns and any(pat.search(hay) is not None for pat in exclude_patterns))
+
+
+def matches_parsed_query(haystack: str, query: str) -> bool:
+    """Sprawdza znormalizowany tekst względem zapytania AND z wykluczaniem `-słowo` na granicy słowa."""
+    inc_tokens, exc_tokens = parse_search_query(query)
+    if not inc_tokens and not exc_tokens:
+        return True
+    norm_hay = normalize_search_text(haystack)
+    return _matches_haystack(norm_hay, inc_tokens, _compile_exclude_patterns(exc_tokens))
+
+
+def format_perfume_picker_label(perfume: Perfume) -> str:
+    """Buduje jednoznaczną etykietę perfuma do list wyboru (rozróżnia duplikaty list/sklepów/pojemności)."""
+    if perfume.list_type == "shop":
+        loc = f"Sklep: {perfume.shop_name}" if perfume.shop_name else "Sklep"
+    elif perfume.list_type == "wishlist":
+        loc = "Życzenia"
+    else:
+        loc = "Kolekcja"
+    extras = [loc]
+    if perfume.volume and perfume.volume.strip():
+        extras.append(perfume.volume.strip())
+    if perfume.item_kind and perfume.item_kind.strip():
+        extras.append(perfume.item_kind.strip())
+    return f"{perfume.display_title}  ({' · '.join(extras)})"
 
 
 def matches_collection_filters(

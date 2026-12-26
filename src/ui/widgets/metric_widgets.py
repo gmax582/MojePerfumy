@@ -180,6 +180,7 @@ class _AccordBarCanvas(QWidget):
 
 class AccordBarsWidget(QWidget):
     termClicked = Signal(str)
+    termActionClicked = Signal(str, bool)  # (formatted_term, append)
 
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -189,6 +190,20 @@ class AccordBarsWidget(QWidget):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(5)
+
+    def _emit_term_click(self, name: str, ev) -> None:
+        if ev.button() != Qt.MouseButton.LeftButton:
+            return
+        from src.collection_filter import format_filter_term  # noqa: PLC0415
+
+        mods = ev.modifiers()
+        exclude = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        append = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        tok = format_filter_term(name, exclude=exclude, quote_multiword=append)
+        if not tok:
+            return
+        self.termActionClicked.emit(tok, append)
+        self.termClicked.emit(tok)
 
     def set_palette_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
@@ -212,15 +227,24 @@ class AccordBarsWidget(QWidget):
             row.setStyleSheet("#AccordRow { background: transparent; }")
             row.setCursor(Qt.CursorShape.PointingHandCursor)
             row.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            row.setToolTip(f"Kliknij, aby filtrować po akordzie „{accord.name}”")
-            row.mousePressEvent = lambda ev, nm=accord.name: (  # type: ignore[method-assign]
-                self.termClicked.emit(nm) if ev.button() == Qt.MouseButton.LeftButton else None
+            row.setToolTip(
+                f"Akord „{accord.name}”\n"
+                "Klik = filtruj · Ctrl+klik = dopisz do filtra · Shift+klik = wyklucz"
             )
+            row.mousePressEvent = lambda ev, nm=accord.name: self._emit_term_click(nm, ev)  # type: ignore[method-assign]
 
             def _make_key_handler(nm: str, _orig=row.keyPressEvent):
                 def _on_key(ev) -> None:
                     if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
-                        self.termClicked.emit(nm)
+                        from src.collection_filter import format_filter_term  # noqa: PLC0415
+
+                        mods = ev.modifiers()
+                        exclude = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                        append = bool(mods & Qt.KeyboardModifier.ControlModifier)
+                        tok = format_filter_term(nm, exclude=exclude, quote_multiword=append)
+                        if tok:
+                            self.termActionClicked.emit(tok, append)
+                            self.termClicked.emit(tok)
                         ev.accept()
                         return
                     _orig(ev)
@@ -244,9 +268,7 @@ class AccordBarsWidget(QWidget):
                 self._palette.text,
             )
             bar_canvas.setCursor(Qt.CursorShape.PointingHandCursor)
-            bar_canvas.mousePressEvent = lambda ev, nm=accord.name: (  # type: ignore[method-assign]
-                self.termClicked.emit(nm) if ev.button() == Qt.MouseButton.LeftButton else None
-            )
+            bar_canvas.mousePressEvent = lambda ev, nm=accord.name: self._emit_term_click(nm, ev)  # type: ignore[method-assign]
 
             pct_lbl = plain_label(f"{pct:.0f}%")
             pct_lbl.setFixedWidth(36)
@@ -271,6 +293,7 @@ class AccordBarsWidget(QWidget):
 
 class NotePyramidWidget(QWidget):
     termClicked = Signal(str)
+    termActionClicked = Signal(str, bool)  # (formatted_term, append)
 
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -281,6 +304,20 @@ class NotePyramidWidget(QWidget):
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(10)
+
+    def _emit_term_click(self, text: str, ev) -> None:
+        if ev.button() != Qt.MouseButton.LeftButton:
+            return
+        from src.collection_filter import format_filter_term  # noqa: PLC0415
+
+        mods = ev.modifiers()
+        exclude = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        append = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        tok = format_filter_term(text, exclude=exclude, quote_multiword=append)
+        if not tok:
+            return
+        self.termActionClicked.emit(tok, append)
+        self.termClicked.emit(tok)
 
     def set_palette_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
@@ -350,10 +387,10 @@ class NotePyramidWidget(QWidget):
         for text in items:
             chip = plain_label(text)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setToolTip(f"Kliknij, aby filtrować po „{text}”")
-            chip.mousePressEvent = lambda ev, t=text: (  # type: ignore[method-assign]
-                self.termClicked.emit(t) if ev.button() == Qt.MouseButton.LeftButton else None
+            chip.setToolTip(
+                f"„{text}”\nKlik = filtruj · Ctrl+klik = dopisz do filtra · Shift+klik = wyklucz"
             )
+            chip.mousePressEvent = lambda ev, t=text: self._emit_term_click(t, ev)  # type: ignore[method-assign]
             flow.addWidget(chip)
         vl.addWidget(chips_holder)
         self._layout.addWidget(box)

@@ -228,6 +228,18 @@ class LedgerDialog(QDialog):
         form_row2.addWidget(self._shop_combo)
         form_row2.addWidget(self._batch_edit)
         form_row2.addWidget(self._note_edit, 1)
+        self._chk_sync_bottle_meta = QCheckBox("Uzupełnij cenę/poj. flakonu (jeśli puste)")
+        self._chk_sync_bottle_meta.setToolTip(
+            "Przy zapisie zakupu (buy) uzupełnia brakującą cenę lub pojemność na karcie zapachu"
+        )
+        self._chk_sync_bottle_meta.setChecked(True)
+        self._chk_register_batch = QCheckBox("Zarejestruj batch")
+        self._chk_register_batch.setToolTip(
+            "Jeśli wpisano kod partii (batch code) i wybrano zapach, automatycznie dodaje go do Maceracji (bez duplikatów)"
+        )
+        self._chk_register_batch.setChecked(True)
+        form_row2.addWidget(self._chk_sync_bottle_meta)
+        form_row2.addWidget(self._chk_register_batch)
         form_row2.addWidget(self._btn_cancel_edit)
         form_row2.addWidget(self._btn_save)
         tl.addLayout(form_row2)
@@ -272,6 +284,10 @@ class LedgerDialog(QDialog):
         )
         btn_csv = QPushButton("📥 Eksport CSV")
         btn_csv.clicked.connect(self._on_export_csv)
+        self._btn_clear_tx_filters = QPushButton("✕ Wyczyść")
+        self._btn_clear_tx_filters.setToolTip("Resetuje wyszukiwarkę i wszystkie filtry transakcji")
+        self._btn_clear_tx_filters.clicked.connect(self._clear_tx_filters)
+        self._btn_clear_tx_filters.hide()
         self._btn_clear_id_filter = QPushButton("")
         self._btn_clear_id_filter.setProperty("variant", "chip")
         self._btn_clear_id_filter.setToolTip("Usuwa dokładny filtr po wybranym perfumie")
@@ -283,6 +299,7 @@ class LedgerDialog(QDialog):
         flt_row.addWidget(self._flt_shop)
         flt_row.addWidget(self._flt_type)
         flt_row.addWidget(self._flt_status)
+        flt_row.addWidget(self._btn_clear_tx_filters)
         flt_row.addWidget(self._chk_csv_comma)
         flt_row.addWidget(btn_csv)
         tl.addLayout(flt_row)
@@ -296,6 +313,9 @@ class LedgerDialog(QDialog):
         self._tx_table.verticalHeader().setVisible(False)
         self._tx_table.itemDoubleClicked.connect(lambda _it: self._on_edit_selected())
         self._tx_table.itemSelectionChanged.connect(self._update_tx_batch_button)
+        from src.ui.widgets import bind_table_delete_shortcut  # noqa: PLC0415
+
+        bind_table_delete_shortcut(self._tx_table, self._on_delete_tx)
         hh = self._tx_table.horizontalHeader()
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
@@ -494,10 +514,12 @@ class LedgerDialog(QDialog):
         return f"ledger_sprays_per_wear_p{int(pid)}" if pid is not None else "ledger_sprays_per_wear"
 
     def _on_sprays_changed(self, value: float) -> None:
-        self._db.set_setting(self._sprays_setting_key(), f"{float(value):.1f}")
+        from src.ledger_analytics import sync_sprays_per_wear  # noqa: PLC0415
+
+        sync_sprays_per_wear(self._db, float(value), getattr(self._db, "active_profile_id", None))
         self._refresh()
 
-    def _build_tx_from_form(self) -> LedgerTransaction:
+    def _resolve_perf_combo(self) -> tuple[int | None, str]:
         cur_txt = self._perf_combo.currentText().strip()
         cur_idx = self._perf_combo.currentIndex()
         pid = self._perf_combo.currentData()
@@ -518,6 +540,10 @@ class LedgerDialog(QDialog):
                 pid = None
                 if cur_txt != "— (pozycja ogólna)":
                     custom_typed_name = cur_txt
+        return (int(pid) if isinstance(pid, int) else None), custom_typed_name
+
+    def _build_tx_from_form(self) -> LedgerTransaction:
+        pid, custom_typed_name = self._resolve_perf_combo()
         raw_name = self._perf_combo.currentText()
         for pfx in ("[Życzenia] ", "[archiwum] "):
             if raw_name.startswith(pfx):
@@ -533,7 +559,7 @@ class LedgerDialog(QDialog):
             name_snap = self._note_edit.text().strip() or "Pozycja ogólna"
         vol_val = float(self._vol_spin.value())
         return LedgerTransaction(
-            perfume_id=int(pid) if isinstance(pid, int) else None,
+            perfume_id=pid,
             shop_id=int(self._shop_combo.currentData()) if isinstance(self._shop_combo.currentData(), int) else None,
             perfume_name_snapshot=name_snap,
             tx_type=str(self._type_combo.currentData() or "buy"),
@@ -574,11 +600,70 @@ class LedgerDialog(QDialog):
             self._amt_spin.setFocus()
             return
         if self._editing_tx_id is not None:
+            prev_tx = self._editing_tx_orig
             self._db.update_transaction(self._editing_tx_id, tx)
-            self._status_lbl.setText(f"✓ Zaktualizowano wpis #{self._editing_tx_id}")
+            if prev_tx is not None:
+                if not hasattr(self, "_edit_undo_stack"):
+                    self._edit_undo_stack: list[tuple[int, LedgerTransaction]] = []
+                self._edit_undo_stack.append((int(self._editing_tx_id), prev_tx))
+                self._undo_stack.append(("edit", len(self._edit_undo_stack) - 1))
+                self._update_undo_button()
+            self._status_lbl.setText(f"✓ Zaktualizowano wpis #{self._editing_tx_id} (Ctrl+Z cofa)")
         else:
-            self._db.add_transaction(tx)
-            self._status_lbl.setText("✓ Dodano nowy wpis do księgi")
+            saved_tx = self._db.add_transaction(tx)
+            extra_notes: list[str] = []
+            if saved_tx.tx_type == "buy" and saved_tx.perfume_id is not None:
+                p_cur = self._db.get_perfume(int(saved_tx.perfume_id))
+                if p_cur is not None:
+                    if hasattr(self, "_chk_sync_bottle_meta") and self._chk_sync_bottle_meta.isChecked():
+                        new_price = None
+                        new_vol = None
+                        if not (p_cur.price or "").strip() and saved_tx.amount_pln > 0:
+                            new_price = f"{saved_tx.amount_pln:.2f} zł".replace(".00 ", " ")
+                        if not (p_cur.volume or "").strip() and saved_tx.volume_ml and saved_tx.volume_ml > 0:
+                            new_vol = f"{saved_tx.volume_ml:g}ml"
+                        if new_price is not None or new_vol is not None:
+                            self._db.update_user_fields(int(p_cur.id), price=new_price, volume=new_vol)
+                            if new_price is not None:
+                                p_cur.price = new_price
+                            if new_vol is not None:
+                                p_cur.volume = new_vol
+                            for own_p in self._owned:
+                                if own_p.id is not None and int(own_p.id) == int(p_cur.id):
+                                    if new_price is not None:
+                                        own_p.price = new_price
+                                    if new_vol is not None:
+                                        own_p.volume = new_vol
+                                    break
+                            self.collection_changed = True
+                            extra_notes.append("uzupełniono kartę zapachu")
+                    bc = (saved_tx.batch_code or "").strip()
+                    if (
+                        bc
+                        and hasattr(self, "_chk_register_batch")
+                        and self._chk_register_batch.isChecked()
+                        and hasattr(self._db, "list_batch_records")
+                        and hasattr(self._db, "add_batch_record")
+                    ):
+                        existing_codes = {
+                            (b.batch_code or "").strip().casefold()
+                            for b in self._db.list_batch_records()
+                            if int(b.perfume_id) == int(p_cur.id)
+                        }
+                        if bc.casefold() not in existing_codes:
+                            from src.db_batches_mixin import BatchRecord  # noqa: PLC0415
+
+                            self._db.add_batch_record(
+                                BatchRecord(
+                                    perfume_id=int(p_cur.id),
+                                    batch_code=bc,
+                                    status="resting",
+                                    notes="Dodano z Księgi Transakcji",
+                                )
+                            )
+                            extra_notes.append(f"dodano batch {bc}")
+            suffix_tx = f" ({', '.join(extra_notes)})" if extra_notes else ""
+            self._status_lbl.setText(f"✓ Dodano nowy wpis do księgi{suffix_tx}")
         self._reset_form()
         self._refresh()
 
@@ -645,8 +730,9 @@ class LedgerDialog(QDialog):
         self._status_lbl.setText(f"Edycja wpisu #{tx.id} — kliknij „Zapisz zmiany”")
 
     def _on_prefill_from_perfume(self) -> None:
-        pid = self._perf_combo.currentData()
+        pid, _custom = self._resolve_perf_combo()
         if not isinstance(pid, int):
+            self._status_lbl.setText("⚠ Wybierz lub wpisz poprawną nazwę perfuma z listy.")
             return
         p = self._perfumes_by_id.get(pid)
         if p is None:
@@ -695,6 +781,23 @@ class LedgerDialog(QDialog):
         kind, _idx = self._undo_stack[-1]
         if kind == "receive":
             self._on_undo_receive()
+        elif kind == "edit":
+            self._undo_stack.pop()
+            if hasattr(self, "_edit_undo_stack") and self._edit_undo_stack:
+                tid, prev_tx = self._edit_undo_stack.pop()
+                self._db.update_transaction(int(tid), prev_tx)
+                self._status_lbl.setText(f"↩ Cofnięto edycję wpisu #{tid}")
+            self._update_undo_button()
+            self._refresh()
+        elif kind == "status":
+            self._undo_stack.pop()
+            if hasattr(self, "_status_undo_stack") and self._status_undo_stack:
+                batch = self._status_undo_stack.pop()
+                for tid, prev_st in batch:
+                    self._db.update_transaction_status(int(tid), prev_st)  # type: ignore[arg-type]
+                self._status_lbl.setText(f"↩ Cofnięto zmianę statusu ({len(batch)} poz.)")
+            self._update_undo_button()
+            self._refresh()
         else:
             self._on_undo_delete()
 
@@ -703,8 +806,15 @@ class LedgerDialog(QDialog):
         if not txs:
             return
         status = str(self._status_apply_combo.currentData() or "completed")
+        prev_pairs = [(int(tx.id), tx.status) for tx in txs if tx.status != status]
         for tx in txs:
             self._db.update_transaction_status(int(tx.id), status)  # type: ignore[arg-type]
+        if prev_pairs:
+            if not hasattr(self, "_status_undo_stack"):
+                self._status_undo_stack: list[list[tuple[int, str]]] = []
+            self._status_undo_stack.append(prev_pairs)
+            self._undo_stack.append(("status", len(self._status_undo_stack) - 1))
+            self._update_undo_button()
         self._status_lbl.setText(f"✓ Zmieniono status ({len(txs)} poz.) na: {_TX_STATUS_LABELS.get(status, status)}")
         self._refresh()
 
@@ -712,8 +822,15 @@ class LedgerDialog(QDialog):
         txs = [tx for tx in self._selected_txs() if tx.id is not None]
         if not txs:
             return
+        prev_pairs = [(int(tx.id), tx.status) for tx in txs if tx.status != "completed"]
         for tx in txs:
             self._db.update_transaction_status(int(tx.id), "completed")  # type: ignore[arg-type]
+        if prev_pairs:
+            if not hasattr(self, "_status_undo_stack"):
+                self._status_undo_stack = []
+            self._status_undo_stack.append(prev_pairs)
+            self._undo_stack.append(("status", len(self._status_undo_stack) - 1))
+            self._update_undo_button()
         self._status_lbl.setText(f"✓ Oznaczono jako zakończone ({len(txs)} poz.)")
         self._refresh()
 
@@ -756,8 +873,27 @@ class LedgerDialog(QDialog):
         batch = self._deleted_batches.pop()
         if self._undo_stack and self._undo_stack[-1][0] == "delete":
             self._undo_stack.pop()
+        id_remap: dict[int, int] = {}
         for tx in batch:
-            self._db.add_transaction(tx, preserve_created_at=True)
+            old_id = int(tx.id) if tx.id is not None else None
+            restored = self._db.add_transaction(tx, preserve_created_at=True)
+            if old_id is not None and restored is not None and restored.id is not None and int(restored.id) != old_id:
+                id_remap[old_id] = int(restored.id)
+        if id_remap:
+            for recs in self._undo_receive_stack:
+                for rec in recs:
+                    orig_tx = rec.get("tx")
+                    if isinstance(orig_tx, LedgerTransaction) and orig_tx.id is not None and int(orig_tx.id) in id_remap:
+                        orig_tx.id = id_remap[int(orig_tx.id)]
+            if hasattr(self, "_edit_undo_stack"):
+                self._edit_undo_stack = [
+                    (id_remap.get(tid, tid), prev_tx) for tid, prev_tx in self._edit_undo_stack
+                ]
+            if hasattr(self, "_status_undo_stack"):
+                self._status_undo_stack = [
+                    [(id_remap.get(tid, tid), prev_st) for tid, prev_st in pairs]
+                    for pairs in self._status_undo_stack
+                ]
         self._update_undo_button()
         self._status_lbl.setText(f"↩ Przywrócono {len(batch)} wpis(ów)")
         self._refresh()
@@ -783,8 +919,18 @@ class LedgerDialog(QDialog):
                 if perf is not None:
                     changed_p = False
                     if rec.get("moved_wishlist"):
-                        self._db.move_to_list(perf_id, "wishlist")
+                        from src.ui.undo_controller import UndoController  # noqa: PLC0415
+
+                        prev_rank = int(rec.get("prev_rank_position", 0) or 0)
+                        prev_rem = rec.get("prev_rem_pct")
+                        UndoController().undo_move(
+                            self._db,
+                            [(perf_id, "wishlist", None, prev_rank, prev_rem)],
+                            "owned",
+                            lambda _lt: None,
+                        )
                         perf.list_type = "wishlist"
+                        perf.rank_position = prev_rank
                         self.collection_changed = True
                         self._owned = [o for o in self._owned if o.id != perf_id]
                         if not any(w.id == perf_id for w in self._wishlist):
@@ -1009,6 +1155,7 @@ class LedgerDialog(QDialog):
                 if perf is not None:
                     changed_p = False
                     if perf.list_type == "wishlist":
+                        rec["prev_rank_position"] = int(perf.rank_position)
                         self._db.move_to_list(int(perf.id), "owned")  # type: ignore[arg-type]
                         perf.list_type = "owned"
                         rec["moved_wishlist"] = True
@@ -1044,7 +1191,7 @@ class LedgerDialog(QDialog):
                             if o_item.id == perf.id:
                                 self._owned[idx_o] = perf
                                 break
-                    if not tx.batch_code and len(eligible) == 1:
+                    if tx.tx_type == "buy" and not tx.batch_code and len(eligible) == 1:
                         bc, ok = QInputDialog.getText(
                             self,
                             "Kod partii (opcjonalnie)",
@@ -1053,10 +1200,10 @@ class LedgerDialog(QDialog):
                         if ok and bc.strip():
                             tx.batch_code = bc.strip()
                             self._db.update_transaction(int(tx.id), tx)
-                    elif not tx.batch_code and shared_batch_code:
+                    elif tx.tx_type == "buy" and not tx.batch_code and shared_batch_code:
                         tx.batch_code = shared_batch_code
                         self._db.update_transaction(int(tx.id), tx)
-                    if tx.batch_code and perf.id is not None:
+                    if tx.tx_type == "buy" and tx.batch_code and perf.id is not None:
                         existing = self._db.list_batch_records(perfume_id=int(perf.id))
                         if not any(b.batch_code.casefold() == tx.batch_code.casefold() for b in existing):
                             created_b = self._db.add_batch_record(
@@ -1111,6 +1258,8 @@ class LedgerDialog(QDialog):
             ordered_txs = list(self._visible_txs)
         try:
             with out_path.open("w", encoding="utf-8-sig", newline="") as fh:
+                from src.text_utils import sanitize_csv_cell  # noqa: PLC0415
+
                 w = csv.writer(fh, delimiter=";")
                 w.writerow(["Data", "Typ", "Perfum", "Sklep", "Kwota PLN", "Pojemnosc ml", "Status", "Batch", "Notatka"])
                 for tx in ordered_txs:
@@ -1121,15 +1270,15 @@ class LedgerDialog(QDialog):
                         vol_s = vol_s.replace(".", ",")
                     w.writerow(
                         [
-                            tx.tx_date,
-                            self._plain_label(_TX_TYPE_LABELS.get(tx.tx_type, tx.tx_type)),
-                            tx.perfume_name_snapshot,
-                            tx.shop_name,
+                            sanitize_csv_cell(tx.tx_date),
+                            sanitize_csv_cell(self._plain_label(_TX_TYPE_LABELS.get(tx.tx_type, tx.tx_type))),
+                            sanitize_csv_cell(tx.perfume_name_snapshot),
+                            sanitize_csv_cell(tx.shop_name),
                             amt_s,
                             vol_s,
-                            self._plain_label(_TX_STATUS_LABELS.get(tx.status, tx.status)),
-                            tx.batch_code,
-                            tx.tracking_note,
+                            sanitize_csv_cell(self._plain_label(_TX_STATUS_LABELS.get(tx.status, tx.status))),
+                            sanitize_csv_cell(tx.batch_code),
+                            sanitize_csv_cell(tx.tracking_note),
                         ]
                     )
         except OSError as exc:
@@ -1167,23 +1316,38 @@ class LedgerDialog(QDialog):
             ordered_cpw = list(self._visible_cpw_rows)
         try:
             with out_path.open("w", encoding="utf-8-sig", newline="") as fh:
+                from src.text_utils import sanitize_csv_cell  # noqa: PLC0415
+
                 w = csv.writer(fh, delimiter=";")
                 w.writerow(["Perfum", "Koszt netto PLN", "Noszenia", "Koszt / noszenie PLN", "Pozostało ml", "Prognoza mies.", "Batch", "Data nabycia"])
                 for cr in ordered_cpw:
                     w.writerow([
-                        cr.perfume.display_title,  # type: ignore[attr-defined]
+                        sanitize_csv_cell(cr.perfume.display_title),  # type: ignore[attr-defined]
                         _fmt(cr.basis_price_pln if cr.basis_price_pln > 0 else None, 2),  # type: ignore[attr-defined]
                         cr.wear_count,  # type: ignore[attr-defined]
                         _fmt(cr.cost_per_wear_pln, 2),  # type: ignore[attr-defined]
                         _fmt(cr.remaining_ml, 1),  # type: ignore[attr-defined]
                         _fmt(cr.est_months_left, 1),  # type: ignore[attr-defined]
-                        cr.batch_code,  # type: ignore[attr-defined]
-                        cr.acquired_date,  # type: ignore[attr-defined]
+                        sanitize_csv_cell(cr.batch_code),  # type: ignore[attr-defined]
+                        sanitize_csv_cell(cr.acquired_date),  # type: ignore[attr-defined]
                     ])
         except OSError as exc:
             show_plain_message(self, "Błąd eksportu CSV", str(exc), icon=QMessageBox.Icon.Critical)
             return
         self._status_lbl.setText(f"✓ Wyeksportowano {len(ordered_cpw)} pozycji CPW do {out_path.name}")
+
+    def _clear_tx_filters(self) -> None:
+        self._initial_filter_perfume_id = None
+        if hasattr(self, "_btn_clear_id_filter"):
+            self._btn_clear_id_filter.hide()
+        self._flt_search.blockSignals(True)
+        self._flt_search.clear()
+        self._flt_search.blockSignals(False)
+        for cb in (self._flt_year, self._flt_shop, self._flt_type, self._flt_status):
+            cb.blockSignals(True)
+            cb.setCurrentIndex(0)
+            cb.blockSignals(False)
+        self._apply_tx_filters()
 
     def _apply_tx_filters(self) -> None:
         inc, exc = parse_search_query(self._flt_search.text())
@@ -1240,6 +1404,8 @@ class LedgerDialog(QDialog):
             or f_type
             or f_status
         )
+        if hasattr(self, "_btn_clear_tx_filters"):
+            self._btn_clear_tx_filters.setVisible(has_filter)
         if hasattr(self, "_tx_empty_lbl"):
             if not filtered:
                 if self._all_txs:
@@ -1386,9 +1552,13 @@ class LedgerDialog(QDialog):
             self._cpw_table.setItem(r, 7, QTableWidgetItem(cr.acquired_date or "—"))  # type: ignore[attr-defined]
         self._cpw_table.setSortingEnabled(was_cpw_sort)
         if mode == "top_cpw":
+            self._cpw_auto_sorted_top = True
             self._cpw_table.horizontalHeader().setSortIndicator(3, Qt.SortOrder.DescendingOrder)
             if was_cpw_sort:
                 self._cpw_table.sortItems(3, Qt.SortOrder.DescendingOrder)
+        elif mode != "top_cpw" and getattr(self, "_cpw_auto_sorted_top", False):
+            self._cpw_auto_sorted_top = False
+            self._cpw_table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         if hasattr(self, "_cpw_empty_lbl"):
             if not shown:
                 if self._last_cpw_rows:

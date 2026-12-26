@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from unittest.mock import patch
 
 from src.database import PerfumeDatabase
 from src.models import Accord, Perfume
@@ -236,7 +237,7 @@ def test_database_ranking_sessions_crud_and_profile_isolation(tmp_path):
 
 
 def test_gui_ranking_arena_full_workflow_and_undo_collection(tmp_path):
-    from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: PLC0415
+    from PySide6.QtWidgets import QApplication  # noqa: PLC0415
 
     from src.ui.main_window import MainWindow  # noqa: PLC0415
 
@@ -281,14 +282,12 @@ def test_gui_ranking_arena_full_workflow_and_undo_collection(tmp_path):
         assert arena.history_table.rowCount() == 1
 
         # 5. Zastosuj kolejność z Areny do Kolekcji + cofnij przez Undo sortowania
+        from PySide6.QtWidgets import QDialog  # noqa: PLC0415
+
         orig_order = [p.id for p in db.list_perfumes("owned")]
-        orig_q = QMessageBox.question
-        QMessageBox.question = staticmethod(lambda *_a, **_k: QMessageBox.StandardButton.Yes)  # type: ignore[method-assign]
-        try:
+        with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted):
             arena._on_apply_ranking_to_collection()
             app.processEvents()
-        finally:
-            QMessageBox.question = orig_q  # type: ignore[method-assign]
 
         new_order = [p.id for p in db.list_perfumes("owned")]
         assert new_order[0] == winner_id

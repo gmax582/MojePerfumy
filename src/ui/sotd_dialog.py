@@ -101,6 +101,7 @@ class SotdDialog(QDialog):
         self._pinned_ids: set[int] = set()
         self._reroll_avoid_ids: set[int] = set()
         self._reroll_history: list[list[int]] = []
+        self._undo_actions_stack: list[str] = []
         self._season_manually_chosen: bool = False
         self._last_shown_ids: list[int] = []
         self._current_weather: object | None = None
@@ -215,9 +216,16 @@ class SotdDialog(QDialog):
                 json.dumps({"date": today_iso, "ids": sorted(self._dismissed_ids)}),
             )
 
+    def _drop_last_undo_action(self, kind: str) -> None:
+        for idx in range(len(self._undo_actions_stack) - 1, -1, -1):
+            if self._undo_actions_stack[idx] == kind:
+                self._undo_actions_stack.pop(idx)
+                return
+
     def _on_reroll_clicked(self) -> None:
         if self._last_shown_ids:
             self._reroll_history.append(list(self._last_shown_ids))
+            self._undo_actions_stack.append("reroll")
         unpinned = [pid for pid in self._last_shown_ids if pid not in self._pinned_ids]
         self._reroll_avoid_ids.update(unpinned)
         self._refresh_recommendations(from_reroll=True)
@@ -226,6 +234,7 @@ class SotdDialog(QDialog):
         if not self._reroll_history:
             return
         prev_ids = self._reroll_history.pop()
+        self._drop_last_undo_action("reroll")
         self._reroll_avoid_ids.difference_update(prev_ids)
         self._refresh_recommendations(from_reroll=True, forced_ids=prev_ids)
 
@@ -256,19 +265,33 @@ class SotdDialog(QDialog):
         self._refresh_recommendations()
 
     def _on_sotd_shortcut_reroll(self) -> None:
-        if not isinstance(self.focusWidget(), (QLineEdit, QSpinBox)):
+        from PySide6.QtWidgets import QAbstractButton, QComboBox  # noqa: PLC0415
+
+        if not isinstance(self.focusWidget(), (QLineEdit, QSpinBox, QComboBox, QAbstractButton)):
             self._on_reroll_clicked()
 
     def _on_sotd_shortcut_undo(self) -> None:
         if isinstance(self.focusWidget(), QLineEdit):
             return
+        while self._undo_actions_stack:
+            kind = self._undo_actions_stack.pop()
+            if kind == "dismiss" and self._dismissed_stack:
+                self._undo_actions_stack.append(kind)
+                self._on_undo_dismiss()
+                return
+            if kind == "reroll" and self._reroll_history:
+                self._undo_actions_stack.append(kind)
+                self._on_prev_reroll_clicked()
+                return
         if self._dismissed_stack:
             self._on_undo_dismiss()
         elif self._reroll_history:
             self._on_prev_reroll_clicked()
 
     def _on_sotd_shortcut_pick(self, idx: int) -> None:
-        if isinstance(self.focusWidget(), (QLineEdit, QSpinBox)):
+        from PySide6.QtWidgets import QAbstractButton, QComboBox  # noqa: PLC0415
+
+        if isinstance(self.focusWidget(), (QLineEdit, QSpinBox, QComboBox, QAbstractButton)):
             return
         if 0 <= idx < len(self._last_shown_ids):
             self._on_wear_today(self._last_shown_ids[idx], confirm_duplicate=True)
@@ -289,11 +312,16 @@ class SotdDialog(QDialog):
         root.addWidget(hdr)
         root.addWidget(self._sub_lbl)
 
-        today_iso = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
+        from src.models import parse_note_timestamp  # noqa: PLC0415
+
+        today_date = datetime.now(tz=UTC).astimezone().date()
         worn_today = [
             p.display_title
             for p in self._perfumes
-            if p.id is not None and (self._wear_summary.last_worn_at.get(int(p.id), "") or "")[:10] == today_iso
+            if p.id is not None
+            and (ts := self._wear_summary.last_worn_at.get(int(p.id), ""))
+            and (dt := parse_note_timestamp(ts)) is not None
+            and dt.date() == today_date
         ]
         if worn_today:
             today_banner = set_plain_text_format(QLabel(f"🧴 Dziś już zalogowano: {', '.join(worn_today[:4])}"))
@@ -348,11 +376,23 @@ class SotdDialog(QDialog):
         self._skip_spin.setSuffix(" dni")
         self._skip_spin.valueChanged.connect(self._on_skip_changed)
 
-        self._chk_full_bottles = QCheckBox("Tylko pełne flakony")
-        self._chk_full_bottles.setToolTip("Pomija odlewki, próbki, miniatury i małe objętości (≤ 10 ml) w propozycjach na dziś")
+        self._pool_mode_combo = QComboBox()
+        self._pool_mode_combo.addItem("Wszystkie formy", "all")
+        self._pool_mode_combo.addItem("🧴 Tylko pełne flakony", "full")
+        self._pool_mode_combo.addItem("🧪 Tylko odlewki i próbki", "samples")
+        self._pool_mode_combo.addItem("📉 Denkowanie (≤20% lub próbki)", "pan")
+        self._pool_mode_combo.setToolTip("Zawęża pulę propozycji na dziś do wybranej formy lub końcówek do zdenkowania")
         saved_fb = self._db.get_setting(self._full_bottles_setting_key(), "").strip()
-        self._chk_full_bottles.setChecked(saved_fb == "1")
+        initial_mode = saved_fb if saved_fb in ("all", "full", "samples", "pan") else ("full" if saved_fb == "1" else "all")
+        pm_idx = self._pool_mode_combo.findData(initial_mode)
+        self._pool_mode_combo.setCurrentIndex(pm_idx if pm_idx >= 0 else 0)
+        self._pool_mode_combo.currentIndexChanged.connect(self._on_pool_mode_changed)
+
+        # Ukryty alias dla kompatybilności z istniejącymi wywołaniami/testami
+        self._chk_full_bottles = QCheckBox("Tylko pełne flakony")
+        self._chk_full_bottles.setChecked(initial_mode == "full")
         self._chk_full_bottles.toggled.connect(self._on_full_bottles_changed)
+        self._chk_full_bottles.hide()
 
         self._top_k_combo = QComboBox()
         for k in (3, 5, 10):
@@ -391,7 +431,7 @@ class SotdDialog(QDialog):
         fl.addWidget(self._capsule_combo)
         self._tag_edit.setMinimumWidth(190)
         fl.addWidget(self._tag_edit)
-        fl.addWidget(self._chk_full_bottles)
+        fl.addWidget(self._pool_mode_combo)
         fl.addWidget(self._top_k_combo)
         fl.addWidget(skip_lbl)
         fl.addWidget(self._skip_spin)
@@ -446,7 +486,7 @@ class SotdDialog(QDialog):
         self._sprays_spin.setValue(int(saved_sp) if saved_sp.isdigit() else self._sprays_per_wear_default())
         self._sprays_spin.setSuffix(" psik.")
         self._sprays_spin.setToolTip("Liczba psików przy aplikacji (używana do opcjonalnego odliczania % flakonu; 10 psik. = 1 ml)")
-        self._sprays_spin.valueChanged.connect(lambda v, k=sp_key: self._safe_set_setting(k, str(int(v))))
+        self._sprays_spin.valueChanged.connect(self._on_sprays_changed)
         self._chk_auto_deduct = QCheckBox("💧 Odejmuj z %")
         self._chk_auto_deduct.setToolTip(
             "Opcjonalnie: po kliknięciu „Zakładam dziś!” zmniejsza poziom flakonu (%) proporcjonalnie do wpisanych psików (tylko gdy znana jest pojemność ml)."
@@ -528,7 +568,7 @@ class SotdDialog(QDialog):
 
         QShortcut(QKeySequence("R"), self, activated=self._on_sotd_shortcut_reroll)
         QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_sotd_shortcut_undo)
-        for idx_k, key_s in ((0, "1"), (1, "2"), (2, "3")):
+        for idx_k, key_s in [*((i, str(i + 1)) for i in range(9)), (9, "0")]:
             QShortcut(QKeySequence(key_s), self, activated=lambda i=idx_k: self._on_sotd_shortcut_pick(i))
 
     def _safe_set_setting(self, key: str, value: str) -> None:
@@ -541,6 +581,7 @@ class SotdDialog(QDialog):
         if not from_reroll:
             self._reroll_avoid_ids.clear()
             self._reroll_history.clear()
+            self._undo_actions_stack = [k for k in self._undo_actions_stack if k != "reroll"]
         if hasattr(self, "_btn_prev_reroll"):
             self._btn_prev_reroll.setVisible(bool(self._reroll_history))
         if hasattr(self, "_btn_reset_dismissed"):
@@ -573,8 +614,20 @@ class SotdDialog(QDialog):
                 if cap is not None:
                     allowed = {int(it.perfume_id) for it in cap.items}
                     pool = [p for p in pool if p.id is not None and int(p.id) in allowed]
-        if hasattr(self, "_chk_full_bottles") and self._chk_full_bottles.isChecked():
+        pool_mode = str(self._pool_mode_combo.currentData() or "all") if hasattr(self, "_pool_mode_combo") else "all"
+        if pool_mode == "all" and hasattr(self, "_chk_full_bottles") and self._chk_full_bottles.isChecked():
+            pool_mode = "full"
+        if pool_mode == "full":
             pool = [p for p in pool if is_full_bottle_candidate(p)]
+        elif pool_mode == "samples":
+            pool = [p for p in pool if not is_full_bottle_candidate(p)]
+        elif pool_mode == "pan":
+            pool = [
+                p
+                for p in pool
+                if (not is_full_bottle_candidate(p))
+                or (p.remaining_pct is not None and 0 < int(p.remaining_pct) <= 20)
+            ]
         excluded = (set(self._dismissed_ids) | set(self._reroll_avoid_ids)) - set(self._pinned_ids)
         top_k = int(self._top_k_combo.currentData() or 3) if hasattr(self, "_top_k_combo") else 3
         pinned_recs = []
@@ -724,6 +777,9 @@ class SotdDialog(QDialog):
             accords_txt = ", ".join(a.name for a in p.accords[:4])
             bottle_bits = [x for x in (p.item_kind, p.volume, f"{p.remaining_pct}%" if p.remaining_pct is not None else "") if x]
             meta_parts = [x for x in (" · ".join(bottle_bits), accords_txt or p.brand) if x]
+            wear_cnt = int(self._wear_summary.wear_counts.get(int(p.id), 0)) if (p.id is not None and hasattr(self._wear_summary, "wear_counts")) else 0
+            if wear_cnt > 0:
+                meta_parts.append(f"Noszony: {wear_cnt}×")
             meta_lbl = set_plain_text_format(QLabel("  |  ".join(meta_parts)))
             meta_lbl.setWordWrap(True)
             meta_lbl.setProperty("muted", True)
@@ -732,6 +788,20 @@ class SotdDialog(QDialog):
             info.addWidget(title)
             info.addWidget(reason_lbl)
             info.addWidget(meta_lbl)
+            note_short = (p.user_notes or "").strip().splitlines()[0][:90] if (p.user_notes or "").strip() else ""
+            if note_short:
+                note_lbl = set_plain_text_format(QLabel(f"📝 {note_short}"))
+                note_lbl.setProperty("muted", True)
+                note_lbl.setStyleSheet("font-size: 10.5px; font-style: italic; background: transparent;")
+                info.addWidget(note_lbl)
+            recipe_hit = self._find_layering_recipe_for(int(p.id)) if p.id is not None else None
+            if recipe_hit is not None:
+                btn_rec = QPushButton(f"🧪 Przepis: {recipe_hit.name}")
+                btn_rec.setProperty("variant", "chip")
+                btn_rec.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_rec.setToolTip("Jednym kliknięciem zaloguj dziś cały przepis z Laboratorium Layeringu")
+                btn_rec.clicked.connect(lambda _=False, r=recipe_hit: self._on_apply_layering_recipe(r))
+                info.addWidget(btn_rec)
             cl.addLayout(info, 1)
 
             btn_col = QVBoxLayout()
@@ -779,7 +849,84 @@ class SotdDialog(QDialog):
             self._db.set_setting(self._skip_days_setting_key(), str(int(value)))
         self._refresh_recommendations()
 
+    def _find_layering_recipe_for(self, perfume_id: int):
+        try:
+            recipes = getattr(self, "_cached_layering_recipes", None)
+            if recipes is None:
+                recipes = list(self._db.list_layering_recipes())
+                self._cached_layering_recipes = recipes
+            for rec in recipes:
+                if any(int(it.perfume_id) == int(perfume_id) for it in rec.items):
+                    return rec
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _on_apply_layering_recipe(self, rec) -> None:
+        from src.ledger_analytics import (  # noqa: PLC0415
+            apply_spray_deduction,
+            resolve_sprays_per_wear,
+            snapshot_bottle_ml_accumulators,
+        )
+
+        pid_prof = self._db.active_profile_id
+        ded_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
+        do_deduct = (
+            (hasattr(self, "_chk_auto_deduct") and self._chk_auto_deduct.isChecked())
+            or self._db.get_setting(ded_key, "0").strip() == "1"
+        )
+        first_pid = None
+        note_ids: list[int] = []
+        deduct_snaps: list[tuple[int, int | None, dict[str, object]]] = []
+        for it in rec.items:
+            p_cur = self._db.get_perfume(int(it.perfume_id))
+            if p_cur is None or p_cur.id is None:
+                continue
+            if first_pid is None:
+                first_pid = int(p_cur.id)
+            z_part = f" [{it.zone_label}]" if (it.zone_label or "").strip() else ""
+            n_obj = self._db.add_perfume_note(
+                int(p_cur.id),
+                f"Layering: {rec.name} ({it.sprays} psik){z_part}",
+                entry_type="start",
+            )
+            if n_obj is not None and n_obj.id is not None:
+                note_ids.append(int(n_obj.id))
+            if do_deduct and p_cur.list_type == "owned":
+                prev_rem = p_cur.remaining_pct
+                prev_acc = snapshot_bottle_ml_accumulators(self._db, int(p_cur.id))
+                sprays = max(1, int(it.sprays or resolve_sprays_per_wear(self._db, pid_prof)))
+                changed, _info = apply_spray_deduction(self._db, int(p_cur.id), sprays)
+                deduct_snaps.append((int(p_cur.id), prev_rem, prev_acc))
+                if changed:
+                    self.deducted_pct_changed = True
+        self.selected_worn_id = first_pid
+        self.applied_recipe_name = str(rec.name)
+        self.applied_recipe_undo = {
+            "recipe_name": str(rec.name),
+            "note_ids": note_ids,
+            "deduct_snaps": deduct_snaps,
+        }
+        self.accept()
+
+    def _on_pool_mode_changed(self) -> None:
+        mode = str(self._pool_mode_combo.currentData() or "all")
+        if hasattr(self, "_chk_full_bottles"):
+            self._chk_full_bottles.blockSignals(True)
+            self._chk_full_bottles.setChecked(mode == "full")
+            self._chk_full_bottles.blockSignals(False)
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            self._db.set_setting(self._full_bottles_setting_key(), "1" if mode == "full" else ("0" if mode == "all" else mode))
+        self._refresh_recommendations()
+
     def _on_full_bottles_changed(self, checked: bool) -> None:
+        if hasattr(self, "_pool_mode_combo"):
+            target = "full" if checked else "all"
+            idx = self._pool_mode_combo.findData(target)
+            if idx >= 0:
+                self._pool_mode_combo.blockSignals(True)
+                self._pool_mode_combo.setCurrentIndex(idx)
+                self._pool_mode_combo.blockSignals(False)
         with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
             self._db.set_setting(self._full_bottles_setting_key(), "1" if checked else "0")
         self._refresh_recommendations()
@@ -794,26 +941,31 @@ class SotdDialog(QDialog):
         if perfume_id not in self._dismissed_ids:
             self._dismissed_ids.add(perfume_id)
             self._dismissed_stack.append(perfume_id)
+            self._undo_actions_stack.append("dismiss")
             self._save_today_dismissed_ids()
-        self._refresh_recommendations()
+        self._refresh_recommendations(from_reroll=True)
 
     def _on_undo_dismiss(self) -> None:
         if not self._dismissed_stack:
             return
         last_id = self._dismissed_stack.pop()
+        self._drop_last_undo_action("dismiss")
         self._dismissed_ids.discard(last_id)
         self._save_today_dismissed_ids()
-        self._refresh_recommendations()
+        self._refresh_recommendations(from_reroll=True)
 
     def _on_restore_single_dismissed(self, perfume_id: int) -> None:
         self._dismissed_ids.discard(perfume_id)
         self._dismissed_stack = [pid for pid in self._dismissed_stack if pid != perfume_id]
+        if not self._dismissed_stack:
+            self._undo_actions_stack = [k for k in self._undo_actions_stack if k != "dismiss"]
         self._save_today_dismissed_ids()
-        self._refresh_recommendations()
+        self._refresh_recommendations(from_reroll=True)
 
     def _on_reset_dismissed(self) -> None:
         self._dismissed_ids.clear()
         self._dismissed_stack.clear()
+        self._undo_actions_stack = [k for k in self._undo_actions_stack if k != "dismiss"]
         self._save_today_dismissed_ids()
         self._refresh_recommendations()
 
@@ -894,10 +1046,19 @@ class SotdDialog(QDialog):
             self._db.set_setting(self._weather_city_key, city)
         self._apply_weather_result(fetch_weather_for_city(city, force=True))
 
+    def _on_sprays_changed(self, value: int) -> None:
+        from src.ledger_analytics import sync_sprays_per_wear  # noqa: PLC0415
+
+        with contextlib.suppress(sqlite3.Error, ValueError, RuntimeError, OSError):
+            sync_sprays_per_wear(self._db, float(value), self._db.active_profile_id)
+
     def _on_wear_today(self, perfume_id: int, *, confirm_duplicate: bool = False) -> None:
-        today_iso = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d")
-        last_dt = (self._wear_summary.last_worn_at.get(perfume_id, "") or "")[:10]
-        if confirm_duplicate and last_dt == today_iso:
+        from src.models import parse_note_timestamp  # noqa: PLC0415
+
+        today_date = datetime.now(tz=UTC).astimezone().date()
+        last_raw = self._wear_summary.last_worn_at.get(perfume_id, "") or ""
+        last_parsed = parse_note_timestamp(last_raw) if last_raw else None
+        if confirm_duplicate and last_parsed is not None and last_parsed.date() == today_date:
             reply = show_plain_message(
                 self,
                 "Już zalogowano dzisiaj",

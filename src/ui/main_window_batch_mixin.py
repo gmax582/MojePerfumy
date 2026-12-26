@@ -143,6 +143,8 @@ class MainWindowBatchMixin:
         )
 
     def _on_batch_set_remaining_pct(self, list_type: str, pct: int | None) -> None:
+        from src.ledger_analytics import clear_bottle_ml_accumulators  # noqa: PLC0415
+
         self._flush_detail_for(list_type)
         selected = self._selected_perfumes_for(list_type)
         ids = [int(p.id) for p in selected if p.id is not None]
@@ -153,7 +155,13 @@ class MainWindowBatchMixin:
             for p in selected
             if p.id is not None
         }
-        undo_entry: dict[str, object] = {"kind": "bulk_fields", "list_type": list_type, "prev_fields": prev_fields}
+        prev_accs = {pid: clear_bottle_ml_accumulators(self.db, pid) for pid in ids}
+        undo_entry: dict[str, object] = {
+            "kind": "bulk_fields",
+            "list_type": list_type,
+            "prev_fields": prev_fields,
+            "prev_accs": prev_accs,
+        }
         self._push_undo(undo_entry)
         self.db.bulk_update_user_fields(ids, remaining_pct=pct, update_remaining_pct=True)
         self._reload_list(list_type, keep_selected_ids=set(ids))
@@ -296,7 +304,7 @@ class MainWindowBatchMixin:
         self._clear_undo_sort_state(list_type)
         self._clear_undo_sort_state(target)
         prev_positions = [
-            (int(p.id), p.list_type, p.shop_id, int(p.rank_position))
+            (int(p.id), p.list_type, p.shop_id, int(p.rank_position), p.remaining_pct)
             for p in selected
             if p.id is not None
         ]
@@ -462,7 +470,7 @@ class MainWindowBatchMixin:
         if target_shop is None:
             return
         prev_positions = [
-            (int(p.id), p.list_type, p.shop_id, int(p.rank_position))
+            (int(p.id), p.list_type, p.shop_id, int(p.rank_position), p.remaining_pct)
             for p in selected
             if p.id is not None
         ]
@@ -597,10 +605,23 @@ class MainWindowBatchMixin:
         if not ids:
             return
         if confirm:
+            from src.ui.perfume_actions import _cascade_delete_summary  # noqa: PLC0415
+
+            agg: dict[str, int] = {}
+            for pid in ids:
+                for line in _cascade_delete_summary(self.db, pid):
+                    parts = line.split(" ", 1)
+                    if len(parts) == 2 and parts[0].isdigit():
+                        agg[parts[1]] = agg.get(parts[1], 0) + int(parts[0])
+            cascade_txt = ""
+            if agg:
+                cascade_txt = "\n\nZostaną również usunięte lub odpięte powiązane dane:\n• " + "\n• ".join(
+                    f"{cnt} {lbl}" for lbl, cnt in agg.items()
+                )
             reply = show_plain_message(
                 self,  # type: ignore[arg-type]
                 "Usuń zaznaczone perfumy",
-                f"Czy na pewno usunąć {len(ids)} zaznaczonych pozycji?\n(Po usunięciu możesz je przywrócić przez „↩ Cofnij” lub Ctrl+Z.)",
+                f"Czy na pewno usunąć {len(ids)} zaznaczonych pozycji?{cascade_txt}\n(Po usunięciu możesz je przywrócić przez „↩ Cofnij” lub Ctrl+Z.)",
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 default_button=QMessageBox.StandardButton.No,
@@ -670,29 +691,66 @@ class MainWindowBatchMixin:
                 self.show_toast("Brak wyników Areny Testów dla pozycji na Liście Życzeń")
                 return
 
-        title = "Posortować ranking?" if list_type == "owned" else "Posortować Listę Życzeń?"
-        body = (
-            "Ta akcja zmieni aktualną kolejność klocków w Twoim rankingu "
-            "(będziesz mógł ją cofnąć przyciskiem „Cofnij sortowanie”). Kontynuować?"
-            if list_type == "owned"
-            else "Ta akcja zmieni aktualną kolejność priorytetów na Twojej Liście Życzeń "
-            "(będziesz mógł ją cofnąć przyciskiem „Cofnij sortowanie”). Kontynuować?"
-        )
-        reply = show_plain_message(
-            self,  # type: ignore[arg-type]
-            title,
-            body,
-            icon=QMessageBox.Icon.Question,
-            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        if list_type == "shop":
+            if self._active_shop_id is None or self._active_shop_id <= 0:
+                return
+            shop_id: int | None = int(self._active_shop_id)
+            items = [p for p in self._shop_cache if p.shop_id == shop_id]
+        else:
+            shop_id = None
+            items = self._owned_cache if list_type == "owned" else self._wishlist_cache
+        if len(items) < 2:
             return
+        if key == "arena":
+            arena_map = (
+                self._compute_unified_arena_stats_map()
+                if hasattr(self, "_compute_unified_arena_stats_map")
+                else {}
+            )
+            if not any(p.id is not None and int(p.id) in arena_map for p in items):
+                lbl_l = "Kolekcji" if list_type == "owned" else ("Listy Życzeń" if list_type == "wishlist" else "ofercie sklepu")
+                self.show_toast(f"Brak wyników Areny Testów dla pozycji w {lbl_l}")
+                return
+
+        if list_type in ("owned", "wishlist", "shop"):
+            if list_type == "owned":
+                title = "Posortować ranking?"
+                body = (
+                    "Ta akcja zmieni aktualną kolejność klocków w Twoim rankingu "
+                    "(będziesz mógł ją cofnąć przyciskiem „Cofnij sortowanie”). Kontynuować?"
+                )
+            elif list_type == "wishlist":
+                title = "Posortować Listę Życzeń?"
+                body = (
+                    "Ta akcja zmieni aktualną kolejność priorytetów na Twojej Liście Życzeń "
+                    "(będziesz mógł ją cofnąć przyciskiem „Cofnij sortowanie”). Kontynuować?"
+                )
+            else:
+                shop_obj = self._active_shop_obj() if hasattr(self, "_active_shop_obj") else None
+                shop_lbl = f"„{shop_obj.name}”" if shop_obj is not None else "wybranym sklepie"
+                title = "Posortować ofertę sklepu?"
+                body = (
+                    f"Ta akcja zmieni zapisaną kolejność ofert w sklepie {shop_lbl} "
+                    "(będziesz mógł ją cofnąć przyciskiem „Cofnij sortowanie”). Kontynuować?"
+                )
+            reply = show_plain_message(
+                self,  # type: ignore[arg-type]
+                title,
+                body,
+                icon=QMessageBox.Icon.Question,
+                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
 
         prev_order = [int(p.id) for p in items if p.id is not None]
         if list_type == "owned":
             self._pre_sort_owned_order = prev_order
-        else:
+        elif list_type == "wishlist":
             self._undo.pre_sort_wishlist_order = prev_order
+        else:
+            self._undo.pre_sort_shop_order = prev_order
+            self._undo.pre_sort_shop_id = shop_id
         if key == "arena":
             from src.ui.filter_options import sort_perfumes_by_key  # noqa: PLC0415
 
@@ -736,30 +794,51 @@ class MainWindowBatchMixin:
         else:
             sorted_list = self._sort_perfumes_by_key(items, key)
 
-        self.db.reorder_perfumes([int(p.id) for p in sorted_list if p.id is not None], list_type=list_type)
+        if list_type == "shop" and shop_id is not None:
+            self.db.reorder_perfumes([int(p.id) for p in sorted_list if p.id is not None], list_type="shop", shop_id=shop_id)
+        else:
+            self.db.reorder_perfumes([int(p.id) for p in sorted_list if p.id is not None], list_type=list_type)
         self._push_undo(
             {
                 "kind": "reorder",
                 "list_type": list_type,
-                "shop_id": None,
+                "shop_id": shop_id,
                 "prev_order": list(prev_order),
                 "is_auto_sort": True,
             }
         )
-        self._reload_list(list_type)
+        self._reload_list(list_type, preferred_shop_id=shop_id if list_type == "shop" else None)
         if list_type == "owned":
             self._collection_tab.set_undo_sort_visible(True)
             self.show_toast("✓ Zaktualizowano kolejność rankingu (kliknij „↩ Cofnij sortowanie”, aby wrócić)")
-        else:
+        elif list_type == "wishlist":
             self._wishlist_tab.set_undo_sort_visible(True)
             self.show_toast("✓ Zaktualizowano kolejność Listy Życzeń (kliknij „↩ Cofnij sortowanie”, aby wrócić)")
+        else:
+            self._shop_tab.set_undo_sort_visible(True)
+            self.show_toast("✓ Zaktualizowano kolejność oferty sklepu (kliknij „↩ Cofnij sortowanie”, aby wrócić)")
 
     def _undo_list_auto_sort(self, list_type: str) -> None:
-        prev_order = self._pre_sort_owned_order if list_type == "owned" else self._undo.pre_sort_wishlist_order
+        if list_type == "owned":
+            prev_order = self._pre_sort_owned_order
+            shop_id: int | None = None
+        elif list_type == "wishlist":
+            prev_order = self._undo.pre_sort_wishlist_order
+            shop_id = None
+        else:
+            prev_order = self._undo.pre_sort_shop_order
+            shop_id = self._undo.pre_sort_shop_id
         if not prev_order:
             return
         self._clear_undo_sort_state(list_type)
-        self._undo.pop_matching_auto_sort(list_type)
+        self._undo.pop_matching_auto_sort(list_type, shop_id=shop_id)
+        if list_type == "shop" and shop_id is not None:
+            items = [p for p in self._shop_cache if p.shop_id == shop_id]
+            safe_order = self._undo.build_safe_order(prev_order, items)
+            self.db.reorder_perfumes(safe_order, list_type="shop", shop_id=shop_id)
+            self._reload_list("shop", preferred_shop_id=shop_id)
+            self.show_toast("↩ Przywrócono poprzednią kolejność oferty sklepu")
+            return
         items = self._owned_cache if list_type == "owned" else self._wishlist_cache
         safe_order = self._undo.build_safe_order(prev_order, items)
         self.db.reorder_perfumes(safe_order, list_type=list_type)
@@ -782,3 +861,9 @@ class MainWindowBatchMixin:
 
     def _undo_wishlist_auto_sort(self) -> None:
         self._undo_list_auto_sort("wishlist")
+
+    def _on_shop_auto_sort_key(self, key: str) -> None:
+        self._apply_auto_sort("shop", key)
+
+    def _undo_shop_auto_sort(self) -> None:
+        self._undo_list_auto_sort("shop")

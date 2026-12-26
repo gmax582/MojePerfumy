@@ -42,8 +42,14 @@ _FEATURED_CMD_KEYS = frozenset(
 
 _QUICK_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("cmd:collection", "🧴 Przejdź do Mojej Kolekcji", "kolekcja owned flakony lista główna"),
+    ("cmd:quick_add", "＋ Dodaj perfum (szybkie dodawanie Ctrl+N)", "dodaj perfum nowy flakon quick add ctrl+n"),
+    ("cmd:log_wear", "🧴 Zaloguj aplikację teraz", "zaloguj aplikację noszenie psiknij dzisiaj start"),
     ("cmd:wishlist", "☆ Przejdź do Listy Życzeń", "życzenia wishlist zakupy lista"),
     ("cmd:shops", "🏪 Przejdź do zakładki Sklepy", "sklepy oferty cennik sprzedawca"),
+    ("cmd:add_shop", "🏪 Dodaj nowy sklep", "dodaj nowy sklep sprzedawca utwórz"),
+    ("cmd:ph_import", "🛒 Import z PerfumeHub", "import perfumehub ph katalog warianty"),
+    ("cmd:sync_frag", "🔄 Auto-Sync Fragrantica", "sync fragrantica synchronizuj odśwież pobierz dane"),
+    ("cmd:sync_parf", "🔄 Auto-Sync Parfumo", "sync parfumo synchronizuj odśwież pobierz dane"),
     ("cmd:profile_compare", "⇄ Porównanie profili domowników", "porównanie profili domownicy prezenty"),
     ("cmd:sotd", "✨ Co dziś nałożyć? (Doradca Dnia SOTD)", "doradca dnia sotd nałożyć losuj"),
     ("cmd:capsules", "🧳 Garderoba kapsułowa, Taca Miesiąca i wyjazd", "kapsuła taca wyjazd bagaż podróż"),
@@ -115,6 +121,18 @@ class QuickJumpDialog(QDialog):
             )
             tier_txt = f" [Tier {p.tier}]" if p.tier else ""
             meta_bits = [b for b in (p.volume, p.item_kind) if b]
+            if p.list_type in ("shop", "wishlist"):
+                from src.models import effective_offer_price_per_100ml, effective_pln_price  # noqa: PLC0415
+
+                pr_pln = effective_pln_price(p)
+                p100 = effective_offer_price_per_100ml(p)
+                if pr_pln is not None and pr_pln > 0:
+                    pr_str = f"{pr_pln:.0f} zł"
+                    if p100 is not None and p100 > 0:
+                        pr_str += f" · {p100:.0f}/100ml"
+                    meta_bits.append(pr_str)
+                elif p100 is not None and p100 > 0:
+                    meta_bits.append(f"PH ~{p100:.0f}/100ml")
             if p.user_rating > 0:
                 meta_bits.append(f"★{p.user_rating:.1f}")
             st = self._arena_stats.get(int(p.id)) if p.id is not None else None
@@ -363,8 +381,15 @@ class QuickJumpDialog(QDialog):
             return max(0, len(ranked_perfumes) - added)
 
         if cmd_only:
-            _add_cmds(matched_cmds)
-            overflow = 0
+            if scope_filters:
+                # Gdy użytkownik połączy '>' z '@scope', pokaż perfumy w tym zakresie lub podpowiedz komendy zamiast pustego ekranu
+                overflow = _add_perfumes()
+                if not ranked_perfumes:
+                    _add_cmds([(ck, lbl) for ck, lbl, hay in self._cmd_entries if _match_tokens(hay)])
+                    overflow = 0
+            else:
+                _add_cmds(matched_cmds)
+                overflow = 0
         elif scope_filters:
             overflow = _add_perfumes()
         elif not inc_tokens and not exc_tokens:
@@ -408,6 +433,14 @@ class QuickJumpDialog(QDialog):
             more = QListWidgetItem(f"… i jeszcze {overflow} wyników — doprecyzuj frazę wyszukiwania")
             more.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_widget.addItem(more)
+
+        if not cmd_only and not scope_filters and len(raw_s) >= 3 and not ranked_perfumes:
+            it_own = QListWidgetItem(f"＋ Dodaj „{raw_s}” do Mojej Kolekcji i pobierz dane")
+            it_own.setData(Qt.ItemDataRole.UserRole, ("quick_add_owned", raw_s))
+            self.list_widget.addItem(it_own)
+            it_wl = QListWidgetItem(f"☆ Dodaj „{raw_s}” na Listę Życzeń i pobierz dane")
+            it_wl.setData(Qt.ItemDataRole.UserRole, ("quick_add_wishlist", raw_s))
+            self.list_widget.addItem(it_wl)
 
         if self.list_widget.count() == 0:
             empty = QListWidgetItem("Brak pasujących perfum ani poleceń.")

@@ -279,28 +279,65 @@ class ImportDatabaseMixin:
         from src.models import parse_note_timestamp  # noqa: PLC0415
 
         idx_map = note_session_indices or {}
-        note_rows: list[tuple[object, ...]] = []
-        for n_idx, note in enumerate(notes):
-            if int(note.perfume_id) not in valid_pids:
-                continue
-            etype = note.entry_type if note.entry_type in VALID_NOTE_ENTRY_TYPES else "note"
-            content = (note.content or "").strip()
-            raw_ts = (note.created_at or "").strip()
-            parsed_ts = parse_note_timestamp(raw_ts) if raw_ts else None
-            ts = parsed_ts.strftime("%Y-%m-%dT%H:%M:%S") if parsed_ts is not None else local_ts
-            resolved_sid: int | None = None
-            if n_idx in idx_map and idx_map[n_idx] in new_session_id_by_idx:
-                resolved_sid = new_session_id_by_idx[idx_map[n_idx]]
-            elif note_session_indices is None and note.session_id is not None and int(note.session_id) in existing_session_ids:
-                resolved_sid = int(note.session_id)
-            note_rows.append((pid, int(note.perfume_id), resolved_sid, etype, content, ts))
-        if note_rows:
-            self._conn.executemany(
-                "INSERT INTO perfume_notes (profile_id, perfume_id, session_id, entry_type, content, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                note_rows,
-            )
-            imported_notes = len(note_rows)
+        w_map = getattr(self, "_pending_note_weather_by_index", None) or {}
+        if w_map:
+            for n_idx, note in enumerate(notes):
+                if int(note.perfume_id) not in valid_pids:
+                    continue
+                etype = note.entry_type if note.entry_type in VALID_NOTE_ENTRY_TYPES else "note"
+                content = (note.content or "").strip()
+                raw_ts = (note.created_at or "").strip()
+                parsed_ts = parse_note_timestamp(raw_ts) if raw_ts else None
+                ts = parsed_ts.strftime("%Y-%m-%dT%H:%M:%S") if parsed_ts is not None else local_ts
+                resolved_sid: int | None = None
+                if n_idx in idx_map and idx_map[n_idx] in new_session_id_by_idx:
+                    resolved_sid = new_session_id_by_idx[idx_map[n_idx]]
+                elif note_session_indices is None and note.session_id is not None and int(note.session_id) in existing_session_ids:
+                    resolved_sid = int(note.session_id)
+                cur_n = self._conn.execute(
+                    "INSERT INTO perfume_notes (profile_id, perfume_id, session_id, entry_type, content, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (pid, int(note.perfume_id), resolved_sid, etype, content, ts),
+                )
+                nid = int(cur_n.lastrowid or 0)
+                imported_notes += 1
+                w_data = w_map.get(n_idx)
+                if nid > 0 and isinstance(w_data, dict):
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO wear_weather (profile_id, note_id, temp_c, humidity_pct, condition, location_name) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            pid,
+                            nid,
+                            float(w_data.get("temp_c") or 0.0),
+                            w_data.get("humidity_pct"),
+                            str(w_data.get("condition") or "")[:80],
+                            str(w_data.get("location_name") or "")[:120],
+                        ),
+                    )
+        else:
+            note_rows: list[tuple[object, ...]] = []
+            for n_idx, note in enumerate(notes):
+                if int(note.perfume_id) not in valid_pids:
+                    continue
+                etype = note.entry_type if note.entry_type in VALID_NOTE_ENTRY_TYPES else "note"
+                content = (note.content or "").strip()
+                raw_ts = (note.created_at or "").strip()
+                parsed_ts = parse_note_timestamp(raw_ts) if raw_ts else None
+                ts = parsed_ts.strftime("%Y-%m-%dT%H:%M:%S") if parsed_ts is not None else local_ts
+                resolved_sid = None
+                if n_idx in idx_map and idx_map[n_idx] in new_session_id_by_idx:
+                    resolved_sid = new_session_id_by_idx[idx_map[n_idx]]
+                elif note_session_indices is None and note.session_id is not None and int(note.session_id) in existing_session_ids:
+                    resolved_sid = int(note.session_id)
+                note_rows.append((pid, int(note.perfume_id), resolved_sid, etype, content, ts))
+            if note_rows:
+                self._conn.executemany(
+                    "INSERT INTO perfume_notes (profile_id, perfume_id, session_id, entry_type, content, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    note_rows,
+                )
+                imported_notes = len(note_rows)
         return imported_sessions, imported_notes
 
     def import_backup_extras(
@@ -364,12 +401,16 @@ class ImportDatabaseMixin:
                     int(extras_plan.unmatched_sessions),
                     int(extras_plan.unmatched_notes),
                 )
-                imp_sessions, imp_notes = self._import_extras_in_tx(
-                    extras_plan.sessions_to_add,
-                    extras_plan.notes_to_add,
-                    pid=pid,
-                    note_session_indices=extras_plan.note_session_indices,
-                )
+                self._pending_note_weather_by_index = extras_plan.note_weather_by_index
+                try:
+                    imp_sessions, imp_notes = self._import_extras_in_tx(
+                        extras_plan.sessions_to_add,
+                        extras_plan.notes_to_add,
+                        pid=pid,
+                        note_session_indices=extras_plan.note_session_indices,
+                    )
+                finally:
+                    self._pending_note_weather_by_index = None
 
         self._commit_staged_perfumes(inserted_all)
         self._commit_staged_updates(staged_updates)

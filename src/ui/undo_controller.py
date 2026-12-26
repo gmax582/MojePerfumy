@@ -18,12 +18,16 @@ class UndoController:
         self.stack: list[dict[str, Any]] = []
         self.pre_sort_owned_order: list[int] | None = None
         self.pre_sort_wishlist_order: list[int] | None = None
+        self.pre_sort_shop_order: list[int] | None = None
+        self.pre_sort_shop_id: int | None = None
         self.last_deleted_snapshot: list[DeletedPerfumeSnapshot] | None = None
 
     def clear_all(self) -> None:
         self.stack.clear()
         self.pre_sort_owned_order = None
         self.pre_sort_wishlist_order = None
+        self.pre_sort_shop_order = None
+        self.pre_sort_shop_id = None
         self.last_deleted_snapshot = None
 
     def clear_sort_state(self, list_type: str | None = None) -> None:
@@ -31,6 +35,9 @@ class UndoController:
             self.pre_sort_owned_order = None
         if list_type in (None, "wishlist"):
             self.pre_sort_wishlist_order = None
+        if list_type in (None, "shop"):
+            self.pre_sort_shop_order = None
+            self.pre_sort_shop_id = None
 
     def _sync_last_deleted_snapshot(self) -> None:
         for idx in range(len(self.stack) - 1, -1, -1):
@@ -46,13 +53,14 @@ class UndoController:
             del self.stack[:-MAX_UNDO_STACK]
             self._sync_last_deleted_snapshot()
 
-    def pop_matching_auto_sort(self, list_type: str | None = None) -> None:
+    def pop_matching_auto_sort(self, list_type: str | None = None, *, shop_id: int | None = None) -> None:
         for idx in range(len(self.stack) - 1, -1, -1):
             item = self.stack[idx]
             if (
                 item.get("kind") == "reorder"
                 and item.get("is_auto_sort")
                 and (list_type is None or item.get("list_type") == list_type)
+                and (list_type != "shop" or shop_id is None or item.get("shop_id") == shop_id)
             ):
                 self.stack.pop(idx)
                 break
@@ -92,7 +100,7 @@ class UndoController:
     def undo_move(
         self,
         db: PerfumeDatabase,
-        prev_positions: list[tuple[int, str, int | None, int]],
+        prev_positions: list[tuple[Any, ...]],
         target_list: str,
         reload_list_cb: Callable[[str], None],
     ) -> int:
@@ -109,7 +117,14 @@ class UndoController:
                 for r in db._conn.execute("SELECT id FROM shops WHERE profile_id = ?", (pid_prof,)).fetchall()
             }
             old_buckets: set[tuple[str, int | None]] = set()
-            for pid, old_lt, old_sid, old_rank in prev_positions:
+            for item_pos in prev_positions:
+                if len(item_pos) >= 5:
+                    pid, old_lt, old_sid, old_rank, old_rem_pct = item_pos[:5]
+                    has_rem_pct = True
+                else:
+                    pid, old_lt, old_sid, old_rank = item_pos[:4]
+                    old_rem_pct = None
+                    has_rem_pct = False
                 if old_lt not in ("owned", "wishlist", "shop"):
                     continue
                 row = db._conn.execute(
@@ -130,6 +145,12 @@ class UndoController:
                             "WHERE id = ? AND profile_id = ?",
                             (old_lt, bucket_sid, now, int(pid), pid_prof),
                         )
+                    elif old_lt == "owned" and has_rem_pct:
+                        db._conn.execute(
+                            "UPDATE perfumes SET list_type = ?, shop_id = ?, remaining_pct = ?, updated_at = ? "
+                            "WHERE id = ? AND profile_id = ?",
+                            (old_lt, bucket_sid, old_rem_pct, now, int(pid), pid_prof),
+                        )
                     else:
                         db._conn.execute(
                             "UPDATE perfumes SET list_type = ?, shop_id = ?, updated_at = ? "
@@ -138,6 +159,11 @@ class UndoController:
                         )
                     old_buckets.add((cur_lt, cur_sid if cur_lt == "shop" else None))
                     affected_lists.add(cur_lt)
+                elif old_lt == "owned" and has_rem_pct:
+                    db._conn.execute(
+                        "UPDATE perfumes SET remaining_pct = ?, updated_at = ? WHERE id = ? AND profile_id = ?",
+                        (old_rem_pct, now, int(pid), pid_prof),
+                    )
                 affected_lists.add(old_lt)
                 restored_by_bucket.setdefault((old_lt, bucket_sid), []).append((old_rank, int(pid)))
                 restored_count += 1

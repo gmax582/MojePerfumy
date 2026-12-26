@@ -94,6 +94,11 @@ def seed_participants(
         pool,
         key=lambda p: (
             -(
+                stats_map[int(p.id)].conservative_rating
+                if (p.id is not None and int(p.id) in stats_map and stats_map[int(p.id)].sessions_count > 0)
+                else -10_000.0
+            ),
+            -(
                 stats_map[int(p.id)].display_score
                 if (p.id is not None and int(p.id) in stats_map and stats_map[int(p.id)].sessions_count > 0)
                 else -10_000

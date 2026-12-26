@@ -244,10 +244,13 @@ def filter_full_bottle_variants(
 
 
 def _item_kind_for_variant(v: PerfumeHubVariant) -> str:
-    if v.kind == "tester":
+    k = (v.kind or "").strip().casefold()
+    if k == "tester":
         return "Tester"
-    if v.kind == "zestaw":
+    if k == "zestaw":
         return "Zestaw"
+    if k in ("wkład", "wklad", "refill"):
+        return "Wkład"
     return "Flakon"
 
 

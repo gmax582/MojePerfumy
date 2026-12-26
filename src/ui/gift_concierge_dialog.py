@@ -64,6 +64,8 @@ class GiftConciergeDialog(QDialog):
         *,
         on_jump_perfume: Callable[[int], None] | None = None,
         on_add_wishlist: Callable[[Perfume], None] | None = None,
+        on_add_to_cart: Callable[[int], None] | None = None,
+        on_compare_items: Callable[[list[Perfume]], None] | None = None,
         get_setting_cb: Callable[[str, str], str] | None = None,
         set_setting_cb: Callable[[str, str], None] | None = None,
         parent: QWidget | None = None,
@@ -75,6 +77,8 @@ class GiftConciergeDialog(QDialog):
         self._candidates = list(candidates)
         self._on_jump_perfume = on_jump_perfume
         self._on_add_wishlist = on_add_wishlist
+        self._on_add_to_cart = on_add_to_cart
+        self._on_compare_items = on_compare_items
         self._get_setting_cb = get_setting_cb or (getattr(db, "get_setting", None) if db is not None else None)
         self._set_setting_cb = set_setting_cb or (getattr(db, "set_setting", None) if db is not None else None)
         self._editing_recipient_id: int | None = None
@@ -197,6 +201,7 @@ class GiftConciergeDialog(QDialog):
         self._table.setHorizontalHeaderLabels(["Propozycja", "Lista", "Dopasowanie", "Cena", "Powody"])
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._table.verticalHeader().setVisible(False)
         self._table.itemSelectionChanged.connect(self._sync_action_buttons)
         self._table.itemDoubleClicked.connect(lambda _it: self._on_jump_selected())
@@ -218,12 +223,20 @@ class GiftConciergeDialog(QDialog):
         self._btn_wl = QPushButton("＋ Na Listę życzeń")
         self._btn_wl.setEnabled(False)
         self._btn_wl.clicked.connect(self._on_add_selected_wishlist)
+        self._btn_cart = QPushButton("🛒 Do Koszyka")
+        self._btn_cart.setEnabled(False)
+        self._btn_cart.clicked.connect(self._on_add_selected_cart)
+        self._btn_compare = QPushButton("⚖️ Porównaj (2–4)")
+        self._btn_compare.setEnabled(False)
+        self._btn_compare.clicked.connect(self._on_compare_selected)
         self._btn_copy = QPushButton("📋 Kopiuj krótką listę")
         self._btn_copy.clicked.connect(self._on_copy_shortlist)
         self._status_lbl = set_plain_text_format(QLabel(""))
         self._status_lbl.setProperty("muted", True)
         btns.addWidget(self._btn_jump)
         btns.addWidget(self._btn_wl)
+        btns.addWidget(self._btn_cart)
+        btns.addWidget(self._btn_compare)
         btns.addWidget(self._btn_copy)
         btns.addWidget(self._status_lbl, 1)
         btn_close = QPushButton("Zamknij")
@@ -356,8 +369,42 @@ class GiftConciergeDialog(QDialog):
             already = p is not None and (p.list_type == "wishlist" or id(p) in self._added_wl_keys)
             self._btn_wl.setText("✓ Na Liście życzeń" if already else "＋ Na Listę życzeń")
             self._btn_wl.setEnabled(self._on_add_wishlist is not None and p is not None and not already)
+        if hasattr(self, "_btn_cart"):
+            self._btn_cart.setEnabled(
+                self._on_add_to_cart is not None
+                and p is not None
+                and p.id is not None
+                and p.list_type in ("wishlist", "shop")
+            )
+        if hasattr(self, "_btn_compare"):
+            sel_items = self._selected_perfumes()
+            self._btn_compare.setEnabled(self._on_compare_items is not None and 2 <= len(sel_items) <= 4)
         if hasattr(self, "_btn_copy"):
             self._btn_copy.setEnabled(bool(self._last_hits))
+
+    def _selected_perfumes(self) -> list[Perfume]:
+        sm = self._table.selectionModel()
+        if sm is None:
+            return []
+        rows = sorted({idx.row() for idx in sm.selectedRows()})
+        out: list[Perfume] = []
+        for r in rows:
+            it = self._table.item(r, 0)
+            p = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+            if isinstance(p, Perfume):
+                out.append(p)
+        return out
+
+    def _on_add_selected_cart(self) -> None:
+        p = self._selected_perfume()
+        if p is not None and p.id is not None and self._on_add_to_cart is not None:
+            self._on_add_to_cart(int(p.id))
+            self.accept()
+
+    def _on_compare_selected(self) -> None:
+        sel = self._selected_perfumes()
+        if 2 <= len(sel) <= 4 and self._on_compare_items is not None:
+            self._on_compare_items(sel)
 
     def _selected_perfume(self) -> Perfume | None:
         row = self._table.currentRow()

@@ -42,6 +42,8 @@ class OrderOptimizerDialog(QDialog):
         *,
         on_send_to_cart: Callable[[set[int]], None] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
+        initial_qty_map: dict[int, int] | None = None,
+        initial_price_overrides: dict[int, float] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -53,6 +55,10 @@ class OrderOptimizerDialog(QDialog):
         self._tagged_targets = [p for p in self._shop_perfumes if "Do dokupienia" in (p.user_tags or [])]
         self._on_send_to_cart = on_send_to_cart
         self._on_jump_perfume = on_jump_perfume
+        self._initial_qty_map: dict[int, int] = dict(initial_qty_map or {})
+        self._initial_price_overrides: dict[int, float] = dict(initial_price_overrides or {})
+        self.mapped_qty_by_offer_id: dict[int, int] = {}
+        self.mapped_price_overrides_by_offer_id: dict[int, float] = {}
         self._plans: list[OrderPlan] = []
         self._excluded_shop_ids: set[int] = set()
         self._manual_shop_overrides: dict[int, int] = {}
@@ -297,17 +303,25 @@ class OrderOptimizerDialog(QDialog):
         self._recompute()
 
     def _find_matching_offers_for_target(self, target: Perfume) -> list[tuple[Shop, Perfume, float, float | None]]:
+        from src.deduplicator import PerfumeMatchIndex, candidate_names_for_perfume  # noqa: PLC0415
         from src.shopping_cart import _resolve_offer_pricing_with_source  # noqa: PLC0415
-        from src.text_utils import normalize_key  # noqa: PLC0415
 
-        t_key = normalize_key(target.display_title)
         shops_by_id = {int(s.id): s for s in self._shops if s.id is not None and int(s.id) not in self._excluded_shop_ids}
         allow_ph = self._chk_ph_fallback.isChecked()
+        target_idx = PerfumeMatchIndex([target])
+        target_frag_url = (target.fragrantica_url or target.fragrantica_en_url or "").strip().rstrip("/").casefold()
         matches: dict[int, tuple[Shop, Perfume, float, float | None]] = {}
         for sp in self._shop_perfumes:
             if sp.shop_id is None or int(sp.shop_id) not in shops_by_id:
                 continue
-            if normalize_key(sp.display_title) != t_key:
+            sp_frag_url = (sp.fragrantica_url or sp.fragrantica_en_url or "").strip().rstrip("/").casefold()
+            matched = bool(target_frag_url and sp_frag_url and target_frag_url == sp_frag_url)
+            if not matched:
+                for cand_nm in (*candidate_names_for_perfume(sp), sp.display_title):
+                    if cand_nm and target_idx.find_match(cand_nm, mode="smart") is not None:
+                        matched = True
+                        break
+            if not matched:
                 continue
             pr, _v, per100, _src = _resolve_offer_pricing_with_source(sp, allow_ph_fallback=allow_ph)
             if pr is None or pr <= 0:
@@ -500,6 +514,19 @@ class OrderOptimizerDialog(QDialog):
         active = getattr(self, "_last_rendered_plan", None) or self._active_plans()[0]
         offer_ids = {int(m.offer.id) for g in active.groups for m in g.items if m.offer.id is not None}
         if offer_ids:
+            self.mapped_qty_by_offer_id = {}
+            self.mapped_price_overrides_by_offer_id = {}
+            for g in active.groups:
+                for m in g.items:
+                    if m.offer.id is None:
+                        continue
+                    oid = int(m.offer.id)
+                    if m.target.id is not None:
+                        tid = int(m.target.id)
+                        if tid in self._initial_qty_map and int(self._initial_qty_map[tid]) > 1:
+                            self.mapped_qty_by_offer_id[oid] = int(self._initial_qty_map[tid])
+                        if tid in self._initial_price_overrides:
+                            self.mapped_price_overrides_by_offer_id[oid] = float(self._initial_price_overrides[tid])
             self.selected_plan_shipping_pln = float(active.shipping_total_pln)
             self.replace_cart = self._chk_replace_cart.isChecked()
             self._on_send_to_cart(offer_ids)

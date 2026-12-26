@@ -1145,6 +1145,7 @@ class PerfumeDatabase(
                 (int(perfume_id), prof_id),
             )
             self._reindex_in_tx(list_type, prof_id, shop_id=shop_id if list_type == "shop" else None)
+            self._prune_ranking_excluded_ids_in_tx(prof_id, {int(perfume_id)})
 
     def bulk_update_user_fields(
         self,
@@ -1367,7 +1368,30 @@ class PerfumeDatabase(
                 deleted += cur.rowcount
             for lt, sid in affected_buckets:
                 self._reindex_in_tx(lt, prof_id, shop_id=sid)
+            if deleted > 0:
+                self._prune_ranking_excluded_ids_in_tx(prof_id, set(ids))
         return deleted
+
+    def _prune_ranking_excluded_ids_in_tx(self, profile_id: int, removed_ids: set[int]) -> None:
+        if not removed_ids:
+            return
+        key = f"ranking_excluded_ids_{int(profile_id)}"
+        row = self._conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+        if row is None or not row["value"]:
+            return
+        try:
+            arr = json.loads(str(row["value"]))
+            if not isinstance(arr, list):
+                return
+            cleaned = [int(x) for x in arr if str(x).isdigit() and int(x) not in removed_ids]
+            if len(cleaned) != len(arr):
+                self._conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, json.dumps(cleaned)),
+                )
+        except (ValueError, TypeError):
+            return
 
     def clear_list(
         self,

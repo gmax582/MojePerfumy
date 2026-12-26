@@ -159,6 +159,7 @@ class DiscoveryTab(QWidget):
     """Zakładka automatycznego wyszukiwania perfum spełniających kryteria Fragrantica + odlewki PerfumeHub."""
 
     addResultsRequested = Signal(list, str)  # list[DiscoveryResult], target_list_type ("wishlist" | "owned")
+    compareItemsRequested = Signal(list)  # list[Perfume] (2–4 pozycje)
     toastRequested = Signal(str)
 
     def __init__(
@@ -194,6 +195,7 @@ class DiscoveryTab(QWidget):
         self._seen_result_keys: set[str] = set()
         self._added_result_keys: set[str] = set()
         self._added_keys_by_list: dict[str, set[str]] = {}
+        self._allow_multi_shop_readd = False
         self._last_progress_summary: str = ""
         self._loading_criteria = False
         self._save_criteria_timer = QTimer(self)
@@ -215,6 +217,8 @@ class DiscoveryTab(QWidget):
 
     def reset_for_profile_switch(self) -> None:
         self.stop_worker()
+        if hasattr(self, "_session_shop_added_keys"):
+            self._session_shop_added_keys.clear()
         self.clear_results()
         self._reset_criteria_to_defaults()
         self.load_saved_criteria()
@@ -517,7 +521,7 @@ class DiscoveryTab(QWidget):
         fc.addWidget(row4_host)
         root.addWidget(filter_card)
 
-        # Pasek postępu i statystyk
+        # Pasek postępu i statystyk + zawijany wiersz filtrów końcowych
         status_row = QHBoxLayout()
         status_row.setSpacing(10)
         self._progress_bar = QProgressBar()
@@ -531,9 +535,15 @@ class DiscoveryTab(QWidget):
         status_row.addWidget(self._progress_bar)
         status_row.addWidget(self._status_label, 1)
         status_row.addWidget(self._stats_label)
+        root.addLayout(status_row)
+
+        post_flt_host = QWidget()
+        post_flt_host.setStyleSheet("background: transparent;")
+        post_flt_row = FlowLayout(post_flt_host, margin=0, h_spacing=8, v_spacing=6)
         self._results_search_edit = QLineEdit()
         self._results_search_edit.setClearButtonEnabled(True)
-        self._results_search_edit.setMaximumWidth(220)
+        self._results_search_edit.setMinimumWidth(180)
+        self._results_search_edit.setMaximumWidth(240)
         self._results_search_edit.setPlaceholderText("🔎 Filtruj wyniki (nazwa, akordy)...")
         self._results_search_edit.textChanged.connect(self._apply_results_filter)
         self._post_min_dna_spin = QSpinBox()
@@ -560,31 +570,35 @@ class DiscoveryTab(QWidget):
         self._post_hide_added_cb = QCheckBox("Ukryj dodane")
         self._post_hide_added_cb.setToolTip("Ukrywa wyniki już dodane do kolekcji / listy życzeń / sklepu w tej sesji")
         self._post_hide_added_cb.toggled.connect(self._apply_results_filter)
-        status_row.addWidget(self._results_search_edit)
-        status_row.addWidget(self._post_min_dna_spin)
-        status_row.addWidget(self._post_min_rating_spin)
-        status_row.addWidget(self._post_max_p100_spin)
-        status_row.addWidget(self._post_hide_added_cb)
+        post_flt_row.addWidget(self._results_search_edit)
+        post_flt_row.addWidget(self._post_min_dna_spin)
+        post_flt_row.addWidget(self._post_min_rating_spin)
+        post_flt_row.addWidget(self._post_max_p100_spin)
+        post_flt_row.addWidget(self._post_hide_added_cb)
         self._btn_clear_post_filters = QPushButton("✕ Wyczyść filtry")
         self._btn_clear_post_filters.setProperty("variant", "ghost")
         self._btn_clear_post_filters.clicked.connect(self._clear_post_filters)
         self._btn_clear_post_filters.hide()
-        status_row.addWidget(self._btn_clear_post_filters)
+        post_flt_row.addWidget(self._btn_clear_post_filters)
         self._btn_select_visible = QPushButton("☑ Zaznacz widoczne")
         self._btn_select_visible.setProperty("variant", "ghost")
         self._btn_select_visible.clicked.connect(self._select_all_visible)
         self._btn_select_visible.setEnabled(False)
-        status_row.addWidget(self._btn_select_visible)
+        post_flt_row.addWidget(self._btn_select_visible)
+        self._btn_deselect_all = QPushButton("☐ Odznacz")
+        self._btn_deselect_all.setProperty("variant", "ghost")
+        post_flt_row.addWidget(self._btn_deselect_all)
         self._btn_retry_rejected = QPushButton("🔄 Ponów odrzucone")
         self._btn_retry_rejected.setProperty("variant", "ghost")
-        self._btn_retry_rejected.setToolTip("Ponawia skanowanie z pominięciem już zapisanych pozycji w cache")
+        self._btn_retry_rejected.setToolTip("Ponawia pełne skanowanie (już zapisane wyniki wczytają się z cache, a błędy pobierania spróbuje ponownie)")
         self._btn_retry_rejected.clicked.connect(self.start_discovery)
         self._btn_retry_rejected.hide()
-        status_row.addWidget(self._btn_retry_rejected)
-        root.addLayout(status_row)
+        post_flt_row.addWidget(self._btn_retry_rejected)
+        root.addWidget(post_flt_host)
 
         # Tabela wyników
         self._table = QTableWidget(0, 8)
+        self._btn_deselect_all.clicked.connect(self._table.clearSelection)
         self._table.setHorizontalHeaderLabels([
             "Perfumy",
             "Ocena Fragrantica",
@@ -620,10 +634,13 @@ class DiscoveryTab(QWidget):
         self._table.setColumnWidth(5, 120)
         self._table.setColumnWidth(6, 110)
         root.addWidget(self._table, 1)
-        self._empty_lbl = set_plain_text_format(QLabel(""))
+        self._empty_lbl = set_plain_text_format(
+            QLabel("Ustaw kryteria powyżej i kliknij „🔎 Szukaj perfum”, aby rozpocząć odkrywanie (lub użyj trybu „⚡ Lokalny cache”).")
+        )
         self._empty_lbl.setProperty("muted", True)
         self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_lbl.hide()
+        self._empty_lbl.setWordWrap(True)
+        self._empty_lbl.setStyleSheet("padding: 18px;")
         root.addWidget(self._empty_lbl)
 
         # Pasek akcji na dole
@@ -641,6 +658,11 @@ class DiscoveryTab(QWidget):
         self._btn_add_shop = QPushButton("🏪 Dodaj do Sklepu")
         self._btn_add_shop.setEnabled(False)
         self._btn_add_shop.clicked.connect(lambda: self._emit_add_selected("shop"))
+
+        self._btn_compare = QPushButton("⚖️ Porównaj (2–4)")
+        self._btn_compare.setToolTip("Porównaj 2–4 zaznaczone odkryte perfumy obok siebie przed dodaniem do bazy")
+        self._btn_compare.setEnabled(False)
+        self._btn_compare.clicked.connect(self._on_compare_selected)
 
         self._btn_copy_results = QPushButton("📋 Kopiuj wyniki")
         self._btn_copy_results.setProperty("variant", "ghost")
@@ -665,6 +687,7 @@ class DiscoveryTab(QWidget):
         actions_row.addWidget(self._btn_add_wishlist)
         actions_row.addWidget(self._btn_add_owned)
         actions_row.addWidget(self._btn_add_shop)
+        actions_row.addWidget(self._btn_compare)
         actions_row.addWidget(self._btn_copy_results)
         actions_row.addWidget(self._btn_export_csv)
         actions_row.addStretch()
@@ -864,7 +887,21 @@ class DiscoveryTab(QWidget):
     def should_auto_download_covers(self) -> bool:
         return bool(self._auto_download_covers_cb.isChecked())
 
-    def _existing_status(self, name: str) -> str:
+    def _existing_status(self, name: str, frag_url: str = "") -> str:
+        clean_u = (frag_url or "").split("#")[0].split("?")[0].rstrip("/").casefold()
+        if clean_u:
+            for lt_name, getter in (
+                ("owned", getattr(self, "_get_owned", None)),
+                ("wishlist", getattr(self, "_get_wishlist", None)),
+                ("shop", getattr(self, "_get_all_shop", None)),
+            ):
+                if getter is None:
+                    continue
+                for p in getter():
+                    for pu in (p.fragrantica_url, p.fragrantica_en_url):
+                        pu_c = (pu or "").split("#")[0].split("?")[0].rstrip("/").casefold()
+                        if pu_c and pu_c == clean_u:
+                            return lt_name
         if self._get_match_index is None or not name or not name.strip():
             return ""
         if self._get_match_index("owned").find_match(name) is not None:
@@ -1080,6 +1117,8 @@ class DiscoveryTab(QWidget):
         self._progress_bar.setValue(0)
         self._status_label.setText("Uruchamiam odkrywanie...")
         self._stats_label.setText("")
+        if hasattr(self, "_empty_lbl"):
+            self._empty_lbl.hide()
         self._set_running_ui(True)
 
         worker = DiscoveryWorker(
@@ -1158,6 +1197,8 @@ class DiscoveryTab(QWidget):
         self._stats_label.setText("")
         self._status_label.setText("Gotowy do odkrywania. Ustaw kryteria i kliknij „Rozpocznij odkrywanie”.")
         self._progress_bar.setValue(0)
+        if hasattr(self, "_empty_lbl"):
+            self._empty_lbl.hide()
         if hasattr(self, "_btn_retry_rejected"):
             self._btn_retry_rejected.hide()
         if hasattr(self, "_results_search_edit"):
@@ -1244,7 +1285,10 @@ class DiscoveryTab(QWidget):
         if hasattr(self, "_btn_retry_rejected"):
             self._btn_retry_rejected.setVisible(summary.progress.rejected_fetch > 0)
         if hasattr(self, "_empty_lbl") and not summary.results and not summary.cancelled:
-            self._empty_lbl.setText("Brak perfum spełniających wszystkie kryteria — spróbuj poluzować filtry.")
+            if summary.warning:
+                self._empty_lbl.setText(f"⚠ {summary.warning}")
+            else:
+                self._empty_lbl.setText("Brak perfum spełniających wszystkie kryteria — spróbuj poluzować filtry.")
             self._empty_lbl.show()
         if summary.warning:
             self.toastRequested.emit(f"⚠ {summary.warning}")
@@ -1276,7 +1320,7 @@ class DiscoveryTab(QWidget):
         name_txt = base_name
         if result.release_year:
             name_txt = f"{name_txt} ({result.release_year})"
-        existing_stat = self._existing_status(result.display_name)
+        existing_stat = self._existing_status(result.display_name, result.fragrantica_url)
         if existing_stat == "owned":
             name_txt = f"[Masz] {name_txt}"
         elif existing_stat == "wishlist":
@@ -1547,6 +1591,15 @@ class DiscoveryTab(QWidget):
         except OSError as exc:
             self.toastRequested.emit(f"⚠ Błąd zapisu CSV: {exc}")
 
+    def _on_compare_selected(self) -> None:
+        from src.discovery import build_perfume_from_discovery  # noqa: PLC0415
+
+        selected = self._selected_results()
+        if not (2 <= len(selected) <= 4):
+            return
+        perfumes = [build_perfume_from_discovery(r, "wishlist") for r in selected]
+        self.compareItemsRequested.emit(perfumes)
+
     def _update_action_buttons(self) -> None:
         selected = self._selected_results()
         has_sel = bool(selected)
@@ -1563,6 +1616,8 @@ class DiscoveryTab(QWidget):
             f"🏆 Dodaj zaznaczone do Kolekcji ({n_sel})" if n_sel else "🏆 Dodaj zaznaczone do Kolekcji"
         )
         self._btn_add_shop.setText(f"🏪 Dodaj do Sklepu ({n_sel})" if n_sel else "🏪 Dodaj do Sklepu")
+        if hasattr(self, "_btn_compare"):
+            self._btn_compare.setEnabled(2 <= n_sel <= 4)
         self._btn_copy_results.setEnabled(n_vis > 0)
         if hasattr(self, "_btn_export_csv"):
             exp_cnt = n_sel if n_sel else n_vis
@@ -1587,18 +1642,96 @@ class DiscoveryTab(QWidget):
         self._btn_open_frag.setEnabled(any(bool(r.fragrantica_url) for r in selected))
         self._btn_open_ph.setEnabled(any(bool(r.perfumehub_url) for r in selected))
 
+    def refresh_existing_badges(self) -> None:
+        """Odświeża oznaczenia [Masz]/[Życzenia]/[Sklep], kolory, tooltipy oraz blokady ponownego dodania."""
+        from PySide6.QtGui import QBrush  # noqa: PLC0415
+
+        was_sorting = self._table.isSortingEnabled()
+        if was_sorting:
+            self._table.setSortingEnabled(False)
+        try:
+            for row in range(self._table.rowCount()):
+                it = self._table.item(row, 0)
+                res_idx = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+                if it is None or not isinstance(res_idx, int) or not (0 <= res_idx < len(self._results)):
+                    continue
+                result = self._results[res_idx]
+                key = self._result_dedupe_key(result)
+                existing_stat = self._existing_status(result.display_name, result.fragrantica_url)
+
+                # Odblokuj ponowne dodanie, jeśli pozycja została usunięta lub przeniesiona poza daną listę
+                for lt_check in ("owned", "wishlist"):
+                    bucket = self._added_keys_by_list.get(lt_check)
+                    if bucket and key in bucket and existing_stat != lt_check:
+                        bucket.discard(key)
+                if not getattr(self, "_allow_multi_shop_readd", False):
+                    shop_bucket = self._added_keys_by_list.get("shop")
+                    if shop_bucket and key in shop_bucket and existing_stat != "shop":
+                        shop_bucket.discard(key)
+
+                name_txt = result.display_name
+                if result.release_year:
+                    name_txt = f"{name_txt} ({result.release_year})"
+                if existing_stat == "owned":
+                    name_txt = f"[Masz] {name_txt}"
+                elif existing_stat == "wishlist":
+                    name_txt = f"[Życzenia] {name_txt}"
+                elif existing_stat == "shop":
+                    name_txt = f"[Sklep] {name_txt}"
+
+                tip_parts: list[str] = []
+                if existing_stat == "owned":
+                    tip_parts.append("Już w Twojej Kolekcji")
+                    it.setForeground(QColor(self._palette.text_muted))
+                elif existing_stat == "wishlist":
+                    tip_parts.append("Już na Twojej Liście Życzeń")
+                    it.setForeground(QColor(self._palette.warning))
+                elif existing_stat == "shop":
+                    tip_parts.append("Już na jednej z list Sklepów")
+                    it.setForeground(QColor(self._palette.accent))
+                else:
+                    it.setForeground(QBrush())
+                if result.description:
+                    tip_parts.append(result.description[:280])
+                it.setToolTip(plain_tooltip("\n".join(tip_parts)))
+                it.setData(Qt.ItemDataRole.UserRole + 3, existing_stat)
+                it.setData(Qt.ItemDataRole.UserRole + 2, False)
+                it.setText(name_txt)
+        finally:
+            if was_sorting:
+                self._table.setSortingEnabled(True)
+        session_shop = getattr(self, "_session_shop_added_keys", set())
+        self._added_result_keys = (
+            set().union(*self._added_keys_by_list.values(), session_shop)
+            if (self._added_keys_by_list or session_shop)
+            else set()
+        )
+        self._sync_added_checkmarks()
+        if hasattr(self, "_apply_results_filter"):
+            self._apply_results_filter()
+
     def _emit_add_selected(self, list_type: str) -> None:
         selected = self._selected_results()
-        bucket = self._added_keys_by_list.setdefault(list_type, set())
-        fresh = [r for r in selected if self._result_dedupe_key(r) not in bucket]
-        if not fresh:
-            if selected:
-                self.toastRequested.emit("Zaznaczone pozycje zostały już dodane do tej listy w tej sesji Odkrywcy.")
-            return
-        for r in fresh:
-            key = self._result_dedupe_key(r)
-            bucket.add(key)
-            self._added_result_keys.add(key)
+        if list_type == "shop" and getattr(self, "_allow_multi_shop_readd", False):
+            # W MainWindow z SaveToShopTargetDialog ten sam wynik można dodać do różnych sklepów.
+            fresh = list(selected)
+            if not hasattr(self, "_session_shop_added_keys"):
+                self._session_shop_added_keys: set[str] = set()
+            for r in fresh:
+                k = self._result_dedupe_key(r)
+                self._session_shop_added_keys.add(k)
+                self._added_result_keys.add(k)
+        else:
+            bucket = self._added_keys_by_list.setdefault(list_type, set())
+            fresh = [r for r in selected if self._result_dedupe_key(r) not in bucket]
+            if not fresh:
+                if selected:
+                    self.toastRequested.emit("Zaznaczone pozycje zostały już dodane do tej listy w tej sesji Odkrywcy.")
+                return
+            for r in fresh:
+                key = self._result_dedupe_key(r)
+                bucket.add(key)
+                self._added_result_keys.add(key)
         self.addResultsRequested.emit(fresh, list_type)
         self._sync_added_checkmarks()
 
@@ -1693,6 +1826,7 @@ class DiscoveryTab(QWidget):
         cand = Perfume(
             name=result.display_name,
             brand=result.brand,
+            list_type="shop" if result.perfumehub_url else "wishlist",
             release_year=result.release_year,
             perfumer=str(rf.get("perfumer") or ""),
             family=str(rf.get("family") or ""),

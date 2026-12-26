@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -82,12 +82,20 @@ class _PerfumeHubScanWorker(QThread):
     matchFound = Signal(object)  # PerfumeHubImportedOffer
     finishedSummary = Signal(object)  # PerfumeHubScanSummary
 
-    def __init__(self, url: str, flt: PerfumeHubListingFilter, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        url: str,
+        flt: PerfumeHubListingFilter,
+        *,
+        breaker=None,
+        limiter=None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._url = url
         self._flt = flt
         self._cancel_event = threading.Event()
-        self._http = HttpClient(stop_event=self._cancel_event)
+        self._http = HttpClient(stop_event=self._cancel_event, breaker=breaker, limiter=limiter)
 
     def cancel(self) -> None:
         self._cancel_event.set()
@@ -122,6 +130,8 @@ class PerfumeHubImportDialog(QDialog):
         get_setting_cb=None,
         set_setting_cb=None,
         profile_id: int | None = None,
+        breaker=None,
+        limiter=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -137,6 +147,12 @@ class PerfumeHubImportDialog(QDialog):
         self._get_setting = get_setting_cb
         self._set_setting = set_setting_cb
         self._profile_id = profile_id
+        self._breaker = breaker
+        self._limiter = limiter
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(100)
+        self._filter_timer.timeout.connect(self._apply_results_filter)
         self._recent_urls: list[str] = []
         self._manual_check_overrides: set[int] = set()
         self._shop_idx_cache: dict[int | None, PerfumeMatchIndex] = {}
@@ -375,6 +391,14 @@ class PerfumeHubImportDialog(QDialog):
         hh.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
         self._table.itemChanged.connect(self._on_table_item_changed)
         root.addWidget(self._table, 1)
+        self._empty_lbl = set_plain_text_format(
+            QLabel("Wklej adres marki lub wyszukiwania PerfumeHub.pl powyżej i kliknij „Skanuj”.")
+        )
+        self._empty_lbl.setProperty("muted", True)
+        self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_lbl.setWordWrap(True)
+        self._empty_lbl.setStyleSheet("font-size: 12px; padding: 14px;")
+        root.addWidget(self._empty_lbl)
 
         btns = QHBoxLayout()
         btns.addStretch()
@@ -390,6 +414,8 @@ class PerfumeHubImportDialog(QDialog):
 
     def _on_target_changed(self) -> None:
         self._shop_err_lbl.hide()
+        if hasattr(self, "_manual_check_overrides"):
+            self._manual_check_overrides.clear()
         is_new = self._shop_combo.currentData() == NEW_SHOP_SENTINEL
         self._new_shop_edit.setVisible(is_new)
         self._reapply_duplicate_checks()
@@ -520,6 +546,8 @@ class PerfumeHubImportDialog(QDialog):
         from src.perfumehub_importer import is_damaged_variant  # noqa: PLC0415
 
         min_ml = float(self._min_ml_spin.value())
+        min_p100 = float(self._min_p100_spin.value())
+        max_p100 = float(self._max_p100_spin.value())
         allow_testers = self._chk_testers.isChecked()
         allow_damaged = self._chk_damaged.isChecked()
         allow_refills = self._chk_refills.isChecked()
@@ -533,16 +561,16 @@ class PerfumeHubImportDialog(QDialog):
                 (vi, v)
                 for vi, v in enumerate(off.matching_variants)
                 if v.volume_ml >= min_ml
+                and (min_p100 <= 0 or v.per_100ml >= min_p100 - 1e-6)
+                and (max_p100 <= 0 or v.per_100ml <= max_p100 + 1e-6)
                 and ((v.kind or "").strip().casefold() != "tester" or allow_testers)
-                and ((v.kind or "").strip().casefold() != "wkład" or allow_refills)
+                and ((v.kind or "").strip().casefold() not in ("wkład", "wklad", "refill") or allow_refills)
                 and ((v.kind or "").strip().casefold() != "zestaw" or allow_sets)
                 and (
                     allow_damaged
                     or not is_damaged_variant(v, product_name=off.display_name if len(off.matching_variants) == 1 else "")
                 )
             ]
-            if not candidates:
-                candidates = list(enumerate(off.matching_variants))
             if not candidates:
                 continue
             if mode == "per_100ml":
@@ -585,18 +613,33 @@ class PerfumeHubImportDialog(QDialog):
                 if (dup_mode == "new" and is_dup) or (dup_mode == "dup" and not is_dup):
                     hidden = True
             if not hidden:
+                def _var_matches(v, *, _off=off) -> bool:
+                    kl = (v.kind or "").strip().casefold()
+                    return not (
+                        (kl == "tester" and not allow_testers)
+                        or (kl in ("wkład", "wklad", "refill") and not allow_refills)
+                        or (kl == "zestaw" and not allow_sets)
+                        or (
+                            not allow_damaged
+                            and is_damaged_variant(
+                                v,
+                                product_name=_off.display_name if len(_off.matching_variants) == 1 else "",
+                            )
+                        )
+                        or v.volume_ml < min_ml
+                        or (min_p100 > 0 and v.per_100ml < min_p100)
+                        or (max_p100 > 0 and v.per_100ml > max_p100)
+                    )
+
                 sel_var = self._chosen_variants.get(idx, off.best_variant)
-                kind_low = (sel_var.kind or "").strip().casefold()
-                if (
-                    (kind_low == "tester" and not allow_testers)
-                    or (kind_low == "wkład" and not allow_refills)
-                    or (kind_low == "zestaw" and not allow_sets)
-                    or (not allow_damaged and is_damaged_variant(sel_var, product_name=off.display_name if len(off.matching_variants) == 1 else ""))
-                    or sel_var.volume_ml < min_ml
-                    or (min_p100 > 0 and sel_var.per_100ml < min_p100)
-                    or (max_p100 > 0 and sel_var.per_100ml > max_p100)
-                ):
-                    hidden = True
+                if not _var_matches(sel_var):
+                    alt_candidates = [v for v in off.matching_variants if _var_matches(v)]
+                    if alt_candidates:
+                        best_alt = min(alt_candidates, key=lambda v: v.per_100ml)
+                        best_vi = off.matching_variants.index(best_alt)
+                        self._on_variant_combo_changed(idx, best_vi)
+                    else:
+                        hidden = True
             self._table.setRowHidden(row, hidden)
         self._update_selected_counter()
 
@@ -662,19 +705,37 @@ class PerfumeHubImportDialog(QDialog):
     def _on_start_scan(self) -> None:
         url = self._url_edit.text().strip()
         if not is_valid_perfumehub_listing_url(url):
-            self._status_lbl.setStyleSheet("color: #f87171; font-weight: 600;")
+            self._status_lbl.setProperty("tone", "danger")
+            self._status_lbl.setStyleSheet("font-weight: 600;")
+            self._status_lbl.style().unpolish(self._status_lbl)
+            self._status_lbl.style().polish(self._status_lbl)
             self._status_lbl.setText("⚠ Podaj poprawny adres listingu z domeny https://perfumehub.pl/...")
             return
         min_p100 = float(self._min_p100_spin.value())
         max_p100 = float(self._max_p100_spin.value())
         if min_p100 > 0 and max_p100 > 0 and min_p100 > max_p100:
-            self._status_lbl.setStyleSheet("color: #f87171; font-weight: 600;")
+            self._status_lbl.setProperty("tone", "danger")
+            self._status_lbl.setStyleSheet("font-weight: 600;")
+            self._status_lbl.style().unpolish(self._status_lbl)
+            self._status_lbl.style().polish(self._status_lbl)
             self._status_lbl.setText("⚠ Minimalna cena za 100 ml nie może być większa od maksymalnej.")
             return
+        self._status_lbl.setProperty("tone", "")
         self._status_lbl.setStyleSheet("")
+        self._status_lbl.style().unpolish(self._status_lbl)
+        self._status_lbl.style().polish(self._status_lbl)
         self._record_recent_url(url)
         self._save_scan_prefs()
         self._stop_worker()
+        self._search_edit.blockSignals(True)
+        self._search_edit.clear()
+        self._search_edit.blockSignals(False)
+        if hasattr(self, "_dup_filter_combo"):
+            self._dup_filter_combo.blockSignals(True)
+            self._dup_filter_combo.setCurrentIndex(0)
+            self._dup_filter_combo.blockSignals(False)
+        if hasattr(self, "_empty_lbl"):
+            self._empty_lbl.hide()
 
         self._offers.clear()
         self._chosen_variants.clear()
@@ -700,7 +761,13 @@ class PerfumeHubImportDialog(QDialog):
             include_damaged=self._chk_damaged.isChecked(),
             max_items=int(self._max_items_spin.value()),
         )
-        self._worker = _PerfumeHubScanWorker(url, flt, parent=self)
+        self._worker = _PerfumeHubScanWorker(
+            url,
+            flt,
+            breaker=self._breaker,
+            limiter=self._limiter,
+            parent=self,
+        )
         self._worker.progress.connect(self._on_scan_progress)
         self._worker.matchFound.connect(self._on_match_found)
         self._worker.finishedSummary.connect(self._on_scan_finished)
@@ -816,15 +883,29 @@ class PerfumeHubImportDialog(QDialog):
         self._table.blockSignals(False)
         if was_sorting:
             self._table.setSortingEnabled(True)
-        self._apply_results_filter()
+        self._update_selected_counter()
+        if not self._filter_timer.isActive():
+            self._filter_timer.start()
 
     def _on_scan_finished(self, summary_obj: object) -> None:
+        if self._filter_timer.isActive():
+            self._filter_timer.stop()
+        self._apply_results_filter()
         self._btn_scan.setEnabled(True)
         self._btn_stop.setEnabled(False)
         if self._worker is not None:
             self._worker.deleteLater()
             self._worker = None
         self._table.setSortingEnabled(True)
+        if hasattr(self, "_empty_lbl"):
+            if not self._offers:
+                warn = summary_obj.warning if isinstance(summary_obj, PerfumeHubScanSummary) else ""
+                self._empty_lbl.setText(
+                    f"⚠ {warn}" if warn else "Nie znaleziono flakonów spełniających kryteria filtrowania."
+                )
+                self._empty_lbl.show()
+            else:
+                self._empty_lbl.hide()
         if isinstance(summary_obj, PerfumeHubScanSummary):
             if summary_obj.scanned_total > 0:
                 self._progress.setRange(0, summary_obj.scanned_total)

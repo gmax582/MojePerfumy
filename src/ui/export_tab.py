@@ -79,6 +79,7 @@ class ExportTab(QWidget):
         set_setting_cb: Callable[[str, str], None] | None = None,
         get_ranking_sessions_cb: Callable[[], list[object]] | None = None,
         get_perfume_notes_cb: Callable[[], list[object]] | None = None,
+        get_wear_weather_map_cb: Callable[[], dict[int, object]] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -92,9 +93,12 @@ class ExportTab(QWidget):
         self._set_setting = set_setting_cb
         self._get_ranking_sessions = get_ranking_sessions_cb
         self._get_perfume_notes = get_perfume_notes_cb
+        self._get_wear_weather_map = get_wear_weather_map_cb
         self._toast_action_enabled = False
         self._loading_prefs = False
         self._shops_snapshot: list[Shop] = []
+        self._custom_scope_items: list[Perfume] | None = None
+        self._custom_scope_label: str = ""
         self._last_full_text = ""
         self._dirty = True
         self._preview_timer = QTimer(self)
@@ -115,6 +119,11 @@ class ExportTab(QWidget):
         self._preview_timer.stop()
         self._last_full_text = ""
         self._shops_snapshot = []
+        self._custom_scope_items = None
+        self._custom_scope_label = ""
+        if hasattr(self, "_custom_scope_banner"):
+            self._custom_scope_banner.hide()
+        self._set_scope_controls_enabled(True)
         self._shop_scope_combo.blockSignals(True)
         self._shop_scope_combo.clear()
         self._shop_scope_combo.blockSignals(False)
@@ -176,8 +185,12 @@ class ExportTab(QWidget):
         self._shop_scope_combo.hide()
 
         self._btn_select_all_scopes = QPushButton("Zaznacz wszystkie")
-        self._btn_select_all_scopes.setToolTip("Zaznacza Kolekcję, Listę Życzeń i Sklepy naraz (pełny backup)")
-        self._btn_select_all_scopes.clicked.connect(lambda: self.set_selected_scopes(VALID_LIST_TYPES))
+        self._btn_select_all_scopes.setToolTip("Zaznacza Kolekcję, Listę Życzeń i Sklepy naraz (wszystkie sklepy)")
+        self._btn_select_all_scopes.clicked.connect(self._on_select_all_scopes)
+
+        self._btn_full_backup = QPushButton("🛡 Pełny backup (wszystkie pola)")
+        self._btn_full_backup.setToolTip("Włącza wszystkie 3 listy, wszystkie sklepy, wszystkie pola JSON, Arenę, Dziennik i pogodę")
+        self._btn_full_backup.clicked.connect(self._on_full_backup_preset)
 
         scope_row.addWidget(s_lbl)
         scope_row.addWidget(self._chk_owned)
@@ -185,8 +198,25 @@ class ExportTab(QWidget):
         scope_row.addWidget(self._chk_shop)
         scope_row.addWidget(self._shop_scope_combo)
         scope_row.addStretch()
+        scope_row.addWidget(self._btn_full_backup)
         scope_row.addWidget(self._btn_select_all_scopes)
         cl.addLayout(scope_row)
+
+        self._custom_scope_banner = QFrame()
+        self._custom_scope_banner.setProperty("card", "subtle")
+        csb = QHBoxLayout(self._custom_scope_banner)
+        csb.setContentsMargins(10, 6, 10, 6)
+        csb.setSpacing(8)
+        self._custom_scope_lbl = set_plain_text_format(QLabel(""))
+        self._custom_scope_lbl.setProperty("tone", "accent")
+        self._custom_scope_lbl.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+        btn_clr_scope = QPushButton("✕ Wróć do pełnych list")
+        btn_clr_scope.setStyleSheet("padding: 3px 9px; font-size: 11px;")
+        btn_clr_scope.clicked.connect(self.clear_custom_scope)
+        csb.addWidget(self._custom_scope_lbl, 1)
+        csb.addWidget(btn_clr_scope)
+        self._custom_scope_banner.hide()
+        cl.addWidget(self._custom_scope_banner)
 
         row1 = QHBoxLayout()
         row1.setSpacing(12)
@@ -234,10 +264,11 @@ class ExportTab(QWidget):
 
         self._chk_json_include_extras = QCheckBox("⚔️ Dołącz Arenę i Dziennik")
         self._chk_json_include_extras.setToolTip(
-            "Dołącza historię sesji z Areny Testów, sklepy oraz wpisy Dziennika notatek z datą i godziną do kopii JSON."
+            "Dołącza historię sesji z Areny Testów, sklepy oraz wpisy Dziennika notatek (z pogodą) do kopii JSON."
         )
-        self._chk_json_include_extras.setChecked(True)
-        self._chk_json_include_extras.toggled.connect(self._on_json_options_changed)
+        self._extras_explicitly_off = False
+        self._chk_json_include_extras.setChecked("metadata_wrapper" in UI_DEFAULT_JSON_EXPORT_FIELDS)
+        self._chk_json_include_extras.toggled.connect(self._on_extras_toggled)
 
         btn_style = "padding: 2px 8px; font-size: 11px;"
         self._btn_jf_default = QPushButton("↺ Domyślne")
@@ -301,6 +332,8 @@ class ExportTab(QWidget):
             chk.toggled.connect(self._on_json_options_changed)
             self._json_field_checks[key] = chk
             jf_grid.addWidget(chk, idx // cols, idx % cols)
+        if "metadata_wrapper" in self._json_field_checks:
+            self._json_field_checks["metadata_wrapper"].toggled.connect(self._on_wrapper_field_toggled)
         jfl.addLayout(jf_grid)
 
         self._json_extras_warn_row = QWidget()
@@ -417,6 +450,7 @@ class ExportTab(QWidget):
         self._preview_search.setPlaceholderText("🔎 Znajdź w podglądzie...")
         self._preview_search.setClearButtonEnabled(True)
         self._preview_search.setMaximumWidth(230)
+        self._preview_search.textChanged.connect(lambda _t: self._find_status_lbl.setText(""))
         self._preview_search.returnPressed.connect(self._on_find_in_preview)
         self._btn_find_next = QPushButton("Następne")
         self._btn_find_next.setStyleSheet("padding: 3px 10px; font-size: 11px;")
@@ -484,7 +518,11 @@ class ExportTab(QWidget):
             "omit_empty": self.json_omit_empty(),
             "include_extras": self._chk_json_include_extras.isChecked(),
             "csv_decimal_comma": self.csv_decimal_comma(),
-            "shop_filter_id": self.selected_shop_filter_id(),
+            "shop_filter_id": (
+                int(self._shop_scope_combo.currentData())
+                if (self._shop_scope_combo.count() > 0 and isinstance(self._shop_scope_combo.currentData(), int))
+                else None
+            ),
         }
         self._set_setting(self._prefs_key(), json.dumps(payload, ensure_ascii=False))
 
@@ -506,7 +544,12 @@ class ExportTab(QWidget):
                     self._fmt_combo.setCurrentIndex(idx_f)
                 self._populate_templates("json")
                 self._on_template_changed()
-                self.set_json_export_options(UI_DEFAULT_JSON_EXPORT_FIELDS, omit_empty=False, include_extras=True)
+                self.set_json_export_options(
+                    UI_DEFAULT_JSON_EXPORT_FIELDS,
+                    omit_empty=False,
+                    include_extras="metadata_wrapper" in UI_DEFAULT_JSON_EXPORT_FIELDS,
+                )
+                self._extras_explicitly_off = False
                 self._chk_csv_decimal_comma.blockSignals(True)
                 try:
                     self._chk_csv_decimal_comma.setChecked(
@@ -571,6 +614,7 @@ class ExportTab(QWidget):
                 self._chk_json_include_extras.blockSignals(True)
                 self._chk_json_include_extras.setChecked(data["include_extras"])
                 self._chk_json_include_extras.blockSignals(False)
+                self._extras_explicitly_off = not data["include_extras"]
 
             if isinstance(data.get("csv_decimal_comma"), bool):
                 self._chk_csv_decimal_comma.blockSignals(True)
@@ -723,12 +767,29 @@ class ExportTab(QWidget):
                 if not has_ratings:
                     missing_parts.append("Arena Testów wymaga „Moja ocena, Tier i tagi”")
                 if not has_notes:
-                    missing_parts.append("Dziennik notatek wymaga „Moje notatki”")
+                    missing_parts.append("Dziennik notatek oraz notatki sklepów/Areny wymagają „Moje notatki”")
             if missing_parts:
                 self._json_extras_warn_lbl.setText("⚠ Zostanie pominięte w JSON: " + " · ".join(missing_parts) + ".")
                 self._json_extras_warn_row.show()
             else:
                 self._json_extras_warn_row.hide()
+
+    def _on_extras_toggled(self, checked: bool) -> None:
+        if not self._loading_prefs:
+            self._extras_explicitly_off = not bool(checked)
+        self._on_json_options_changed()
+
+    def _on_wrapper_field_toggled(self, checked: bool) -> None:
+        if (
+            checked
+            and not self._loading_prefs
+            and not getattr(self, "_extras_explicitly_off", False)
+            and not self._chk_json_include_extras.isChecked()
+        ):
+            self._chk_json_include_extras.blockSignals(True)
+            self._chk_json_include_extras.setChecked(True)
+            self._chk_json_include_extras.blockSignals(False)
+            self._update_json_fields_header()
 
     def _on_json_options_changed(self) -> None:
         self._update_json_fields_header()
@@ -742,8 +803,12 @@ class ExportTab(QWidget):
         return self._chk_json_omit_empty.isChecked()
 
     def reset_json_export_options_to_defaults(self) -> None:
-        """Przywraca domyślny zestaw pól JSON, dołączanie dodatków i wyłącza pomijanie pustych pól."""
-        self.set_json_export_options(UI_DEFAULT_JSON_EXPORT_FIELDS, omit_empty=False, include_extras=True)
+        """Przywraca domyślny zestaw pól JSON i wyłącza pomijanie pustych pól."""
+        self.set_json_export_options(
+            UI_DEFAULT_JSON_EXPORT_FIELDS,
+            omit_empty=False,
+            include_extras="metadata_wrapper" in UI_DEFAULT_JSON_EXPORT_FIELDS,
+        )
 
     def set_json_export_options(
         self,
@@ -762,6 +827,7 @@ class ExportTab(QWidget):
             self._chk_json_omit_empty.setChecked(bool(omit_empty))
             self._chk_json_omit_empty.blockSignals(False)
         if include_extras is not None:
+            self._extras_explicitly_off = not bool(include_extras)
             self._chk_json_include_extras.blockSignals(True)
             self._chk_json_include_extras.setChecked(bool(include_extras))
             self._chk_json_include_extras.blockSignals(False)
@@ -829,7 +895,40 @@ class ExportTab(QWidget):
             self._shop_scope_combo.blockSignals(False)
         self._shop_scope_combo.setVisible(self._chk_shop.isChecked() and bool(shops))
 
+    def _set_scope_controls_enabled(self, enabled: bool) -> None:
+        for w in (
+            self._chk_owned,
+            self._chk_wishlist,
+            self._chk_shop,
+            self._shop_scope_combo,
+            self._btn_select_all_scopes,
+        ):
+            w.setEnabled(enabled)
+
+    def set_custom_scope(self, items: list[Perfume], label: str = "Przekazany wybór / filtr") -> None:
+        """Ustawia tymczasowy zakres eksportu (np. przefiltrowany widok lub zaznaczone pozycje)."""
+        self._custom_scope_items = list(items)
+        self._custom_scope_label = (label or "Przekazany wybór").strip()
+        if hasattr(self, "_custom_scope_lbl"):
+            self._custom_scope_lbl.setText(
+                f"🔎 Przekazany wybór / filtr: {self._custom_scope_label} ({len(self._custom_scope_items)} poz.)"
+            )
+            self._custom_scope_banner.show()
+        self._set_scope_controls_enabled(False)
+        self.refresh_preview()
+
+    def clear_custom_scope(self) -> None:
+        """Usuwa tymczasowy zakres eksportu i wraca do pełnych zaznaczonych list."""
+        self._custom_scope_items = None
+        self._custom_scope_label = ""
+        if hasattr(self, "_custom_scope_banner"):
+            self._custom_scope_banner.hide()
+        self._set_scope_controls_enabled(True)
+        self.refresh_preview()
+
     def _scope_slug(self) -> str:
+        if self._custom_scope_items is not None:
+            return sanitize_profile_slug(self._custom_scope_label or "wybor") or "wybor"
         scopes = self.selected_scopes()
         selected_sid = self.selected_shop_filter_id()
         if len(scopes) == len(VALID_LIST_TYPES) and selected_sid is None:
@@ -847,6 +946,8 @@ class ExportTab(QWidget):
         return "_".join(parts)
 
     def _current_perfumes(self) -> list[Perfume]:
+        if self._custom_scope_items is not None:
+            return list(self._custom_scope_items)
         out: list[Perfume] = []
         selected_sid = self.selected_shop_filter_id()
         for lt in self.selected_scopes():
@@ -855,6 +956,26 @@ class ExportTab(QWidget):
                 items = [p for p in items if p.shop_id == selected_sid]
             out.extend(items)
         return out
+
+    def _on_select_all_scopes(self) -> None:
+        if self._shop_scope_combo.count() > 0:
+            self._shop_scope_combo.blockSignals(True)
+            self._shop_scope_combo.setCurrentIndex(0)
+            self._shop_scope_combo.blockSignals(False)
+        self.set_selected_scopes(VALID_LIST_TYPES)
+
+    def _on_full_backup_preset(self) -> None:
+        idx_f = self._fmt_combo.findData("json")
+        if idx_f >= 0:
+            self._fmt_combo.blockSignals(True)
+            self._fmt_combo.setCurrentIndex(idx_f)
+            self._fmt_combo.blockSignals(False)
+            self._populate_templates("json")
+            self._json_fields_card.setVisible(True)
+            self._csv_opts_card.setVisible(False)
+        self._on_select_all_scopes()
+        self.set_json_export_options(ALL_JSON_EXPORT_FIELDS, omit_empty=False, include_extras=True)
+        self.toastRequested.emit("🛡 Ustawiono pełny backup JSON (wszystkie pola, listy, sklepy, Arena, Dziennik i pogoda)")
 
     def _extra_backup_data(self) -> tuple[list[object] | None, list[object] | None, list[Shop] | None]:
         has_wrapper = "metadata_wrapper" in self.selected_json_fields()
@@ -873,9 +994,16 @@ class ExportTab(QWidget):
         notes = self._get_perfume_notes() if self._get_perfume_notes is not None else None
         return sessions, notes, shops
 
+    def _extra_weather_map(self) -> dict[int, object] | None:
+        has_wrapper = "metadata_wrapper" in self.selected_json_fields()
+        if not has_wrapper or not self._chk_json_include_extras.isChecked():
+            return None
+        return self._get_wear_weather_map() if self._get_wear_weather_map is not None else None
+
     def _generate_text(self, items: list[Perfume], fmt: str, tmpl: str, profile_name: str = "") -> str:
         if fmt == "json":
             sessions, notes, shops = self._extra_backup_data()
+            weather_map = self._extra_weather_map()
             return export_json(
                 items,
                 template=tmpl,
@@ -884,6 +1012,7 @@ class ExportTab(QWidget):
                 omit_empty=self.json_omit_empty(),
                 ranking_sessions=sessions,
                 perfume_notes=notes,
+                wear_weather_by_note_id=weather_map,
                 shops=shops,
             )
         if fmt == "txt":
@@ -914,12 +1043,17 @@ class ExportTab(QWidget):
         scopes = self.selected_scopes()
         selected_sid = self.selected_shop_filter_id()
         by_scope = {"owned": owned_items, "wishlist": wl_items, "shop": shop_items}
-        items: list[Perfume] = []
-        for lt in scopes:
-            chunk = by_scope.get(lt, [])
-            if lt == "shop" and selected_sid is not None:
-                chunk = [p for p in chunk if p.shop_id == selected_sid]
-            items.extend(chunk)
+        if self._custom_scope_items is not None:
+            items: list[Perfume] = list(self._custom_scope_items)
+            has_scope = True
+        else:
+            items = []
+            for lt in scopes:
+                chunk = by_scope.get(lt, [])
+                if lt == "shop" and selected_sid is not None:
+                    chunk = [p for p in chunk if p.shop_id == selected_sid]
+                items.extend(chunk)
+            has_scope = bool(scopes)
 
         fmt = self._fmt_combo.currentData() or "json"
         tmpl = self._tmpl_combo.currentData() or "full"
@@ -934,13 +1068,25 @@ class ExportTab(QWidget):
 
         self._count_lbl.setText(f"Pozycji do eksportu: {len(items)}")
 
-        if not scopes:
+        if not has_scope:
             self._last_full_text = ""
             self._preview_edit.setPlainText(
                 "Zaznacz co najmniej jedną listę powyżej (Moja Kolekcja, Lista Życzeń lub Oferta sklepu)."
             )
             self._btn_copy.setEnabled(False)
             self._btn_copy.setToolTip("Zaznacz co najmniej jedną listę do eksportu")
+            self._btn_save.setEnabled(False)
+            if hasattr(self, "_btn_share_png"):
+                self._btn_share_png.setEnabled(False)
+            return
+
+        if not items:
+            self._last_full_text = ""
+            self._preview_edit.setPlainText(
+                "Wybrane listy są obecnie puste (0 pozycji do eksportu) — przycisk „Zapisz” i „Kopiuj” są nieaktywne."
+            )
+            self._btn_copy.setEnabled(False)
+            self._btn_copy.setToolTip("Brak pozycji w zaznaczonym zakresie eksportu")
             self._btn_save.setEnabled(False)
             if hasattr(self, "_btn_share_png"):
                 self._btn_share_png.setEnabled(False)
@@ -1003,7 +1149,9 @@ class ExportTab(QWidget):
             return
         if self._set_setting is not None:
             self._set_setting("export_last_dir", str(Path(path).parent))
-        if Path(path).suffix.lower() != f".{fmt}":
+        cur_suffix = Path(path).suffix.lower()
+        known_exts = {".json", ".txt", ".csv", ".xlsx", ".md", ".db", ".bak"}
+        if cur_suffix != f".{fmt}" and cur_suffix not in known_exts:
             path = f"{path}.{fmt}"
             if Path(path).exists():
                 reply = show_plain_message(
@@ -1021,6 +1169,7 @@ class ExportTab(QWidget):
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             sessions, notes, shops = self._extra_backup_data() if fmt == "json" else (None, None, None)
+            weather_map = self._extra_weather_map() if fmt == "json" else None
             saved = save_export(
                 items,
                 path,
@@ -1032,6 +1181,7 @@ class ExportTab(QWidget):
                 csv_decimal_comma=self.csv_decimal_comma(),
                 ranking_sessions=sessions,
                 perfume_notes=notes,
+                wear_weather_by_note_id=weather_map,
                 shops=shops,
             )
             self._emit_saved_toast(f"✓ Zapisano {len(items)} perfum do {saved.name}", saved.parent)
@@ -1057,6 +1207,54 @@ class ExportTab(QWidget):
                 return
             cb.setText(txt)
             self.toastRequested.emit("✓ Skopiowano pełny eksport do schowka")
+
+    def open_share_card_for_items(self, items: list[Perfume], default_title: str = "") -> None:
+        """Otwiera kreator Karty PNG dla przekazanego zbioru perfum (np. przefiltrowanego widoku)."""
+        from src.ui.share_card_renderer import ShareCardConfigDialog, render_collection_share_card  # noqa: PLC0415
+
+        if not items:
+            self.toastRequested.emit("⚠ Brak perfum do wygenerowania karty PNG")
+            return
+        prof = self._get_profile_name()
+        title_txt = (default_title or "").strip() or (f"Top Perfumy — {prof}" if prof else "Moje Top Perfumy")
+        default_theme = self._palette.name if hasattr(self, "_palette") and self._palette is not None else "dark"
+        cfg = ShareCardConfigDialog(
+            default_title=title_txt,
+            default_theme=default_theme,
+            preview_perfumes=items,
+            default_medals=False,
+            parent=self,
+        )
+        if cfg.exec() != ShareCardConfigDialog.DialogCode.Accepted:
+            return
+        opts = cfg.render_options() if hasattr(cfg, "render_options") else {}
+        img = render_collection_share_card(
+            items,
+            title=cfg.selected_title(),
+            palette=cfg.selected_palette(),
+            max_items=cfg.selected_count(),
+            **opts,
+        )
+        if cfg.action_mode == "copy":
+            if cb := QApplication.clipboard():
+                cb.setImage(img)
+            self.toastRequested.emit("📋 Skopiowano kartę PNG do schowka")
+            return
+        slug = sanitize_profile_slug(title_txt) or "wybor"
+        default_png = f"moje_perfumy_{slug}_top{cfg.selected_count()}.png"
+        last_dir = self._get_setting("export_last_dir", "") if self._get_setting is not None else ""
+        initial_png = str(Path(last_dir) / default_png) if last_dir else default_png
+        path, _ = QFileDialog.getSaveFileName(self, "Zapisz kartę PNG", initial_png, "Obrazy PNG (*.png)")
+        if not path:
+            return
+        if Path(path).suffix.lower() != ".png":
+            path = f"{path}.png"
+        if self._set_setting is not None:
+            self._set_setting("export_last_dir", str(Path(path).parent))
+        if img.save(path, "PNG"):
+            self.toastRequested.emit(f"✓ Zapisano kartę PNG: {Path(path).name}")
+        else:
+            show_plain_message(self, "Błąd zapisu", "Nie udało się zapisać pliku PNG.", icon=QMessageBox.Icon.Warning)
 
     def _on_export_share_png(self) -> None:
         from src.ui.share_card_renderer import ShareCardConfigDialog, render_collection_share_card  # noqa: PLC0415
@@ -1172,8 +1370,6 @@ class ExportTab(QWidget):
         )
         if not path:
             return
-        if self._set_setting is not None:
-            self._set_setting("export_last_dir", str(Path(path).parent))
         self.restoreDatabaseRequested.emit(path)
 
     def _on_import_json(self) -> None:

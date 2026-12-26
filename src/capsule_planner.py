@@ -6,7 +6,7 @@ import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from src.models import SAMPLE_KIND_KEYS, Perfume, days_since_date, parse_volume_ml
+from src.models import SAMPLE_KIND_KEYS, Perfume, days_since_date, parse_bottle_ml_state
 from src.ranking_engine import DEFAULT_BETA, DEFAULT_MU, PerfumeRatingStats
 from src.scent_vectors import build_accord_vector, cosine_similarity, vector_norm
 from src.text_utils import pl_plural
@@ -25,14 +25,10 @@ class CapsulePick:
 
 
 def _available_ml(p: Perfume) -> float | None:
-    raw_vol = (p.volume or "").strip()
-    vol = parse_volume_ml(raw_vol)
-    if vol is None or vol <= 0:
+    ml_state = parse_bottle_ml_state(p.volume, p.remaining_pct)
+    if ml_state is None or ml_state[1] <= 0:
         return None
-    if "/" in raw_vol:
-        return round(float(vol), 1)
-    pct = 100 if p.remaining_pct is None else max(0, min(100, int(p.remaining_pct)))
-    return round(vol * (pct / 100.0), 1)
+    return round(float(ml_state[0]), 1)
 
 
 def generate_capsule_plan(

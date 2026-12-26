@@ -56,6 +56,7 @@ class DecantLabelsDialog(QDialog):
         db: PerfumeDatabase | None = None,
         initial_selected_ids: set[int] | None = None,
         start_from_reservations: bool = False,
+        initial_reservation_ids: set[int] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -65,6 +66,7 @@ class DecantLabelsDialog(QDialog):
         self._by_id = {int(p.id): p for p in self._perfumes if p.id is not None}
         self._db = db
         self._initial_selected_ids = set(initial_selected_ids or ()) or None
+        self._initial_reservation_ids = set(int(i) for i in (initial_reservation_ids or ())) or None
         self._custom_items: list[LabelItem] = []
         self._item_vol_overrides: dict[int, str] = {}
         self._item_copies_overrides: dict[int, int] = {}
@@ -298,11 +300,28 @@ class DecantLabelsDialog(QDialog):
 
         if self._db is not None and hasattr(self._db, "list_decant_offers"):
             res_bar = QHBoxLayout()
+            self._res_status_combo = QComboBox()
+            self._res_status_combo.addItem("Opłacone + Zarezerwowane", "open")
+            self._res_status_combo.addItem("Tylko opłacone", "paid")
+            self._res_status_combo.addItem("Wszystkie (z wysłanymi)", "all")
+            self._res_status_combo.setToolTip("Filtruje status rezerwacji wczytywanych ze Straganu")
             self._chk_include_shipped = QCheckBox("Też wysłane")
-            btn_res = QPushButton("📦 Wczytaj rezerwacje Decant Studio")
+            self._chk_include_shipped.toggled.connect(
+                lambda c: self._res_status_combo.setCurrentIndex(2 if c else 0)
+            )
+            self._chk_include_shipped.hide()
+            self._res_scope_combo = QComboBox()
+            if self._initial_reservation_ids:
+                self._res_scope_combo.addItem(
+                    f"Tylko zaznaczone ({len(self._initial_reservation_ids)})", "selected"
+                )
+            self._res_scope_combo.addItem("Wszystkie rezerwacje", "all")
+            self._res_scope_combo.setVisible(bool(self._initial_reservation_ids))
+            btn_res = QPushButton("📦 Wczytaj rezerwacje")
             btn_res.clicked.connect(self._on_load_decant_reservations)
-            res_bar.addWidget(btn_res, 1)
-            res_bar.addWidget(self._chk_include_shipped)
+            res_bar.addWidget(btn_res)
+            res_bar.addWidget(self._res_status_combo, 1)
+            res_bar.addWidget(self._res_scope_combo)
             ll.addLayout(res_bar)
 
         self._list = QListWidget()
@@ -647,11 +666,22 @@ class DecantLabelsDialog(QDialog):
             return
         offers = {int(o.id): o for o in self._db.list_decant_offers() if o.id is not None}
         loaded: list[LabelItem] = []
-        include_shipped = hasattr(self, "_chk_include_shipped") and self._chk_include_shipped.isChecked()
+        st_mode = str(self._res_status_combo.currentData() or "open") if hasattr(self, "_res_status_combo") else "open"
+        if st_mode == "open" and hasattr(self, "_chk_include_shipped") and self._chk_include_shipped.isChecked():
+            st_mode = "all"
+        only_selected = (
+            bool(self._initial_reservation_ids)
+            and hasattr(self, "_res_scope_combo")
+            and str(self._res_scope_combo.currentData() or "all") == "selected"
+        )
         for res in self._db.list_decant_reservations():
             if res.status == "cancelled":
                 continue
-            if res.status == "shipped" and not include_shipped:
+            if only_selected and (res.id is None or int(res.id) not in (self._initial_reservation_ids or set())):
+                continue
+            if st_mode == "paid" and res.status != "paid":
+                continue
+            if st_mode == "open" and res.status == "shipped":
                 continue
             offer = offers.get(int(res.offer_id))
             if offer is None:

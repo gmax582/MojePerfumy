@@ -346,8 +346,13 @@ def test_gui_shop_tab_flexible_export_and_perfumehub_ui():
         win._reload_list("shop")
         app.processEvents()
 
+        from unittest.mock import patch  # noqa: PLC0415
+
+        from PySide6.QtWidgets import QMessageBox  # noqa: PLC0415
+
         idx_asc = win._shop_tab.sort_combo.findData("price_100_asc")
-        win._shop_tab.sort_combo.setCurrentIndex(idx_asc)
+        with patch("src.ui.main_window_batch_mixin.show_plain_message", return_value=QMessageBox.StandardButton.Yes):
+            win._shop_tab.sort_combo.setCurrentIndex(idx_asc)
         app.processEvents()
         assert win._shop_tab.shop_list.item(0).data(256 + 10).name == "Cheap Bottle"
 

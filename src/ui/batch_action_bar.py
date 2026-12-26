@@ -37,6 +37,8 @@ class BatchActionBar(QFrame):
     setPriceRequested = Signal(str)  # np. "18 zł" lub "" (wyczyść)
     setRemainingPctRequested = Signal(object)  # int (0..100) lub None (wyczyść)
     copyNamesRequested = Signal(str)  # "plain" | "details" | "links"
+    exportSelectedRequested = Signal()
+    shareCardSelectedRequested = Signal()
     addToCapsuleRequested = Signal()
     createPriceAlertsRequested = Signal()
     addTagRequested = Signal(str)
@@ -106,6 +108,9 @@ class BatchActionBar(QFrame):
         copy_clip_menu.addAction("Czyste nazwy", lambda: self.copyNamesRequested.emit("plain"))
         copy_clip_menu.addAction("Nazwy z pojemnością i ceną", lambda: self.copyNamesRequested.emit("details"))
         copy_clip_menu.addAction("Lista z linkami Fragrantica", lambda: self.copyNamesRequested.emit("links"))
+        copy_clip_menu.addSeparator()
+        copy_clip_menu.addAction("📤 Otwórz zaznaczone w Eksporcie...", self.exportSelectedRequested.emit)
+        copy_clip_menu.addAction("🖼️ Generuj Kartę PNG z zaznaczonych...", self.shareCardSelectedRequested.emit)
         self._btn_copy_clip.setMenu(copy_clip_menu)
         row.addWidget(self._btn_copy_clip)
 
@@ -124,12 +129,15 @@ class BatchActionBar(QFrame):
         self._btn_refresh = QPushButton("🔄 Odśwież ▾")
         self._btn_refresh.setToolTip("Pobierz lub odśwież dane z sieci dla zaznaczonych perfum")
         ref_menu = QMenu(self._btn_refresh)
-        ref_menu.addAction("Wszystkie źródła", self.refreshRequested.emit)
-        ref_menu.addSeparator()
-        ref_menu.addAction("Tylko Fragrantica", lambda: self.refreshSourceRequested.emit("fragrantica"))
-        ref_menu.addAction("Tylko Parfumo", lambda: self.refreshSourceRequested.emit("parfumo"))
-        ref_menu.addAction("Tylko PerfumeHub", lambda: self.refreshSourceRequested.emit("perfumehub"))
-        self._btn_refresh.setMenu(ref_menu)
+        from src.ui.perfume_actions import add_refresh_source_menu  # noqa: PLC0415
+
+        src_sub = add_refresh_source_menu(
+            ref_menu,
+            self.refreshRequested.emit,
+            self.refreshSourceRequested.emit,
+            label="Źródła",
+        )
+        self._btn_refresh.setMenu(src_sub)
         row.addWidget(self._btn_refresh)
 
         self._btn_compare = QPushButton("⚖️ Porównaj")

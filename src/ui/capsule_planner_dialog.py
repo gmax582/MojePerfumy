@@ -45,6 +45,7 @@ class CapsulePlannerDialog(QDialog):
         *,
         arena_stats_by_id: dict[int, PerfumeRatingStats] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
+        on_send_to_arena: Callable[[list[int]], None] | None = None,
         palette=None,
         parent: QWidget | None = None,
     ) -> None:
@@ -56,19 +57,69 @@ class CapsulePlannerDialog(QDialog):
         self._owned_by_id = {int(p.id): p for p in self._owned if p.id is not None}
         self._stats = arena_stats_by_id or {}
         self._on_jump = on_jump_perfume
+        self._on_send_to_arena = on_send_to_arena
         self._palette = palette
         self._current_picks: list[CapsulePick] = []
-        self._removed_undo_stack: list[tuple[str, int, CapsulePick]] = []
+        self._removed_undo_stack: list[tuple[str, int, object]] = []
         self._loaded_capsule_id: int | None = None
         self._loaded_created_at: str = ""
         self._loaded_missing_count: int = 0
         self._dirty: bool = False
+        self._dirty_from_non_undo: bool = False
         self.notes_changed: bool = False
         self.collection_changed: bool = False
         self._build_ui()
         self._update_mode_controls()
         self._refresh_saved()
-        self._generate()
+        if not self._restore_last_prefs():
+            self._generate()
+
+    def _prefs_key(self) -> str:
+        prof_id = getattr(self._db, "active_profile_id", None)
+        return f"capsule_planner_prefs_p{int(prof_id)}" if prof_id is not None else "capsule_planner_prefs"
+
+    def _save_last_prefs(self) -> None:
+        import json as _json  # noqa: PLC0415
+
+        if not hasattr(self._db, "set_setting"):
+            return
+        payload = {
+            "kind": str(self._kind_combo.currentData() or "monthly_tray"),
+            "season": str(self._season_combo.currentData() or ""),
+            "loaded_capsule_id": self._loaded_capsule_id,
+        }
+        self._db.set_setting(self._prefs_key(), _json.dumps(payload, ensure_ascii=False))
+
+    def _restore_last_prefs(self) -> bool:
+        import json as _json  # noqa: PLC0415
+
+        if not hasattr(self._db, "get_setting"):
+            return False
+        raw = (self._db.get_setting(self._prefs_key(), "") or "").strip()
+        if not raw:
+            return False
+        try:
+            data = _json.loads(raw)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        for combo, key in ((self._kind_combo, "kind"), (self._season_combo, "season")):
+            val = str(data.get(key) or "")
+            idx = combo.findData(val)
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+        self._update_mode_controls()
+        last_cid = data.get("loaded_capsule_id")
+        if isinstance(last_cid, int) and self._db.get_capsule(last_cid) is not None:
+            idx_c = self._saved_combo.findData(last_cid)
+            if idx_c >= 0:
+                self._saved_combo.setCurrentIndex(idx_c)
+                self._load_selected_capsule()
+                return True
+        return False
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -166,6 +217,9 @@ class CapsulePlannerDialog(QDialog):
             activated=self._on_undo_shortcut,
             context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
         )
+        from src.ui.widgets import bind_table_delete_shortcut  # noqa: PLC0415
+
+        bind_table_delete_shortcut(self._list, self._on_remove_selected_pick)
 
         list_acts_host = QWidget()
         list_acts = FlowLayout(list_acts_host, margin=0, h_spacing=6, v_spacing=6)
@@ -340,6 +394,7 @@ class CapsulePlannerDialog(QDialog):
         self._update_mode_controls()
         if self._current_picks:
             self._dirty = True
+            self._dirty_from_non_undo = True
             self._render_picks(max_ml=self._current_max_ml())
 
     def _on_swap_selected_pick(self) -> None:
@@ -353,13 +408,18 @@ class CapsulePlannerDialog(QDialog):
         max_total = self._current_max_ml()
         other_ml = sum(float(pk.volume_ml or 0.0) for i, pk in enumerate(self._current_picks) if i != row)
         rem_ml = max(0.0, max_total - other_ml) if max_total is not None else None
+        if max_total is not None and rem_ml is not None and rem_ml <= 1e-6:
+            self._status_lbl.setText(
+                f"Brak wolnego miejsca w limicie {max_total:g} ml (pozostałe pozycje zajmują {other_ml:g} ml)."
+            )
+            return
         candidates = generate_capsule_plan(
             [p for p in self._owned if p.id is not None and int(p.id) not in existing_ids],
             kind=str(self._kind_combo.currentData() or "monthly_tray"),
             count=1,
             season=str(self._season_combo.currentData() or ""),
             days=self._days_spin.value(),
-            max_total_ml=rem_ml if (rem_ml is not None and rem_ml > 0) else None,
+            max_total_ml=rem_ml,
             prefer_decants=self._chk_decants.isChecked(),
             exclude_unknown_volume=self._chk_excl_unknown.isChecked(),
             last_worn_at=wear.last_worn_at,
@@ -395,6 +455,7 @@ class CapsulePlannerDialog(QDialog):
         self._loaded_created_at = ""
         self._loaded_missing_count = 0
         self._dirty = False
+        self._dirty_from_non_undo = False
         self._removed_undo_stack.clear()
         self._btn_update.setEnabled(False)
         self._btn_undo_rm.setEnabled(False)
@@ -502,7 +563,10 @@ class CapsulePlannerDialog(QDialog):
         if max_total is not None and add_ml is not None and cur_ml + float(add_ml) > max_total + 1e-6:
             over_note = f" (⚠ przekroczono limit {max_total:g} ml: {cur_ml + float(add_ml):g} ml)"
         self._current_picks.append(CapsulePick(perfume=p, role_label="Ręczny wybór", volume_ml=add_ml))
+        self._removed_undo_stack.append(("add", len(self._current_picks) - 1, pid))
+        self._btn_undo_rm.setEnabled(True)
         self._dirty = True
+        self._dirty_from_non_undo = True
         self._render_picks(max_ml=max_total)
         self._status_lbl.setText(f"＋ Dodano „{p.display_title}” do zestawu{over_note}")
 
@@ -511,13 +575,17 @@ class CapsulePlannerDialog(QDialog):
         rows = sorted({idx.row() for idx in sm.selectedRows()}, reverse=True) if sm is not None else []
         if not rows and 0 <= self._list.currentRow() < len(self._current_picks):
             rows = [self._list.currentRow()]
-        removed_any = False
+        removed_items: list[tuple[int, CapsulePick]] = []
         for row in rows:
             if 0 <= row < len(self._current_picks):
                 removed = self._current_picks.pop(row)
-                self._removed_undo_stack.append(("remove", row, removed))
-                removed_any = True
-        if removed_any:
+                removed_items.append((row, removed))
+        if removed_items:
+            if len(removed_items) == 1:
+                r0, pk0 = removed_items[0]
+                self._removed_undo_stack.append(("remove", r0, pk0))
+            else:
+                self._removed_undo_stack.append(("remove_batch", 0, list(reversed(removed_items))))
             self._dirty = True
             self._btn_undo_rm.setEnabled(True)
             self._render_picks(max_ml=self._current_max_ml())
@@ -525,19 +593,60 @@ class CapsulePlannerDialog(QDialog):
     def _on_undo_remove_pick(self) -> None:
         if not self._removed_undo_stack:
             return
-        action, row, pick = self._removed_undo_stack.pop()
-        if action == "swap" and 0 <= row < len(self._current_picks):
-            self._current_picks[row] = pick
-        else:
+        action, row, payload = self._removed_undo_stack.pop()
+        if action == "wear" and isinstance(payload, tuple) and len(payload) == 4:
+            note_id, perf_id, prev_pct, prev_acc = payload
+            if isinstance(note_id, int):
+                self._db.delete_perfume_note(note_id)
+            if isinstance(perf_id, int) and isinstance(prev_acc, dict):
+                from src.ledger_analytics import restore_bottle_ml_accumulators  # noqa: PLC0415
+
+                restore_bottle_ml_accumulators(self._db, perf_id, prev_acc)
+            if isinstance(perf_id, int) and prev_pct is not None:
+                self._db.update_user_fields(perf_id, remaining_pct=prev_pct, update_remaining_pct=True)
+                if perf_id in self._owned_by_id:
+                    self._owned_by_id[perf_id].remaining_pct = prev_pct
+                self.collection_changed = True
+            self.notes_changed = True
+            self._status_lbl.setText("↩ Cofnięto zapis aplikacji z kapsuły")
+        elif action == "add" and isinstance(payload, int):
+            idx = next((i for i, pk in enumerate(self._current_picks) if pk.perfume.id == payload), row)
+            if 0 <= idx < len(self._current_picks):
+                self._current_picks.pop(idx)
+            self._status_lbl.setText("↩ Cofnięto dodanie pozycji do zestawu")
+        elif action == "move" and isinstance(payload, int):
+            if 0 <= row < len(self._current_picks) and 0 <= payload < len(self._current_picks):
+                self._current_picks[row], self._current_picks[payload] = self._current_picks[payload], self._current_picks[row]
+                self._list.setCurrentRow(row)
+            self._status_lbl.setText("↩ Cofnięto zmianę kolejności")
+        elif action == "role" and isinstance(payload, str) and 0 <= row < len(self._current_picks):
+            pk = self._current_picks[row]
+            self._current_picks[row] = CapsulePick(perfume=pk.perfume, role_label=payload, volume_ml=pk.volume_ml)
+            self._status_lbl.setText("↩ Cofnięto zmianę roli")
+        elif action == "delete_capsule" and isinstance(payload, FragranceCapsule):
+            created = self._db.create_capsule(payload)
+            self._refresh_saved(select_id=created.id)
+            self._status_lbl.setText(f"↩ Przywrócono kapsułę „{payload.name}”")
+        elif action == "swap" and isinstance(payload, CapsulePick) and 0 <= row < len(self._current_picks):
+            self._current_picks[row] = payload
+        elif action == "remove_batch" and isinstance(payload, list):
+            for r_orig, pk in sorted(payload, key=lambda pair: pair[0]):
+                pos = max(0, min(int(r_orig), len(self._current_picks)))
+                self._current_picks.insert(pos, pk)
+        elif isinstance(payload, CapsulePick):
             pos = max(0, min(row, len(self._current_picks)))
-            self._current_picks.insert(pos, pick)
+            self._current_picks.insert(pos, payload)
         self._btn_undo_rm.setEnabled(bool(self._removed_undo_stack))
+        if not self._removed_undo_stack and not self._dirty_from_non_undo:
+            self._dirty = False
         self._render_picks(max_ml=self._current_max_ml())
 
     def _on_jump_selected(self) -> None:
         it = self._list.currentItem()
         pid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
         if isinstance(pid, int) and self._on_jump is not None:
+            if not self._confirm_discard_dirty("przejść do karty zapachu i zamknąć okno"):
+                return
             self._on_jump(pid)
             self.accept()
 
@@ -563,13 +672,22 @@ class CapsulePlannerDialog(QDialog):
             if reply != QMessageBox.StandardButton.Yes:
                 return
         cap_name = self._name_edit.text().strip() or "Kapsuła"
-        self._db.add_perfume_note(int(pk.perfume.id), f"Aplikacja z kapsuły: {cap_name}", entry_type="start")
+        saved_note = self._db.add_perfume_note(int(pk.perfume.id), f"Aplikacja z kapsuły: {cap_name}", entry_type="start")
         ded_msg = ""
+        prev_pct: int | None = None
+        prev_acc: dict[str, object] = {}
         pid_prof = getattr(self._db, "active_profile_id", None)
         ad_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
         if self._db.get_setting(ad_key, "0").strip() == "1":
-            from src.ledger_analytics import apply_spray_deduction, resolve_sprays_per_wear  # noqa: PLC0415
+            from src.ledger_analytics import (  # noqa: PLC0415
+                apply_spray_deduction,
+                resolve_sprays_per_wear,
+                snapshot_bottle_ml_accumulators,
+            )
 
+            perf_before = self._db.get_perfume(int(pk.perfume.id))
+            prev_pct = perf_before.remaining_pct if perf_before is not None else None
+            prev_acc = snapshot_bottle_ml_accumulators(self._db, int(pk.perfume.id))
             sprays = resolve_sprays_per_wear(self._db, pid_prof)
             pct_changed, info_txt = apply_spray_deduction(self._db, int(pk.perfume.id), sprays)
             if pct_changed:
@@ -581,10 +699,15 @@ class CapsulePlannerDialog(QDialog):
                 ded_msg = f" · {info_txt}"
             elif not pk.perfume.volume:
                 ded_msg = " (brak pojemności — nie odjęto psików)"
+        if saved_note is not None and saved_note.id is not None:
+            self._removed_undo_stack.append(
+                ("wear", row, (int(saved_note.id), int(pk.perfume.id), prev_pct, prev_acc))
+            )
+            self._btn_undo_rm.setEnabled(True)
         self.notes_changed = True
         self._render_picks(max_ml=self._current_max_ml())
         self._list.setCurrentRow(min(row, self._list.count() - 1))
-        self._status_lbl.setText(f"🧴 Zalogowano aplikację: „{pk.perfume.display_title}”{ded_msg}")
+        self._status_lbl.setText(f"🧴 Zalogowano aplikację: „{pk.perfume.display_title}”{ded_msg} (Ctrl+Z aby cofnąć)")
 
     def _on_roll_pending_pick(self) -> None:
         if not self._current_picks:
@@ -614,9 +737,12 @@ class CapsulePlannerDialog(QDialog):
             text=pk.role_label,
         )
         clean = new_role.strip()
-        if ok and clean:
+        if ok and clean and clean != pk.role_label:
+            self._removed_undo_stack.append(("role", row, pk.role_label))
+            self._btn_undo_rm.setEnabled(True)
             self._current_picks[row] = CapsulePick(perfume=pk.perfume, role_label=clean, volume_ml=pk.volume_ml)
             self._dirty = True
+            self._dirty_from_non_undo = True
             self._render_picks(max_ml=self._current_max_ml())
             self._list.setCurrentRow(min(row, self._list.count() - 1))
             self._status_lbl.setText(f"✎ Zmieniono rolę „{pk.perfume.display_title}” → {clean}")
@@ -628,11 +754,19 @@ class CapsulePlannerDialog(QDialog):
         target = row + int(delta)
         if not (0 <= target < len(self._current_picks)):
             return
+        self._removed_undo_stack.append(("move", row, target))
+        self._btn_undo_rm.setEnabled(True)
         self._current_picks[row], self._current_picks[target] = self._current_picks[target], self._current_picks[row]
         self._dirty = True
+        self._dirty_from_non_undo = True
         self._render_picks(max_ml=self._current_max_ml())
         self._list.setCurrentRow(target)
-        self._status_lbl.setText(f"Kolejność zmieniona (#{row + 1} → #{target + 1}). Kliknij „Aktualizuj wczytaną”, aby zapisać.")
+        save_hint = (
+            "Kliknij „Aktualizuj wczytaną”, aby zapisać."
+            if self._loaded_capsule_id is not None
+            else "Kliknij „Zapisz nową”, aby utrwalić kolejność."
+        )
+        self._status_lbl.setText(f"Kolejność zmieniona (#{row + 1} → #{target + 1}). {save_hint}")
 
     def _on_compare_selected_picks(self) -> None:
         from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
@@ -646,12 +780,18 @@ class CapsulePlannerDialog(QDialog):
         kw: dict[str, object] = {
             "arena_stats_by_id": self._stats,
             "avg_longevity_hours": wear.avg_longevity_hours,
+            "on_jump_perfume": self._on_jump,
             "parent": self,
         }
         if self._palette is not None:
             kw["palette"] = self._palette
         dlg = ComparePerfumesDialog(picks, **kw)  # type: ignore[arg-type]
         dlg.exec()
+        if dlg.send_to_arena_ids and self._on_send_to_arena is not None:
+            if not self._confirm_discard_dirty("przejść do Areny Testów i zamknąć okno"):
+                return
+            self._on_send_to_arena(list(dlg.send_to_arena_ids))
+            self.accept()
 
     def _on_export_ics(self) -> None:
         from src.ui.calendar_export_dialog import CalendarExportDialog  # noqa: PLC0415
@@ -710,9 +850,24 @@ class CapsulePlannerDialog(QDialog):
             return
         row = self._list.row(it)
         self._list.setCurrentRow(row)
+        pk = self._current_picks[row] if 0 <= row < len(self._current_picks) else None
         menu = QMenu(self._list)
         act_wear = menu.addAction("🧴 Załóż dziś!")
         act_role = menu.addAction("✎ Zmień rolę...")
+        other_caps = [
+            c for c in self._db.list_capsules() if c.id is not None and c.id != self._loaded_capsule_id
+        ]
+        copy_cap_actions: dict[object, tuple[FragranceCapsule, bool]] = {}
+        if other_caps and pk is not None and pk.perfume.id is not None:
+            menu.addSeparator()
+            mv_sub = menu.addMenu("↗ Przenieś do kapsuły...")
+            cp_sub = menu.addMenu("📋 Kopiuj do kapsuły...")
+            for cap in other_caps:
+                a_mv = mv_sub.addAction(f"{cap.name} ({len(cap.items)} poz.)")
+                a_cp = cp_sub.addAction(f"{cap.name} ({len(cap.items)} poz.)")
+                copy_cap_actions[a_mv] = (cap, True)
+                copy_cap_actions[a_cp] = (cap, False)
+        menu.addSeparator()
         act_rm = menu.addAction("✕ Usuń z listy")
         chosen = menu.exec(self._list.mapToGlobal(pos))
         if chosen == act_wear:
@@ -721,6 +876,23 @@ class CapsulePlannerDialog(QDialog):
             self._on_edit_selected_role()
         elif chosen == act_rm:
             self._on_remove_selected_pick()
+        elif chosen in copy_cap_actions and pk is not None and pk.perfume.id is not None:
+            tgt_cap, do_move = copy_cap_actions[chosen]
+            if tgt_cap.id is None:
+                return
+            if any(int(x.perfume_id) == int(pk.perfume.id) for x in tgt_cap.items):
+                self._status_lbl.setText(f"„{pk.perfume.display_title}” już jest w kapsule „{tgt_cap.name}”.")
+                return
+            self._db.replace_capsule_items(
+                int(tgt_cap.id),
+                [*tgt_cap.items, CapsuleItem(perfume_id=int(pk.perfume.id), role_label=pk.role_label)],
+            )
+            if do_move:
+                self._on_remove_selected_pick()
+                self._status_lbl.setText(f"↗ Przeniesiono „{pk.perfume.display_title}” → „{tgt_cap.name}”")
+            else:
+                self._status_lbl.setText(f"📋 Skopiowano „{pk.perfume.display_title}” → „{tgt_cap.name}”")
+            self._refresh_saved(select_id=self._loaded_capsule_id)
 
     def _save_capsule(self) -> None:
         if not self._current_picks:
@@ -750,12 +922,27 @@ class CapsulePlannerDialog(QDialog):
         self._loaded_created_at = created.created_at
         self._loaded_missing_count = 0
         self._dirty = False
+        self._dirty_from_non_undo = False
         self._btn_update.setEnabled(created.id is not None)
+        self._save_last_prefs()
         self._refresh_saved(select_id=created.id)
         self._status_lbl.setText(f"✓ Zapisano nową kapsułę „{created.name}”")
 
     def _update_loaded_capsule(self) -> None:
         if self._loaded_capsule_id is None or not self._current_picks:
+            return
+        cap_name = self._name_edit.text().strip() or "Kapsuła"
+        if any(
+            c.id != self._loaded_capsule_id and c.name.strip().casefold() == cap_name.casefold()
+            for c in self._db.list_capsules()
+        ):
+            show_plain_message(
+                self,
+                "Nazwa już istnieje",
+                f"Inna kapsuła ma już nazwę „{cap_name}”. Wybierz unikalną nazwę.",
+                icon=QMessageBox.Icon.Warning,
+            )
+            self._name_edit.setFocus()
             return
         if self._loaded_missing_count > 0:
             reply = show_plain_message(
@@ -778,7 +965,7 @@ class CapsulePlannerDialog(QDialog):
         ]
         cap = FragranceCapsule(
             id=self._loaded_capsule_id,
-            name=self._name_edit.text().strip() or "Kapsuła",
+            name=cap_name,
             kind=kind,
             season=str(self._season_combo.currentData() or ""),
             days=self._days_spin.value(),
@@ -792,6 +979,7 @@ class CapsulePlannerDialog(QDialog):
             return
         self._loaded_missing_count = 0
         self._dirty = False
+        self._dirty_from_non_undo = False
         self._refresh_saved(select_id=self._loaded_capsule_id)
         self._status_lbl.setText(f"✓ Zaktualizowano kapsułę „{cap.name}” ({len(items)} szt.)")
 
@@ -816,6 +1004,7 @@ class CapsulePlannerDialog(QDialog):
         self._loaded_capsule_id = cap.id
         self._loaded_created_at = cap.created_at
         self._dirty = False
+        self._dirty_from_non_undo = False
         self._btn_update.setEnabled(cap.id is not None)
 
         self._name_edit.setText(cap.name)
@@ -848,6 +1037,7 @@ class CapsulePlannerDialog(QDialog):
         self._loaded_missing_count = missing_cnt
         self._removed_undo_stack.clear()
         self._btn_undo_rm.setEnabled(False)
+        self._save_last_prefs()
         self._render_picks(max_ml=cap.max_total_ml)
         if missing_cnt > 0:
             self._status_lbl.setText(
@@ -872,12 +1062,18 @@ class CapsulePlannerDialog(QDialog):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
+        cap_snap = self._db.get_capsule(cid)
         self._db.delete_capsule(cid)
+        if cap_snap is not None:
+            self._removed_undo_stack.append(("delete_capsule", 0, cap_snap))
+            self._btn_undo_rm.setEnabled(True)
         if self._loaded_capsule_id == cid:
             self._loaded_capsule_id = None
             self._loaded_created_at = ""
             self._btn_update.setEnabled(False)
+        self._save_last_prefs()
         self._refresh_saved()
+        self._status_lbl.setText(f"🗑 Usunięto kapsułę „{name}” (Ctrl+Z aby cofnąć)")
 
     def _copy_checklist(self) -> None:
         txt = self._checklist_edit.toPlainText().strip()

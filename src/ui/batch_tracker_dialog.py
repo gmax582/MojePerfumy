@@ -41,7 +41,7 @@ _STATUS_LABELS = {"resting": "⏳ Odpoczywa", "ready": "✓ Gotowy", "aged": "�
 class _NumericSortItem(QTableWidgetItem):
     """Komórka tabeli sortowana po wartości liczbowej lub dacie."""
 
-    def __init__(self, text: str, sort_val: float | str | None = None) -> None:
+    def __init__(self, text: str, sort_val: float | str | tuple[int, float] | None = None) -> None:
         super().__init__(text)
         self._sort_val = sort_val
 
@@ -55,6 +55,8 @@ class _NumericSortItem(QTableWidgetItem):
                 return is_desc
             if other._sort_val is None:
                 return not is_desc
+            if isinstance(self._sort_val, tuple) and isinstance(other._sort_val, tuple):
+                return self._sort_val < other._sort_val
             if isinstance(self._sort_val, (int, float)) and isinstance(other._sort_val, (int, float)):
                 return self._sort_val < other._sort_val
             return str(self._sort_val) < str(other._sort_val)
@@ -179,9 +181,33 @@ class BatchTrackerDialog(QDialog):
         for k, lbl in _STATUS_LABELS.items():
             self._flt_status.addItem(lbl, k)
         self._flt_status.addItem("⚠ Tylko z alertem PAO/test", "alert")
-        self._flt_status.currentIndexChanged.connect(self._refresh)
+        raw_flt_st = self._db.get_setting(self._batch_prefs_key(), "")
+        if raw_flt_st:
+            fs_idx = self._flt_status.findData(raw_flt_st)
+            if fs_idx >= 0:
+                self._flt_status.setCurrentIndex(fs_idx)
+        self._flt_status.currentIndexChanged.connect(
+            lambda _i: (
+                self._db.set_setting(self._batch_prefs_key(), str(self._flt_status.currentData() or "")),
+                self._refresh(),
+            )
+        )
+        btn_clr_flt = QPushButton("✕ Wyczyść")
+        btn_clr_flt.setToolTip("Czyści wyszukiwarkę i filtr statusu partii")
+        btn_clr_flt.clicked.connect(self._clear_filters)
+        self._btn_clear_id_filter = QPushButton("")
+        self._btn_clear_id_filter.setProperty("variant", "chip")
+        self._btn_clear_id_filter.setToolTip("Kliknij, aby pokazać partie wszystkich zapachów")
+        self._btn_clear_id_filter.clicked.connect(self._clear_initial_perfume_filter)
+        if self._initial_perfume_id is not None and self._initial_perfume_id in self._by_id:
+            self._btn_clear_id_filter.setText(f"Filtr: {self._by_id[self._initial_perfume_id].display_title} ✕")
+            self._btn_clear_id_filter.show()
+        else:
+            self._btn_clear_id_filter.hide()
         flt_row.addWidget(self._flt_search, 1)
         flt_row.addWidget(self._flt_status)
+        flt_row.addWidget(self._btn_clear_id_filter)
+        flt_row.addWidget(btn_clr_flt)
         self._chk_csv_comma = QCheckBox("CSV PL (,)")
         self._chk_csv_comma.setToolTip("Używaj przecinka dziesiętnego w eksporcie CSV (dla polskiego Excela)")
         self._chk_csv_comma.setChecked(self._db.get_setting(self._csv_comma_setting_key(), "1") == "1")
@@ -315,11 +341,16 @@ class BatchTrackerDialog(QDialog):
         self._logs_tbl.setHorizontalHeaderLabels(["Data", "Trwałość", "Obserwacja"])
         self._logs_tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._logs_tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._logs_tbl.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._logs_tbl.verticalHeader().setVisible(False)
         self._logs_tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self._logs_tbl.itemDoubleClicked.connect(lambda _it: self._on_edit_selected_log())
         self._logs_tbl.itemSelectionChanged.connect(self._sync_log_buttons)
         self._logs_tbl.setMinimumHeight(90)
+        from src.ui.widgets import bind_table_delete_shortcut  # noqa: PLC0415
+
+        bind_table_delete_shortcut(self._table, self._on_delete)
+        bind_table_delete_shortcut(self._logs_tbl, self._on_delete_log)
         bot_lay.addWidget(self._logs_tbl, 1)
         self._logs_empty_lbl = set_plain_text_format(QLabel("Brak checkpointów dla wybranej partii."))
         self._logs_empty_lbl.setProperty("muted", True)
@@ -373,6 +404,20 @@ class BatchTrackerDialog(QDialog):
             activated=self._on_undo_shortcut,
             context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
         )
+
+    def _batch_prefs_key(self) -> str:
+        pid = getattr(self._db, "active_profile_id", None)
+        return f"batch_tracker_status_p{int(pid)}" if pid is not None else "batch_tracker_status"
+
+    def _clear_filters(self) -> None:
+        self._flt_search.blockSignals(True)
+        self._flt_search.clear()
+        self._flt_search.blockSignals(False)
+        self._flt_status.blockSignals(True)
+        self._flt_status.setCurrentIndex(0)
+        self._flt_status.blockSignals(False)
+        self._db.set_setting(self._batch_prefs_key(), "")
+        self._refresh()
 
     def _pao_setting_key(self) -> str:
         pid = getattr(self._db, "active_profile_id", None)
@@ -441,9 +486,31 @@ class BatchTrackerDialog(QDialog):
     def _on_submit_batch(self, *, confirm: bool = True) -> None:
         pid = self._perf_combo.currentData()
         if not isinstance(pid, int):
+            self._status_lbl.setText("⚠ Wybierz najpierw zapach z listy.")
             return
+        today_str = QDate.currentDate().toString("yyyy-MM-dd")
         prod_str = self._prod_date.date().toString("yyyy-MM-dd") if self._chk_prod.isChecked() else ""
         open_str = self._open_date.date().toString("yyyy-MM-dd") if self._chk_open.isChecked() else ""
+        if prod_str and prod_str > today_str:
+            self._status_lbl.setText("⚠ Data produkcji nie może być w przyszłości.")
+            if confirm:
+                show_plain_message(
+                    self,
+                    "Niepoprawna data produkcji",
+                    f"Data produkcji ({prod_str}) nie może być późniejsza niż dzisiejsza ({today_str}).",
+                    icon=QMessageBox.Icon.Warning,
+                )
+            return
+        if open_str and open_str > today_str:
+            self._status_lbl.setText("⚠ Data otwarcia nie może być w przyszłości.")
+            if confirm:
+                show_plain_message(
+                    self,
+                    "Niepoprawna data otwarcia",
+                    f"Data otwarcia ({open_str}) nie może być późniejsza niż dzisiejsza ({today_str}).",
+                    icon=QMessageBox.Icon.Warning,
+                )
+            return
         if prod_str and open_str and open_str < prod_str:
             self._status_lbl.setText("⚠ Data otwarcia nie może być wcześniejsza niż data produkcji.")
             if confirm:
@@ -487,8 +554,12 @@ class BatchTrackerDialog(QDialog):
             notes=self._notes_edit.text().strip(),
         )
         if self._editing_batch_id is not None:
+            prev_batch = self._batches_by_id.get(int(self._editing_batch_id))
             self._db.update_batch_record(self._editing_batch_id, rec)
-            self._status_lbl.setText(f"✓ Zaktualizowano partię #{self._editing_batch_id}")
+            if prev_batch is not None:
+                self._undo_stack.append(("edit_batch", (int(self._editing_batch_id), prev_batch)))
+                self._update_undo_button()
+            self._status_lbl.setText(f"✓ Zaktualizowano partię #{self._editing_batch_id} (Ctrl+Z cofa)")
         else:
             self._db.add_batch_record(rec)
             self._status_lbl.setText("✓ Dodano nową partię")
@@ -773,14 +844,30 @@ class BatchTrackerDialog(QDialog):
         lon = float(self._log_lon_spin.value())
         note = self._log_note_edit.text().strip() or "Checkpoint"
         date_str = self._log_date_edit.date().toString("yyyy-MM-dd")
+        today_str = QDate.currentDate().toString("yyyy-MM-dd")
+        if date_str > today_str:
+            self._status_lbl.setText(
+                f"⚠ Data checkpointu ({date_str}) nie może być w przyszłości (maks. {today_str})."
+            )
+            return
+        b = self._batches_by_id.get(bid)
+        if b is not None and b.produced_date and date_str < b.produced_date[:10]:
+            self._status_lbl.setText(
+                f"⚠ Data checkpointu ({date_str}) nie może być wcześniejsza niż data produkcji ({b.produced_date[:10]})."
+            )
+            return
         if self._editing_log_id is not None:
+            prev_lg = next((x for x in (b.logs if b is not None else ()) if x.id == self._editing_log_id), None)
             ok = self._db.update_maceration_log(
                 self._editing_log_id,
                 note,
                 longevity_hours=lon if lon > 0 else None,
                 logged_at=date_str,
             )
-            self._status_lbl.setText("✓ Zaktualizowano checkpoint maceracji" if ok else "⚠ Nie znaleziono checkpointu")
+            if ok and prev_lg is not None:
+                self._undo_stack.append(("edit_log", (int(self._editing_log_id), prev_lg)))
+                self._update_undo_button()
+            self._status_lbl.setText("✓ Zaktualizowano checkpoint maceracji (Ctrl+Z cofa)" if ok else "⚠ Nie znaleziono checkpointu")
         else:
             self._db.add_maceration_log(
                 bid,
@@ -818,30 +905,50 @@ class BatchTrackerDialog(QDialog):
     def _on_delete_log(self, *, confirm: bool = True) -> None:
         bid = self._selected_batch_id()
         b = self._batches_by_id.get(bid) if bid is not None else None
-        row = self._logs_tbl.currentRow()
-        if row < 0:
+        sm = self._logs_tbl.selectionModel()
+        rows = sorted({idx.row() for idx in sm.selectedRows()}, reverse=True) if sm is not None else []
+        if not rows and self._logs_tbl.currentRow() >= 0:
+            rows = [self._logs_tbl.currentRow()]
+        if not rows:
             return
-        it = self._logs_tbl.item(row, 0)
-        lid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
-        lg = next((x for x in b.logs if x.id == lid), None) if (b is not None and isinstance(lid, int)) else None
-        if confirm and lg is not None:
+        targets: list[tuple[int, MacerationLog | None]] = []
+        for r in rows:
+            it = self._logs_tbl.item(r, 0)
+            lid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+            if isinstance(lid, int):
+                lg = next((x for x in (b.logs if b is not None else ()) if x.id == lid), None)
+                targets.append((lid, lg))
+        if not targets:
+            return
+        if confirm:
+            if len(targets) == 1 and targets[0][1] is not None:
+                msg = f"Usunąć checkpoint z dnia {targets[0][1].logged_at}?"
+            else:
+                msg = f"Usunąć {len(targets)} zaznaczone checkpointy maceracji?"
             reply = show_plain_message(
                 self,
-                "Usuń checkpoint",
-                f"Usunąć checkpoint z dnia {lg.logged_at}?",
+                "Usuń checkpointy",
+                msg,
                 icon=QMessageBox.Icon.Question,
                 buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 default_button=QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        if isinstance(lid, int) and self._db.delete_maceration_log(lid):
-            if b is not None and b.id is not None and lg is not None:
-                self._undo_stack.append(("log", (int(b.id), lg)))
-                self._update_undo_button()
-            if self._editing_log_id == lid:
-                self._reset_log_form()
-            self._status_lbl.setText("🗑 Usunięto checkpoint (Ctrl+Z cofa)")
+        deleted_logs: list[tuple[int, MacerationLog]] = []
+        for lid, lg in targets:
+            if self._db.delete_maceration_log(lid):
+                if b is not None and b.id is not None and lg is not None:
+                    deleted_logs.append((int(b.id), lg))
+                if self._editing_log_id == lid:
+                    self._reset_log_form()
+        if deleted_logs:
+            if len(deleted_logs) == 1:
+                self._undo_stack.append(("log", deleted_logs[0]))
+            else:
+                self._undo_stack.append(("logs_batch", deleted_logs))
+            self._update_undo_button()
+            self._status_lbl.setText(f"🗑 Usunięto checkpointy ({len(deleted_logs)}) (Ctrl+Z cofa)")
             self._refresh()
 
     def _on_delete(self, *, confirm: bool = True) -> None:
@@ -937,6 +1044,33 @@ class BatchTrackerDialog(QDialog):
                 else:
                     self._db.update_batch_status(batch_id, prev_status)
                     self._status_lbl.setText(f"↩ Przywrócono status: {_STATUS_LABELS.get(prev_status, prev_status)}")
+        elif kind == "edit_batch" and isinstance(payload, tuple):
+            batch_id, prev_batch = payload
+            if isinstance(batch_id, int) and isinstance(prev_batch, BatchRecord) and self._db.get_batch_record(batch_id) is not None:
+                self._db.update_batch_record(batch_id, prev_batch)
+                self._status_lbl.setText(f"↩ Cofnięto edycję partii #{batch_id}")
+        elif kind == "edit_log" and isinstance(payload, tuple):
+            log_id, prev_lg = payload
+            if isinstance(log_id, int) and isinstance(prev_lg, MacerationLog):
+                self._db.update_maceration_log(
+                    log_id,
+                    prev_lg.scent_note or "Checkpoint",
+                    longevity_hours=prev_lg.longevity_hours,
+                    logged_at=prev_lg.logged_at,
+                )
+                self._status_lbl.setText("↩ Cofnięto edycję checkpointu maceracji")
+        elif kind == "logs_batch" and isinstance(payload, list):
+            restored_cnt = 0
+            for batch_id, lg in reversed(payload):
+                if isinstance(batch_id, int) and isinstance(lg, MacerationLog) and self._db.get_batch_record(batch_id) is not None:
+                    self._db.add_maceration_log(
+                        batch_id,
+                        lg.scent_note or "Checkpoint",
+                        longevity_hours=lg.longevity_hours,
+                        logged_at=lg.logged_at,
+                    )
+                    restored_cnt += 1
+            self._status_lbl.setText(f"↩ Przywrócono {restored_cnt} checkpointów maceracji")
         elif kind == "status_batch" and isinstance(payload, list):
             for batch_id, prev_status in payload:
                 if self._db.get_batch_record(int(batch_id)) is not None:
@@ -1003,6 +1137,8 @@ class BatchTrackerDialog(QDialog):
                 if out.suffix.lower() != ".csv":
                     out = out.with_suffix(".csv")
                 with out.open("w", encoding="utf-8-sig", newline="") as fh:
+                    from src.text_utils import sanitize_csv_cell  # noqa: PLC0415
+
                     writer = csv.writer(fh, delimiter=";")
                     use_comma = hasattr(self, "_chk_csv_comma") and self._chk_csv_comma.isChecked()
                     writer.writerow(["Perfum", "Batch", "Produkcja", "Otwarto", "Status", "Delta trwałości (h)", "Alert PAO", "Uwagi", "Checkpointy"])
@@ -1023,15 +1159,15 @@ class BatchTrackerDialog(QDialog):
                         )
                         status_pl = _STATUS_LABELS.get(b.status, b.status).split(" ", 1)[-1]
                         writer.writerow([
-                            p_title,
-                            b.batch_code,
-                            b.produced_date,
-                            b.opened_date,
-                            status_pl,
+                            sanitize_csv_cell(p_title),
+                            sanitize_csv_cell(b.batch_code),
+                            sanitize_csv_cell(b.produced_date),
+                            sanitize_csv_cell(b.opened_date),
+                            sanitize_csv_cell(status_pl),
                             d_str,
-                            getattr(hs, "age_warning", "") or "OK",
-                            b.notes,
-                            logs_s,
+                            sanitize_csv_cell(getattr(hs, "age_warning", "") or "OK"),
+                            sanitize_csv_cell(b.notes),
+                            sanitize_csv_cell(logs_s),
                         ])
         except OSError as exc:
             show_plain_message(self, "Błąd zapisu", str(exc), icon=QMessageBox.Icon.Critical)
@@ -1070,6 +1206,12 @@ class BatchTrackerDialog(QDialog):
             self._logs_empty_lbl.setVisible(not logs)
         self._sync_log_buttons()
 
+    def _clear_initial_perfume_filter(self) -> None:
+        self._initial_perfume_id = None
+        if hasattr(self, "_btn_clear_id_filter"):
+            self._btn_clear_id_filter.hide()
+        self._refresh()
+
     def _refresh(self) -> None:
         prev_bid = self._selected_batch_id()
         batches = self._db.list_batch_records()
@@ -1100,6 +1242,8 @@ class BatchTrackerDialog(QDialog):
             if f_st == "alert" and not hs.age_warning:
                 continue
             if f_st and f_st != "alert" and b.status != f_st:
+                continue
+            if self._initial_perfume_id is not None and int(b.perfume_id) != int(self._initial_perfume_id):
                 continue
             p_title = p.display_title if p else f"#{b.perfume_id}"
             last_note = b.logs[0].scent_note if b.logs else ""
@@ -1133,13 +1277,13 @@ class BatchTrackerDialog(QDialog):
             lon_vals = [float(lg.longevity_hours) for lg in reversed(b.logs) if lg.longevity_hours is not None]
             if delta_h is not None and len(lon_vals) >= 2:
                 lon_txt = f"{lon_vals[0]:.1f}→{lon_vals[-1]:.1f} h ({delta_h:+.1f} h)"
-                lon_val: float | None = float(delta_h)
+                lon_val: tuple[int, float] | None = (1, float(delta_h))
             elif delta_h is not None:
                 lon_txt = f"{delta_h:+.1f} h"
-                lon_val = float(delta_h)
+                lon_val = (1, float(delta_h))
             elif lon_vals:
                 lon_txt = f"{lon_vals[-1]:.1f} h"
-                lon_val = float(lon_vals[-1])
+                lon_val = (0, float(lon_vals[-1]))
             else:
                 lon_txt = "—"
                 lon_val = None

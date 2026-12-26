@@ -294,32 +294,40 @@ class DetailPanelSectionsMixin:
         self._render_cross_shop_offers(perfume)
 
     def _render_similar_chips(self, names: list[str], *, limit: int | None = 8) -> None:
+        from src.deduplicator import PerfumeMatchIndex  # noqa: PLC0415
+        from src.models import effective_pln_price  # noqa: PLC0415
+
         clear_layout_widgets(self._similar_flow)
-        owned_names: set[str] = set()
-        if self._owned_provider is not None:
-            for op in self._owned_provider():
-                for raw in (op.display_title, op.official_name):
-                    if raw:
-                        owned_names.add(raw.casefold().strip())
-        wl_names: set[str] = set()
+        owned_items = list(self._owned_provider()) if self._owned_provider is not None else []
         wl_prov = getattr(self, "_wishlist_provider", None)
-        if wl_prov is not None:
-            for wp in wl_prov():
-                for raw in (wp.display_title, wp.official_name):
-                    if raw:
-                        wl_names.add(raw.casefold().strip())
+        wl_items = list(wl_prov()) if wl_prov is not None else []
+        shop_prov = getattr(self, "_shop_provider", None)
+        shop_items = list(shop_prov()) if shop_prov is not None else []
+        owned_idx = PerfumeMatchIndex(owned_items) if owned_items else None
+        wl_idx = PerfumeMatchIndex(wl_items) if wl_items else None
+        shop_idx = PerfumeMatchIndex(shop_items) if shop_items else None
+        shop_by_id = {int(sp.id): sp for sp in shop_items if sp.id is not None}
         shown = names[:limit] if limit is not None else names
         for sim_name in shown:
-            sn_cf = sim_name.casefold().strip()
-            if sn_cf in owned_names:
+            if owned_idx is not None and owned_idx.find_match(sim_name, mode="smart") is not None:
                 disp = f"✓ {sim_name}"
                 tip = "Już w Twojej Kolekcji — kliknij, aby wyszukać"
-            elif sn_cf in wl_names:
+            elif wl_idx is not None and wl_idx.find_match(sim_name, mode="smart") is not None:
                 disp = f"☆ {sim_name}"
                 tip = "Już na Twojej Liście Życzeń — kliknij, aby wyszukać"
+            elif shop_idx is not None and (shop_hit := shop_idx.find_match_with_id(sim_name, mode="smart")) is not None:
+                disp = f"🏪 {sim_name}"
+                sp_obj = shop_by_id.get(int(shop_hit[0])) if shop_hit[0] is not None else None
+                if sp_obj is not None:
+                    best_pr = effective_pln_price(sp_obj)
+                    s_label = sp_obj.shop_name or "Sklep"
+                    pr_txt = f" · {best_pr:.0f} zł" if best_pr is not None else ""
+                    tip = f"Dostępne w sklepie: {s_label}{pr_txt} — kliknij, aby przejść do oferty lub dodać na Życzenia"
+                else:
+                    tip = "Dostępne w zapisanych Sklepach — kliknij, aby przejść do oferty lub dodać na Życzenia"
             else:
                 disp = sim_name
-                tip = "Kliknij, aby wyszukać w kolekcji / internecie"
+                tip = "Kliknij, aby dodać na Listę Życzeń"
             sbtn = QPushButton(escape_qt_mnemonic(disp))
             sbtn.setProperty("variant", "chip")
             sbtn.setToolTip(tip)
@@ -395,8 +403,7 @@ class DetailPanelSectionsMixin:
             )
 
         clear_layout_widgets(self._price_variants_flow)
-        clickable_variants = [v for v in view.variants if str(v.get("url") or "").startswith(("http://", "https://"))]
-        if clickable_variants:
+        if view.variants:
             self._price_variants_lbl.hide()
             for v in view.variants:
                 lbl = str(v.get("label") or "")

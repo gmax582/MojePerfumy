@@ -234,6 +234,8 @@ def test_qol15_3_shopping_cart_extra_cost_ledger_booking_and_undo(tmp_path: Path
             dlg_self._chk_book_ledger.setChecked(True)
             idx_ord = dlg_self._ledger_status_combo.findData("ordered")
             dlg_self._ledger_status_combo.setCurrentIndex(idx_ord)
+            # Pkt 15 (audyt v4): domyślnie „W drodze” odkłada przeniesienie do odbioru paczki; ten test weryfikuje tryb natychmiastowy
+            dlg_self._chk_defer_owned.setChecked(False)
             dlg_self.purchased_perfumes = [wl, sp]
             return QDialog.DialogCode.Accepted
 
@@ -448,10 +450,13 @@ def test_qol15_6_deals_center_search_numeric_sort_bulk_and_last_triggered() -> N
         dlg._on_send_to_cart_clicked()
         assert sent_ids and sent_ids[0] == {int(p99.id), int(p120.id)}
 
-        # last_triggered_at jest aktualizowane dla aktywnych trafień przy otwarciu (mark_triggered=True), ale nie przy zwykłym _refresh()
+        # Samo otwarcie dialogu nie modyfikuje last_triggered_at (dopiero jawne mark_triggered=True)
         a99 = next(a for a in db.list_price_alerts(enabled_only=False) if a.perfume_id == int(p99.id))
-        assert a99.last_triggered_at != "2026-01-01T10:00:00+00:00"
-        prev_hit = a99.last_triggered_at
+        assert a99.last_triggered_at == "2026-01-01T10:00:00+00:00"
+        dlg._refresh(mark_triggered=True)
+        a99_trig = next(a for a in db.list_price_alerts(enabled_only=False) if a.perfume_id == int(p99.id))
+        assert a99_trig.last_triggered_at != "2026-01-01T10:00:00+00:00"
+        prev_hit = a99_trig.last_triggered_at
         dlg._refresh(mark_triggered=False)
         a99_after = next(a for a in db.list_price_alerts(enabled_only=False) if a.perfume_id == int(p99.id))
         assert a99_after.last_triggered_at == prev_hit

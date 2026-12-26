@@ -90,6 +90,9 @@ class CollectionTab(QWidget):
     contextMenuRequested = Signal(object, object)  # Perfume, QPoint
     similarPerfumeClicked = Signal(str)
     smartViewsChanged = Signal(list)  # list[dict] zapisanych presetów widoków
+    seasonThresholdChanged = Signal(int)  # 40 | 50 | 60
+    exportFilteredRequested = Signal(list, str)  # list[Perfume], label
+    shareCardFilteredRequested = Signal(list, str)  # list[Perfume], label
 
     def __init__(self, palette: ThemePalette = DARK_PALETTE, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -270,9 +273,19 @@ class CollectionTab(QWidget):
         self.time_filter = populate_combo_options(
             QComboBox(), TIME_OF_DAY_FILTER_OPTIONS, all_label="Pora dnia: wszystkie"
         )
-        self.time_filter.setToolTip("Wymaga co najmniej 60% głosów społeczności dla wybranej pory dnia")
+        self.time_filter.setToolTip("Minimalny % głosów społeczności dla wybranej pory dnia")
         self.time_filter.setMinimumWidth(140)
         self.time_filter.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
+
+        self.season_threshold_combo = QComboBox()
+        self.season_threshold_combo.addItem("Próg sez.: ≥60%", 60)
+        self.season_threshold_combo.addItem("Próg sez.: ≥50%", 50)
+        self.season_threshold_combo.addItem("Próg sez.: ≥40%", 40)
+        self.season_threshold_combo.setToolTip(
+            "Minimalny % głosów dla filtru Pory roku i Pory dnia (niższy próg uwzględnia zapachy uniwersalne)"
+        )
+        self.season_threshold_combo.setMinimumWidth(122)
+        self.season_threshold_combo.currentIndexChanged.connect(self._on_season_threshold_changed)
 
         self.gender_filter = populate_combo_options(
             QComboBox(), GENDER_FILTER_OPTIONS, all_label="Płeć: wszystkie"
@@ -291,6 +304,8 @@ class CollectionTab(QWidget):
         self.status_filter = QComboBox()
         self.status_filter.addItem("Status: wszystkie", "")
         self.status_filter.addItem("Brak linku / niepobrane", "missing")
+        self.status_filter.addItem("Brak danych Parfumo", "missing_parfumo")
+        self.status_filter.addItem("Brak danych Fragrantica", "missing_fragrantica")
         self.status_filter.addItem("Z moimi notatkami", "with_notes")
         self.status_filter.addItem("📉 Kończy się (≤20%)", "low_level")
         self.status_filter.addItem("🫙 Puste flakony (0%)", "empty_bottle")
@@ -338,6 +353,9 @@ class CollectionTab(QWidget):
         copy_menu.addAction("Czyste nazwy", lambda: self._copy_filtered_perfumes("plain"))
         copy_menu.addAction("Nazwy + poj. + cena", lambda: self._copy_filtered_perfumes("details"))
         copy_menu.addAction("Z linkami Fragrantica", lambda: self._copy_filtered_perfumes("links"))
+        copy_menu.addSeparator()
+        copy_menu.addAction("📤 Otwórz widoczne w Eksporcie (CSV / XLSX / MD)...", self._emit_export_filtered)
+        copy_menu.addAction("🖼️ Generuj Kartę PNG z widocznych...", self._emit_share_card_filtered)
         self._btn_copy_filtered.setMenu(copy_menu)
 
         self._btn_select_visible = QPushButton("☑ Zaznacz widoczne")
@@ -371,6 +389,7 @@ class CollectionTab(QWidget):
         adv_row.addWidget(self.tier_filter)
         adv_row.addWidget(self.season_filter)
         adv_row.addWidget(self.time_filter)
+        adv_row.addWidget(self.season_threshold_combo)
         adv_row.addWidget(self.gender_filter)
         adv_row.addWidget(self.kind_filter)
         adv_row.addWidget(self.status_filter)
@@ -504,6 +523,7 @@ class CollectionTab(QWidget):
 
     def set_other_profiles(self, profiles: list[UserProfile]) -> None:
         self.batch_bar.set_other_profiles(profiles)
+        self.detail_panel.set_other_profiles(profiles)
 
     def set_available_shops(self, shops: list[Shop]) -> None:
         self.detail_panel.set_available_shops(shops)
@@ -805,6 +825,8 @@ class CollectionTab(QWidget):
                 haystack_cache=self._haystack_cache,
                 arena_tested_ids=arena_ids,
                 recent_worn_ids=worn_ids,
+                min_season_pct=float(self.season_threshold_pct()),
+                min_time_pct=float(self.season_threshold_pct()),
             )
             if is_filtered
             else list(self._all_owned)
@@ -891,12 +913,53 @@ class CollectionTab(QWidget):
         self._saved_views = [dict(v) for v in views if isinstance(v, dict) and v.get("name")][:16]
         self._rebuild_smart_chips()
 
+    def season_threshold_pct(self) -> int:
+        if hasattr(self, "season_threshold_combo"):
+            val = self.season_threshold_combo.currentData()
+            if isinstance(val, int) and val in (40, 50, 60):
+                return val
+        return 60
+
+    def set_season_threshold_pct(self, pct: int, *, emit_signal: bool = False) -> None:
+        if not hasattr(self, "season_threshold_combo"):
+            return
+        norm = int(pct) if int(pct) in (40, 50, 60) else 60
+        idx = self.season_threshold_combo.findData(norm)
+        if idx < 0:
+            return
+        self.season_threshold_combo.blockSignals(not emit_signal)
+        self.season_threshold_combo.setCurrentIndex(idx)
+        self.season_threshold_combo.blockSignals(False)
+        self.season_filter.setToolTip(f"Wymaga co najmniej {norm}% głosów społeczności dla wybranej pory roku")
+        self.time_filter.setToolTip(f"Wymaga co najmniej {norm}% głosów społeczności dla wybranej pory dnia")
+        if not emit_signal and (self.season_filter.currentData() or self.time_filter.currentData()):
+            self.apply_filter(emit_if_same_id=False)
+
+    def _on_season_threshold_changed(self) -> None:
+        pct = self.season_threshold_pct()
+        self.season_filter.setToolTip(f"Wymaga co najmniej {pct}% głosów społeczności dla wybranej pory roku")
+        self.time_filter.setToolTip(f"Wymaga co najmniej {pct}% głosów społeczności dla wybranej pory dnia")
+        self.seasonThresholdChanged.emit(pct)
+        self.apply_filter(emit_if_same_id=False)
+
+    def _emit_export_filtered(self) -> None:
+        items = list(getattr(self, "_last_filtered", self._all_owned))
+        lbl = f"Kolekcja (przefiltrowana: {len(items)})" if self._has_active_filters() else f"Kolekcja ({len(items)})"
+        self.exportFilteredRequested.emit(items, lbl)
+
+    def _emit_share_card_filtered(self) -> None:
+        items = list(getattr(self, "_last_filtered", self._all_owned))
+        lbl = f"Kolekcja — widok ({len(items)})" if self._has_active_filters() else "Moja Kolekcja"
+        self.shareCardFilteredRequested.emit(items, lbl)
+
     def _current_filter_config(self) -> dict[str, str]:
+        thr = self.season_threshold_pct()
         return {
             "query": self.search_edit.text().strip(),
             "tier": str(self.tier_filter.currentData() or ""),
             "season": str(self.season_filter.currentData() or ""),
             "time_of_day": str(self.time_filter.currentData() or ""),
+            "season_thr": str(thr) if thr != 60 else "",
             "gender": str(self.gender_filter.currentData() or ""),
             "kind": str(self.kind_filter.currentData() or ""),
             "status": str(self.status_filter.currentData() or ""),
@@ -1006,6 +1069,9 @@ class CollectionTab(QWidget):
             return
         raw_p100 = str(cfg.get("max_p100") or "").strip()
         raw_pr = str(cfg.get("max_price") or "").strip()
+        raw_thr = str(cfg.get("season_thr") or "").strip()
+        if raw_thr.isdigit() and int(raw_thr) in (40, 50, 60):
+            self.set_season_threshold_pct(int(raw_thr), emit_signal=False)
         self.apply_quick_filter(
             query=str(cfg.get("query") or ""),
             tier=str(cfg.get("tier") or ""),

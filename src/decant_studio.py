@@ -60,18 +60,31 @@ def _glass_cost_for_size(size_ml: int) -> float:
     return DEFAULT_GLASS_COSTS[max(DEFAULT_GLASS_COSTS)]
 
 
+def _format_size_ml(size_ml: int | float) -> str:
+    return f"{float(size_ml):g}"
+
+
+def _clean_sizes(sizes_ml: Sequence[int | float]) -> tuple[float, ...]:
+    vals: list[float] = []
+    for raw in sizes_ml:
+        fv = round(float(raw), 2)
+        if fv > 0:
+            vals.append(int(fv) if fv.is_integer() else fv)
+    return tuple(dict.fromkeys(vals)) or (5, 10)
+
+
 def format_stragan_listing(
     items: Sequence[OfferAvailability],
     *,
     fmt: str = "markdown",  # "markdown" | "text" | "bbcode" | "csv"
     header: str = "Rozlewka / Stragan — dostępne dekanty",
     shipping_note: str = "Wysyłka: InPost 17 zł | Szkło/atomizer: 3–4 zł",
-    sizes_ml: Sequence[int] = (5, 10),
+    sizes_ml: Sequence[int | float] = (5, 10),
     include_glass: bool = False,
     include_low_ml: bool = True,
 ) -> str:
     """Generuje gotowe ogłoszenie na forum, grupę FB, OLX lub CSV."""
-    clean_sizes = tuple(dict.fromkeys(int(s) for s in sizes_ml if int(s) > 0)) or (5, 10)
+    clean_sizes = _clean_sizes(sizes_ml)
     min_sz = min(clean_sizes)
     active = [
         it
@@ -81,13 +94,13 @@ def format_stragan_listing(
     if not active:
         return ""
 
-    def _unit_price(price_per_ml: float, size_ml: int) -> float:
-        return price_per_ml * size_ml + (_glass_cost_for_size(size_ml) if include_glass else 0.0)
+    def _unit_price(price_per_ml: float, size_ml: float) -> float:
+        return price_per_ml * size_ml + (_glass_cost_for_size(round(size_ml)) if include_glass else 0.0)
 
     if fmt == "csv":
         buf = io.StringIO()
         writer = csv.writer(buf, delimiter=";", lineterminator="\n")
-        writer.writerow(["Nazwa", "Stawka za ml (PLN)", "Dostepne ml", *(f"{s} ml" for s in clean_sizes)])
+        writer.writerow(["Nazwa", "Stawka za ml (PLN)", "Dostepne ml", *(f"{_format_size_ml(s)} ml" for s in clean_sizes)])
         for it in active:
             safe_name = it.perfume.display_title
             if safe_name and safe_name[0] in ("=", "+", "-", "@", "\t", "\r"):
@@ -101,7 +114,7 @@ def format_stragan_listing(
         return f"{rounded:.0f}" if abs(rounded - round(rounded)) < 0.005 else f"{rounded:.2f}"
 
     def _prices_hint(price_per_ml: float, avail_ml: float) -> str:
-        parts = [f"{s}ml: {_fmt_pln_short(_unit_price(price_per_ml, s))} zł" for s in clean_sizes if avail_ml >= s]
+        parts = [f"{_format_size_ml(s)}ml: {_fmt_pln_short(_unit_price(price_per_ml, s))} zł" for s in clean_sizes if avail_ml >= s]
         if parts:
             return f" [{', '.join(parts)}]"
         return f" [resztka {avail_ml:g} ml]" if avail_ml > 0 else ""
@@ -137,14 +150,14 @@ def render_decant_pricelist_pages(
     *,
     title: str = "Cennik Rozlewek",
     subtitle: str = "Dostępne pojemności: 5 / 10 ml",
-    sizes_ml: Sequence[int] = (5, 10),
+    sizes_ml: Sequence[int | float] = (5, 10),
     include_glass: bool = False,
     include_low_ml: bool = True,
     page_size: int = 24,
     palette: ThemePalette = DARK_PALETTE,
 ) -> list[QImage]:
     """Renderuje jedną lub wiele stron graficznego cennika rozlewek PNG (QPainter)."""
-    clean_sizes = tuple(dict.fromkeys(int(s) for s in sizes_ml if int(s) > 0))[:4] or (5, 10)
+    clean_sizes = _clean_sizes(sizes_ml)[:4]
     min_sz = min(clean_sizes)
     all_rows = [
         it
@@ -189,7 +202,7 @@ def render_decant_pricelist_pages(
             p.drawText(QRect(x, hdr_h, 115, col_hdr_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "zł/ml")
             x += 115
             for sz in clean_sizes:
-                p.drawText(QRect(x, hdr_h, sz_col_w, col_hdr_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{sz} ml")
+                p.drawText(QRect(x, hdr_h, sz_col_w, col_hdr_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{_format_size_ml(sz)} ml")
                 x += sz_col_w
             p.drawText(QRect(x, hdr_h, 106, col_hdr_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "Zostało")
 
@@ -222,7 +235,7 @@ def render_decant_pricelist_pages(
                 p.setFont(QFont("Segoe UI", 10))
                 for sz in clean_sizes:
                     if it.available_ml >= sz:
-                        val = it.offer.price_per_ml * sz + (_glass_cost_for_size(sz) if include_glass else 0.0)
+                        val = it.offer.price_per_ml * sz + (_glass_cost_for_size(round(sz)) if include_glass else 0.0)
                         cell_txt = f"{val:.0f} zł" if abs(val - round(val)) < 0.01 else f"{val:.2f} zł"
                         p.setPen(QColor(palette.text))
                     else:
@@ -257,7 +270,7 @@ def render_decant_pricelist_card(
     *,
     title: str = "Cennik Rozlewek",
     subtitle: str = "Dostępne pojemności: 5 / 10 ml",
-    sizes_ml: Sequence[int] = (5, 10),
+    sizes_ml: Sequence[int | float] = (5, 10),
     include_glass: bool = False,
     include_low_ml: bool = True,
     palette: ThemePalette = DARK_PALETTE,

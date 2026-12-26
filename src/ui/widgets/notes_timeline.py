@@ -251,7 +251,39 @@ class EditNoteEntryDialog(QDialog):
         self.edited_content = content
         self.edited_created_at = self._dt_edit.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
         if self._perf_combo is not None:
-            picked = self._perf_combo.currentData()
+            raw_txt = self._perf_combo.currentText().strip()
+            cur_idx = self._perf_combo.currentIndex()
+            cur_label = self._perf_combo.itemText(cur_idx).strip() if cur_idx >= 0 else ""
+            picked: object | None = None
+            if raw_txt and raw_txt != cur_label:
+                from src.collection_filter import normalize_search_text  # noqa: PLC0415
+
+                norm_raw = normalize_search_text(raw_txt)
+                matches = [
+                    self._perf_combo.itemData(i)
+                    for i in range(self._perf_combo.count())
+                    if normalize_search_text(self._perf_combo.itemText(i)) == norm_raw
+                ]
+                if not matches:
+                    matches = [
+                        self._perf_combo.itemData(i)
+                        for i in range(self._perf_combo.count())
+                        if normalize_search_text(self._perf_combo.itemText(i).split("  (")[0]) == norm_raw
+                    ]
+                if len(matches) == 1 and isinstance(matches[0], int):
+                    picked = matches[0]
+                else:
+                    msg = (
+                        "Znaleziono kilka zapachów o tej nazwie — wybierz właściwą pozycję z listy rozwijanej."
+                        if len(matches) > 1
+                        else f"Nie znaleziono zapachu „{raw_txt}” — wybierz istniejącą pozycję z listy."
+                    )
+                    self._validation_lbl.setText(msg)
+                    self._validation_lbl.show()
+                    self._perf_combo.setFocus()
+                    return
+            else:
+                picked = self._perf_combo.currentData()
             if isinstance(picked, int):
                 self.edited_perfume_id = int(picked)
                 self.perfume_changed = self.edited_perfume_id != self._orig_perfume_id
@@ -267,6 +299,7 @@ class PerfumeNotesTimelineWidget(QWidget):
     """Widżet osi czasu wielokrotnych notatek z datą, godziną i czasem od aplikacji."""
 
     notesChanged = Signal()
+    perfumeUpdated = Signal(int)
     reminderRequested = Signal(int, str)  # minutes, message
 
     def __init__(
@@ -277,6 +310,7 @@ class PerfumeNotesTimelineWidget(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._palette = palette
         self._compact = compact
         self._db: PerfumeDatabase | None = None
@@ -440,12 +474,6 @@ class PerfumeNotesTimelineWidget(QWidget):
         from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
 
         QShortcut(
-            QKeySequence("Ctrl+Z"),
-            self,
-            activated=self._on_undo_shortcut,
-            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
-        )
-        QShortcut(
             QKeySequence("Delete"),
             self,
             activated=self._on_delete_selected_shortcut,
@@ -490,6 +518,11 @@ class PerfumeNotesTimelineWidget(QWidget):
         root.addWidget(self._empty_lbl)
 
     def set_database(self, db: PerfumeDatabase | None) -> None:
+        if db is not self._db:
+            if hasattr(self, "_deleted_notes_by_pid"):
+                self._deleted_notes_by_pid.clear()
+            self._deleted_notes_stack = []
+            self._update_undo_button()
         self._db = db
         self.reload()
 
@@ -497,14 +530,30 @@ class PerfumeNotesTimelineWidget(QWidget):
         self._palette = palette
         self._render_entries()
 
+    def _set_action_buttons_enabled(self, enabled: bool) -> None:
+        for attr in ("_btn_start", "_btn_add", "_btn_start_menu"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setEnabled(enabled)
+
     def set_pending_context(self, perfume_id: int | None, *, perfume_title: str = "") -> None:
-        """Natychmiast czyści widok poprzedniego perfuma podczas odroczonego renderowania 65 ms (bez kasowania wpisywanego tekstu)."""
-        self._perfume_id = int(perfume_id) if perfume_id is not None else None
+        """Natychmiast czyści widok poprzedniego perfuma podczas odroczonego renderowania 65 ms (bez mieszania szkiców i stosów Undo)."""
+        prev_pid = self._perfume_id
+        new_pid = int(perfume_id) if perfume_id is not None else None
+        if prev_pid is not None and new_pid != prev_pid:
+            self._input_edit.clear()
+        if not hasattr(self, "_committed_perfume_id"):
+            self._committed_perfume_id = prev_pid
+        self._perfume_id = new_pid
+        self._pending_perfume_id = new_pid
         self._perfume_title = perfume_title.strip()
         self._entries = []
         self._weather_map = {}
         self._selected_note_ids.clear()
         self._note_cards_by_id.clear()
+        self._deleted_notes_stack = []
+        self._update_undo_button()
+        self._set_action_buttons_enabled(False)
         clear_layout_widgets(self._list_layout)
         self._summary_lbl.hide()
         self._btn_copy_timeline.setEnabled(False)
@@ -520,13 +569,16 @@ class PerfumeNotesTimelineWidget(QWidget):
         perfume_title: str = "",
         blind_mode: bool = False,
     ) -> None:
-        prev_pid = self._perfume_id
+        prev_pid = getattr(self, "_committed_perfume_id", self._perfume_id)
+        self._pending_perfume_id = None
         self._perfume_id = int(perfume_id) if perfume_id is not None else None
+        self._committed_perfume_id = self._perfume_id
         self._session_id = int(session_id) if session_id is not None else None
         self._default_spot = default_spot.strip()
         self._perfume_title = perfume_title.strip()
         self._blind_mode = bool(blind_mode)
         self._show_all = False
+        self._set_action_buttons_enabled(self._perfume_id is not None)
         if (prev_pid is not None and self._perfume_id is not None and prev_pid != self._perfume_id) or self._perfume_id is None:
             self._input_edit.clear()
         self._chk_custom_time.setChecked(False)
@@ -583,19 +635,121 @@ class PerfumeNotesTimelineWidget(QWidget):
         if checked:
             self._dt_edit.setDateTime(QDateTime.currentDateTime())
 
+    def _confirm_duplicate_start_today(self, created_at_iso: str) -> bool:
+        from src.models import parse_note_timestamp  # noqa: PLC0415
+
+        parsed_target = parse_note_timestamp(created_at_iso) if created_at_iso else None
+        if parsed_target is None:
+            from datetime import UTC, datetime  # noqa: PLC0415
+
+            target_date = datetime.now(tz=UTC).astimezone().date()
+        else:
+            target_date = parsed_target.date()
+        already_today = any(
+            e.entry_type == "start"
+            and (e_dt := parse_note_timestamp(e.created_at)) is not None
+            and e_dt.date() == target_date
+            for e in self._entries
+        )
+        if not already_today:
+            return True
+        reply = show_plain_message(
+            self,
+            "Już zalogowano tego dnia",
+            f"Ten zapach ma już wpis aplikacji z dnia {target_date.isoformat()}. Dodać kolejny wpis?",
+            icon=QMessageBox.Icon.Question,
+            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            default_button=QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _maybe_deduct_sprays_for_start(self) -> tuple[bool, int | None, str, dict[str, object]]:
+        if self._db is None or self._perfume_id is None:
+            return False, None, "", {}
+        pid_prof = getattr(self._db, "active_profile_id", None)
+        ded_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
+        if self._db.get_setting(ded_key, self._db.get_setting("auto_deduct_sprays", "0")).strip() != "1":
+            return False, None, "", {}
+        perf = self._db.get_perfume(self._perfume_id)
+        if perf is None or perf.list_type != "owned":
+            return False, None, "", {}
+        prev_pct = perf.remaining_pct
+        from src.ledger_analytics import (  # noqa: PLC0415
+            apply_spray_deduction,
+            resolve_sprays_per_wear,
+            snapshot_bottle_ml_accumulators,
+        )
+
+        prev_acc = snapshot_bottle_ml_accumulators(self._db, int(self._perfume_id))
+        n_sprays = resolve_sprays_per_wear(self._db, pid_prof)
+        pct_changed, info_txt = apply_spray_deduction(self._db, self._perfume_id, n_sprays)
+        return bool(pct_changed), prev_pct, info_txt, prev_acc
+
+    def _focus_timeline_for_undo(self) -> None:
+        fw = QApplication.focusWidget()
+        if fw is None or (fw is not self and not self.isAncestorOf(fw)):
+            self.setFocus()
+
+    def _notify_toast(
+        self,
+        message: str,
+        *,
+        with_undo: bool = False,
+        undo_pid: int | None = None,
+        undo_entry: object | None = None,
+    ) -> None:
+        win = self.window()
+        if hasattr(win, "show_toast"):
+            if with_undo:
+                target_pid = int(undo_pid) if undo_pid is not None else self._perfume_id
+                if target_pid is not None and undo_entry is not None:
+                    cb = lambda tp=int(target_pid), ent=undo_entry: self._undo_specific_note_action(tp, ent)  # noqa: E731
+                else:
+                    cb = self._on_undo_delete_entry
+                win.show_toast(
+                    message,
+                    duration_ms=5000,
+                    action_label="↩ Cofnij",
+                    on_action=cb,
+                )
+            else:
+                win.show_toast(message, duration_ms=4200)
+
     def _on_log_start_custom(self, spot_label: str) -> None:
         if self._db is None or self._perfume_id is None:
             return
-        self._db.add_perfume_note(
+        ts = self._selected_timestamp()
+        if not self._confirm_duplicate_start_today(ts):
+            return
+        typed = self._input_edit.text().strip()
+        content = f"{typed} · {spot_label}" if (typed and spot_label not in typed) else (typed or f"Aplikacja — {spot_label}")
+        saved = self._db.add_perfume_note(
             self._perfume_id,
-            f"Aplikacja — {spot_label}",
+            content,
             entry_type="start",
-            created_at=self._selected_timestamp(),
+            created_at=ts,
             session_id=self._session_id,
         )
+        pct_changed, prev_pct, ded_txt, prev_acc = self._maybe_deduct_sprays_for_start()
+        undo_entry: object | None = None
+        if saved.id is not None:
+            undo_entry = ("add", int(saved.id), (pct_changed, prev_pct, prev_acc))
+            self._deleted_notes_stack.append(undo_entry)
+        if typed:
+            self._input_edit.clear()
         self._chk_custom_time.setChecked(False)
+        self._update_undo_button()
         self.reload()
+        self._focus_timeline_for_undo()
+        if ded_txt:
+            self.perfumeUpdated.emit(int(self._perfume_id))
         self.notesChanged.emit()
+        self._notify_toast(
+            f"🧴 Zalogowano aplikację ({spot_label}){f' · {ded_txt}' if ded_txt else ''}",
+            with_undo=saved.id is not None,
+            undo_pid=int(self._perfume_id),
+            undo_entry=undo_entry,
+        )
 
     def _selected_timestamp(self) -> str:
         if self._chk_custom_time.isChecked():
@@ -605,33 +759,63 @@ class PerfumeNotesTimelineWidget(QWidget):
     def _on_log_start_clicked(self) -> None:
         if self._db is None or self._perfume_id is None:
             return
+        ts = self._selected_timestamp()
+        if not self._confirm_duplicate_start_today(ts):
+            return
         custom_txt = self._input_edit.text().strip()
         content = custom_txt or (f"Aplikacja ({self._default_spot})" if self._default_spot else "Aplikacja zapachu")
-        self._db.add_perfume_note(
+        saved = self._db.add_perfume_note(
             self._perfume_id,
             content,
             entry_type="start",
-            created_at=self._selected_timestamp(),
+            created_at=ts,
             session_id=self._session_id,
         )
+        pct_changed, prev_pct, ded_txt, prev_acc = self._maybe_deduct_sprays_for_start()
+        undo_entry: object | None = None
+        if saved.id is not None:
+            undo_entry = ("add", int(saved.id), (pct_changed, prev_pct, prev_acc))
+            self._deleted_notes_stack.append(undo_entry)
         self._input_edit.clear()
         self._chk_custom_time.setChecked(False)
+        self._update_undo_button()
         self.reload()
+        self._focus_timeline_for_undo()
+        if ded_txt:
+            self.perfumeUpdated.emit(int(self._perfume_id))
         self.notesChanged.emit()
+        self._notify_toast(
+            f"🧴 Zalogowano aplikację{f' · {ded_txt}' if ded_txt else ''}",
+            with_undo=saved.id is not None,
+            undo_pid=int(self._perfume_id),
+            undo_entry=undo_entry,
+        )
 
     def _on_quick_preset_clicked(self, entry_type: str, content: str) -> None:
         if self._db is None or self._perfume_id is None:
             return
-        self._db.add_perfume_note(
+        saved = self._db.add_perfume_note(
             self._perfume_id,
             content,
             entry_type=entry_type,
             created_at=self._selected_timestamp(),
             session_id=self._session_id,
         )
+        undo_entry: object | None = None
+        if saved.id is not None:
+            undo_entry = ("add", int(saved.id), None)
+            self._deleted_notes_stack.append(undo_entry)
         self._chk_custom_time.setChecked(False)
+        self._update_undo_button()
         self.reload()
+        self._focus_timeline_for_undo()
         self.notesChanged.emit()
+        self._notify_toast(
+            f"＋ Dodano wpis: {content[:40]}",
+            with_undo=saved.id is not None,
+            undo_pid=int(self._perfume_id),
+            undo_entry=undo_entry,
+        )
 
     def _on_undo_shortcut(self) -> None:
         fw = QApplication.focusWidget()
@@ -684,7 +868,15 @@ class PerfumeNotesTimelineWidget(QWidget):
             self._selected_note_ids.clear()
             self._update_undo_button()
             self.reload()
+            self._focus_timeline_for_undo()
             self.notesChanged.emit()
+            if self._perfume_id is not None:
+                self._notify_toast(
+                    f"🗑 Usunięto {len(batch)} wpisów z dziennika",
+                    with_undo=True,
+                    undo_pid=int(self._perfume_id),
+                    undo_entry=batch,
+                )
 
     def _select_note_card(self, note_id: int, event) -> None:
         mods = event.modifiers() if event is not None else Qt.KeyboardModifier.NoModifier
@@ -715,8 +907,6 @@ class PerfumeNotesTimelineWidget(QWidget):
         self._btn_undo_del.setVisible(depth > 0)
 
     def _filtered_timeline(self) -> list[tuple[PerfumeNoteEntry, str]]:
-        from src.collection_filter import parse_search_query  # noqa: PLC0415
-
         timeline = compute_note_timelines(self._entries)
         flt = str(self._filter_combo.currentData() or "all")
         if flt == "arena":
@@ -727,9 +917,7 @@ class PerfumeNotesTimelineWidget(QWidget):
             timeline = [(e, el) for e, el in timeline if e.entry_type == flt]
         raw_q = self._search_edit.text().strip() if hasattr(self, "_search_edit") else ""
         if raw_q:
-            from src.collection_filter import normalize_search_text  # noqa: PLC0415
-
-            inc_t, exc_t = parse_search_query(raw_q)
+            from src.collection_filter import matches_parsed_query  # noqa: PLC0415
 
             def _hay_for(ent: PerfumeNoteEntry) -> str:
                 w_snap = self._weather_map.get(int(ent.id)) if ent.id is not None else None
@@ -738,14 +926,12 @@ class PerfumeNotesTimelineWidget(QWidget):
                     if w_snap is not None
                     else ""
                 )
-                return normalize_search_text(f"{ent.content or ''}{w_extra}")
+                return f"{ent.content or ''}{w_extra}"
 
             timeline = [
                 (e, el)
                 for e, el in timeline
-                if (hay := _hay_for(e)) is not None
-                and all(t in hay for t in inc_t)
-                and not any(t in hay for t in exc_t)
+                if matches_parsed_query(_hay_for(e), raw_q)
             ]
         return timeline
 
@@ -795,18 +981,32 @@ class PerfumeNotesTimelineWidget(QWidget):
                 self._input_edit.setPlaceholderText("⚠ Wpisz treść obserwacji (pole nie może być puste)...")
                 self._input_edit.setFocus()
                 return
-        self._input_edit.setPlaceholderText("Dopisz obserwację (np. „Mocna projekcja przez 2h”, „Baza waniliowa”)...")
-        self._db.add_perfume_note(
+        self._input_edit.setPlaceholderText(
+            "Dopisz obserwację (np. „Mocna projekcja przez 2h”, „Baza waniliowa”) — Enter = nowa linia, Ctrl+Enter = zapisz..."
+        )
+        saved = self._db.add_perfume_note(
             self._perfume_id,
             content,
             entry_type=entry_type,
             created_at=self._selected_timestamp(),
             session_id=self._session_id,
         )
+        undo_entry: object | None = None
+        if saved.id is not None:
+            undo_entry = ("add", int(saved.id), None)
+            self._deleted_notes_stack.append(undo_entry)
         self._input_edit.clear()
         self._chk_custom_time.setChecked(False)
+        self._update_undo_button()
         self.reload()
+        self._focus_timeline_for_undo()
         self.notesChanged.emit()
+        self._notify_toast(
+            f"＋ Dodano wpis: {content[:40]}",
+            with_undo=saved.id is not None,
+            undo_pid=int(self._perfume_id),
+            undo_entry=undo_entry,
+        )
 
     def _on_edit_entry(self, entry: PerfumeNoteEntry) -> None:
         if self._db is None or entry.id is None:
@@ -814,11 +1014,26 @@ class PerfumeNotesTimelineWidget(QWidget):
         candidates: list[tuple[int, str]] | None = None
         if not getattr(self, "_blind_mode", False) and hasattr(self._db, "list_perfumes"):
             try:
-                candidates = [(int(p.id), p.display_title) for p in self._db.list_perfumes(None) if p.id is not None]
+                from src.collection_filter import format_perfume_picker_label  # noqa: PLC0415
+
+                candidates = [
+                    (int(p.id), format_perfume_picker_label(p))
+                    for p in self._db.list_perfumes(None)
+                    if p.id is not None
+                ]
             except Exception:  # noqa: BLE001
                 candidates = None
         dlg = EditNoteEntryDialog(entry, perfume_candidates=candidates, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            prev_snapshot = PerfumeNoteEntry(
+                id=int(entry.id),
+                profile_id=entry.profile_id,
+                perfume_id=int(entry.perfume_id),
+                session_id=entry.session_id,
+                entry_type=entry.entry_type,
+                content=entry.content,
+                created_at=entry.created_at,
+            )
             self._db.update_perfume_note(
                 entry.id,
                 dlg.edited_content,
@@ -827,8 +1042,22 @@ class PerfumeNotesTimelineWidget(QWidget):
                 perfume_id=dlg.edited_perfume_id if dlg.perfume_changed else None,
                 clear_session_link=dlg.clear_session_link,
             )
+            undo_entry = ("edit", prev_snapshot)
+            self._deleted_notes_stack.append(undo_entry)
+            self._update_undo_button()
             self.reload()
             self.notesChanged.emit()
+            msg = (
+                "✓ Przepięto wpis na inny zapach (pogoda zachowana)"
+                if dlg.perfume_changed
+                else "✓ Zaktualizowano wpis w dzienniku"
+            )
+            self._notify_toast(
+                msg,
+                with_undo=True,
+                undo_pid=int(self._perfume_id) if self._perfume_id is not None else int(entry.perfume_id),
+                undo_entry=undo_entry,
+            )
 
     def _on_delete_entry(self, note_id: int, preview: str = "") -> None:
         if self._db is None:
@@ -852,20 +1081,107 @@ class PerfumeNotesTimelineWidget(QWidget):
         if reply != QMessageBox.StandardButton.Yes:
             return
         removed = next((e for e in self._entries if e.id == note_id), None)
+        undo_entry: object | None = None
         if removed is not None:
             w_snap = None
             if hasattr(self._db, "get_wear_weather_map"):
                 w_snap = self._db.get_wear_weather_map().get(int(note_id))
-            self._deleted_notes_stack.append((removed, w_snap))
+            undo_entry = (removed, w_snap)
+            self._deleted_notes_stack.append(undo_entry)
         self._db.delete_perfume_note(note_id)
         self._update_undo_button()
         self.reload()
+        self._focus_timeline_for_undo()
         self.notesChanged.emit()
+        if undo_entry is not None and self._perfume_id is not None:
+            self._notify_toast(
+                "🗑 Usunięto wpis z dziennika",
+                with_undo=True,
+                undo_pid=int(self._perfume_id),
+                undo_entry=undo_entry,
+            )
+
+    def _undo_specific_note_action(self, target_pid: int, stack_entry: object) -> None:
+        """Cofa dokładnie wskazaną operację z toasta na właściwym perfumie (nawet po przełączeniu karty)."""
+        if self._db is None:
+            return
+        buckets = getattr(self, "_deleted_notes_by_pid", {})
+        bucket = buckets.get(int(target_pid))
+        if bucket is None:
+            return
+        found_idx = -1
+        for idx in range(len(bucket) - 1, -1, -1):
+            if bucket[idx] is stack_entry:
+                found_idx = idx
+                break
+        if found_idx < 0:
+            return
+        raw_item = bucket.pop(found_idx)
+        self._execute_note_undo_item(raw_item, target_pid=int(target_pid))
 
     def _on_undo_delete_entry(self) -> None:
         if self._db is None or not self._deleted_notes_stack:
             return
         raw_item = self._deleted_notes_stack.pop()
+        self._execute_note_undo_item(raw_item, target_pid=self._perfume_id)
+
+    def _execute_note_undo_item(self, raw_item: object, *, target_pid: int | None) -> None:
+        if self._db is None:
+            return
+        if isinstance(raw_item, tuple) and len(raw_item) == 3 and raw_item[0] == "add":
+            added_id = int(raw_item[1])
+            pct_meta = raw_item[2]
+            self._db.delete_perfume_note(added_id)
+            if target_pid is not None and isinstance(pct_meta, tuple):
+                pct_changed = bool(pct_meta[0]) if len(pct_meta) >= 1 else False
+                prev_pct = pct_meta[1] if len(pct_meta) >= 2 else None
+                prev_acc = pct_meta[2] if len(pct_meta) >= 3 else None
+                if isinstance(prev_acc, dict):
+                    from src.ledger_analytics import restore_bottle_ml_accumulators  # noqa: PLC0415
+
+                    restore_bottle_ml_accumulators(self._db, int(target_pid), prev_acc)
+                if pct_changed:
+                    self._db.update_user_fields(int(target_pid), remaining_pct=prev_pct, update_remaining_pct=True)
+                    self.perfumeUpdated.emit(int(target_pid))
+            elif target_pid is not None and isinstance(pct_meta, int):
+                self._db.update_user_fields(int(target_pid), remaining_pct=pct_meta, update_remaining_pct=True)
+                self.perfumeUpdated.emit(int(target_pid))
+            self._update_undo_button()
+            self.reload()
+            self._focus_timeline_for_undo()
+            self.notesChanged.emit()
+            return
+        if isinstance(raw_item, tuple) and len(raw_item) == 2 and raw_item[0] == "edit":
+            prev_ent = raw_item[1]
+            if isinstance(prev_ent, PerfumeNoteEntry) and prev_ent.id is not None:
+                self._db.update_perfume_note(
+                    int(prev_ent.id),
+                    prev_ent.content,
+                    entry_type=prev_ent.entry_type,
+                    created_at=prev_ent.created_at,
+                    perfume_id=int(prev_ent.perfume_id),
+                    clear_session_link=False,
+                )
+                if prev_ent.session_id is not None and hasattr(self._db, "_conn"):
+                    prof_id = getattr(self._db, "active_profile_id", None)
+                    try:
+                        with self._db._conn:
+                            if prof_id is not None:
+                                self._db._conn.execute(
+                                    "UPDATE perfume_notes SET session_id = ? WHERE id = ? AND profile_id = ?",
+                                    (int(prev_ent.session_id), int(prev_ent.id), int(prof_id)),
+                                )
+                            else:
+                                self._db._conn.execute(
+                                    "UPDATE perfume_notes SET session_id = ? WHERE id = ?",
+                                    (int(prev_ent.session_id), int(prev_ent.id)),
+                                )
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._update_undo_button()
+            self.reload()
+            self.notesChanged.emit()
+            return
         items: list[tuple[PerfumeNoteEntry, object | None]]
         if isinstance(raw_item, list):
             items = list(raw_item)
@@ -1055,6 +1371,7 @@ class PerfumeNotesDialog(QDialog):
         self.setWindowTitle(f"🕒 Dziennik notatek — {title}")
         self.resize(620, 460)
         self.changed = False
+        self.perfume_updated = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -1084,6 +1401,15 @@ class PerfumeNotesDialog(QDialog):
             blind_mode=blind_mode,
         )
         self.timeline.notesChanged.connect(self._mark_changed)
+        self.timeline.perfumeUpdated.connect(self._mark_perfume_updated)
+        from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
+
+        QShortcut(
+            QKeySequence("Ctrl+Z"),
+            self,
+            activated=self.timeline._on_undo_shortcut,
+            context=Qt.ShortcutContext.WidgetWithChildrenShortcut,
+        )
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1101,3 +1427,7 @@ class PerfumeNotesDialog(QDialog):
 
     def _mark_changed(self) -> None:
         self.changed = True
+
+    def _mark_perfume_updated(self, _pid: int) -> None:
+        self.changed = True
+        self.perfume_updated = True

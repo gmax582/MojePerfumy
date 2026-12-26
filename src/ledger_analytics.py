@@ -128,7 +128,8 @@ def compute_ledger_summary(
             basis = 0.0
         else:
             est = estimate_perfume_value_pln(p, include_remaining_pct=False)
-            basis = float(est) if (est is not None and est > 0) else 0.0
+            raw_basis = float(est) if (est is not None and est > 0) else 0.0
+            basis = max(0.0, raw_basis - sell_total_by_pid.get(pid, 0.0)) if raw_basis > 0 else 0.0
         wears = int(wear_counts.get(pid, 0) or 0)
         if basis <= 0 and wears <= 0 and pid not in buy_total_by_pid:
             continue
@@ -197,12 +198,112 @@ def resolve_sprays_per_wear(db: object, profile_id: int | None = None, *, defaul
     return max(1, min(30, int(default)))
 
 
+def sync_sprays_per_wear(db: object, sprays: float, profile_id: int | None = None) -> int:
+    """Zapisuje liczbę psików spójnie w obu kluczach (`ledger_sprays_per_wear` i `sotd_sprays`) dla profilu."""
+    fval = max(1.0, min(30.0, float(sprays)))
+    ival = max(1, min(30, round(fval)))
+    pid_prof = profile_id if profile_id is not None else getattr(db, "active_profile_id", None)
+    setter = getattr(db, "set_setting", None)
+    if callable(setter):
+        l_key = f"ledger_sprays_per_wear_p{int(pid_prof)}" if pid_prof is not None else "ledger_sprays_per_wear"
+        s_key = f"sotd_sprays_p{int(pid_prof)}" if pid_prof is not None else "sotd_sprays"
+        setter(l_key, f"{fval:.1f}")
+        setter(s_key, str(ival))
+    return ival
+
+
+def _worn_acc_key(db: object, profile_id: int | None = None) -> str:
+    pid_prof = profile_id if profile_id is not None else getattr(db, "active_profile_id", None)
+    return f"worn_ml_acc_p{int(pid_prof)}" if pid_prof is not None else "worn_ml_acc"
+
+
+def _decant_acc_key(db: object, perfume_id: int, profile_id: int | None = None) -> str:
+    pid_prof = profile_id if profile_id is not None else getattr(db, "active_profile_id", None)
+    return f"decant_ml_acc_p{int(pid_prof)}_{int(perfume_id)}" if pid_prof is not None else f"decant_ml_acc_{int(perfume_id)}"
+
+
+def _load_worn_acc_map(db: object, acc_key: str) -> dict[str, float]:
+    import json  # noqa: PLC0415
+
+    getter = getattr(db, "get_setting", None)
+    if not callable(getter):
+        return {}
+    try:
+        raw_acc = str(getter(acc_key, "") or "")
+        if raw_acc:
+            parsed = json.loads(raw_acc)
+            if isinstance(parsed, dict):
+                return {str(k): float(v) for k, v in parsed.items() if isinstance(v, (int, float))}
+    except (ValueError, TypeError):
+        pass
+    return {}
+
+
+def snapshot_bottle_ml_accumulators(db: object, perfume_id: int, profile_id: int | None = None) -> dict[str, object]:
+    """Zapisuje bieżący stan obu akumulatorów ml (`worn_ml_acc` i `decant_ml_acc`) dla danego flakonu."""
+    getter = getattr(db, "get_setting", None)
+    if not callable(getter):
+        return {"worn": None, "decant": ""}
+    acc_key = _worn_acc_key(db, profile_id)
+    acc_map = _load_worn_acc_map(db, acc_key)
+    dec_key = _decant_acc_key(db, perfume_id, profile_id)
+    return {
+        "worn": acc_map.get(str(int(perfume_id))),
+        "decant": str(getter(dec_key, "") or ""),
+    }
+
+
+def restore_bottle_ml_accumulators(
+    db: object,
+    perfume_id: int,
+    snapshot: dict[str, object] | None,
+    profile_id: int | None = None,
+) -> None:
+    """Przywraca poprzedni stan akumulatorów ml flakonu po operacji Cofnij."""
+    import json  # noqa: PLC0415
+
+    setter = getattr(db, "set_setting", None)
+    if not callable(setter) or not isinstance(snapshot, dict):
+        return
+    acc_key = _worn_acc_key(db, profile_id)
+    acc_map = _load_worn_acc_map(db, acc_key)
+    k = str(int(perfume_id))
+    worn_val = snapshot.get("worn")
+    if isinstance(worn_val, (int, float)) and float(worn_val) > 0:
+        acc_map[k] = round(float(worn_val), 3)
+    else:
+        acc_map.pop(k, None)
+    setter(acc_key, json.dumps(acc_map) if acc_map else "")
+    dec_key = _decant_acc_key(db, perfume_id, profile_id)
+    setter(dec_key, str(snapshot.get("decant") or ""))
+
+
+def clear_bottle_ml_accumulators(db: object, perfume_id: int, profile_id: int | None = None) -> dict[str, object]:
+    """Czyści oba akumulatory ml flakonu (po ręcznej zmianie `remaining_pct`) i zwraca migawkę do Undo."""
+    import json  # noqa: PLC0415
+
+    snap = snapshot_bottle_ml_accumulators(db, perfume_id, profile_id)
+    setter = getattr(db, "set_setting", None)
+    if callable(setter):
+        acc_key = _worn_acc_key(db, profile_id)
+        acc_map = _load_worn_acc_map(db, acc_key)
+        k = str(int(perfume_id))
+        if k in acc_map:
+            acc_map.pop(k, None)
+            setter(acc_key, json.dumps(acc_map) if acc_map else "")
+        dec_key = _decant_acc_key(db, perfume_id, profile_id)
+        if snap.get("decant"):
+            setter(dec_key, "")
+    return snap
+
+
 def apply_spray_deduction(db: object, perfume_id: int, sprays: int) -> tuple[bool, str]:
     """Odlicza zużyte ml z akumulacją ułamków w ``app_settings``, aby 0.4 ml na 100 ml nie utknęło na 100%."""
     import json  # noqa: PLC0415
+    import math  # noqa: PLC0415
 
     p_cur = db.get_perfume(int(perfume_id))  # type: ignore[attr-defined]
-    if p_cur is None:
+    if p_cur is None or p_cur.list_type != "owned":
         return False, ""
     ml_state = parse_bottle_ml_state(p_cur.volume, p_cur.remaining_pct)
     if ml_state is None or ml_state[1] <= 0:
@@ -210,24 +311,18 @@ def apply_spray_deduction(db: object, perfume_id: int, sprays: int) -> tuple[boo
     cur_ml, cap_ml = ml_state
     used_ml = max(1, min(30, int(sprays))) / 10.0
 
-    pid_prof = getattr(db, "active_profile_id", None)
-    acc_key = f"worn_ml_acc_p{int(pid_prof)}" if pid_prof is not None else "worn_ml_acc"
-    acc_map: dict[str, float] = {}
-    try:
-        raw_acc = db.get_setting(acc_key, "")  # type: ignore[attr-defined]
-        if raw_acc:
-            parsed = json.loads(raw_acc)
-            if isinstance(parsed, dict):
-                acc_map = {str(k): float(v) for k, v in parsed.items() if isinstance(v, (int, float))}
-    except (ValueError, TypeError):
-        acc_map = {}
+    acc_key = _worn_acc_key(db)
+    acc_map = _load_worn_acc_map(db, acc_key)
 
     k = str(int(perfume_id))
     prev_acc = max(0.0, acc_map.get(k, 0.0))
     total_acc = prev_acc + used_ml
     one_pct_ml = cap_ml / 100.0
-    prev_pct_int = 100 if p_cur.remaining_pct is None else int(p_cur.remaining_pct)
-    import math  # noqa: PLC0415
+    prev_pct_int = (
+        max(0, min(100, math.floor((cur_ml / cap_ml) * 100.0 + 0.5 + 1e-9)))
+        if p_cur.remaining_pct is None
+        else int(p_cur.remaining_pct)
+    )
 
     target_ml = max(0.0, cur_ml - total_acc)
     new_pct = max(0, min(100, math.floor((target_ml / cap_ml) * 100.0 + 0.5 + 1e-9)))
@@ -236,10 +331,7 @@ def apply_spray_deduction(db: object, perfume_id: int, sprays: int) -> tuple[boo
         acc_map.pop(k, None)
         p_cur.remaining_pct = new_pct
         db.update_perfume(p_cur)  # type: ignore[attr-defined]
-        if acc_map:
-            db.set_setting(acc_key, json.dumps(acc_map))  # type: ignore[attr-defined]
-        else:
-            db.set_setting(acc_key, "")  # type: ignore[attr-defined]
+        db.set_setting(acc_key, json.dumps(acc_map) if acc_map else "")  # type: ignore[attr-defined]
         return True, f"−{used_ml:.1f} ml → {new_pct}%"
 
     acc_map[k] = round(total_acc, 3)

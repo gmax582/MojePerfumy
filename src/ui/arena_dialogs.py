@@ -126,9 +126,9 @@ class _PickPerfumeDialog(QDialog):
         self._search.setFocus()
 
     def _refill(self) -> None:
-        from src.collection_filter import normalize_search_text  # noqa: PLC0415
+        from src.collection_filter import matches_parsed_query  # noqa: PLC0415
 
-        q = normalize_search_text(self._search.text())
+        raw_q = self._search.text().strip()
         only_untested = self._chk_untested.isChecked()
         sort_mode = str(self._sort_combo.currentData() or "default")
         include_extra = bool(self._chk_other_lists is not None and self._chk_other_lists.isChecked())
@@ -142,20 +142,18 @@ class _PickPerfumeDialog(QDialog):
         for p in self._candidates:
             if p.id is None:
                 continue
-            hay = normalize_search_text(
-                " ".join(
-                    [
-                        p.display_title,
-                        p.brand or "",
-                        p.item_kind or "",
-                        p.tier or "",
-                        " ".join(a.name for a in p.accords),
-                        " ".join(p.notes.all_notes()),
-                        " ".join(p.user_tags),
-                    ]
-                )
+            hay = " ".join(
+                [
+                    p.display_title,
+                    p.brand or "",
+                    p.item_kind or "",
+                    p.tier or "",
+                    " ".join(a.name for a in p.accords),
+                    " ".join(p.notes.all_notes()),
+                    " ".join(p.user_tags),
+                ]
             )
-            if q and q not in hay:
+            if raw_q and not matches_parsed_query(hay, raw_q):
                 continue
             st = self._stats_by_id.get(int(p.id))
             tests_cnt = st.sessions_count if st else 0
@@ -271,16 +269,36 @@ class _SessionPlanDialog(QDialog):
         btn_none = QPushButton("Żadne")
         btn_none.setAutoDefault(False)
         btn_none.clicked.connect(lambda: self._set_all_rounds_checked(False))
+        btn_up = QPushButton("↑")
+        btn_up.setToolTip("Przesuń zaznaczoną rundę wyżej")
+        btn_up.setAutoDefault(False)
+        btn_up.clicked.connect(lambda: self._move_selected_round(-1))
+        btn_dn = QPushButton("↓")
+        btn_dn.setToolTip("Przesuń zaznaczoną rundę niżej")
+        btn_dn.setAutoDefault(False)
+        btn_dn.clicked.connect(lambda: self._move_selected_round(1))
+        btn_del_r = QPushButton("✕ Usuń rundę")
+        btn_del_r.setToolTip("Usuwa zaznaczoną rundę z planu")
+        btn_del_r.setAutoDefault(False)
+        btn_del_r.clicked.connect(self._remove_selected_round)
         self._btn_copy = QPushButton("📋 Kopiuj plan")
         self._btn_copy.setAutoDefault(False)
         self._btn_copy.clicked.connect(self._copy_plan)
         self._btn_load_first = QPushButton("▶ Wczytaj Rundę #1")
         self._btn_load_first.setAutoDefault(False)
         self._btn_load_first.clicked.connect(self._on_load_first)
+        self._btn_load_and_save = QPushButton("▶ Start #1 + zapisz resztę")
+        self._btn_load_and_save.setToolTip("Wczytuje pierwszą zaznaczoną rundę do stołu i zapisuje pozostałe jako testy w toku")
+        self._btn_load_and_save.setAutoDefault(False)
+        self._btn_load_and_save.clicked.connect(self._on_load_first_and_save_rest)
         btns.addWidget(btn_all)
         btns.addWidget(btn_none)
+        btns.addWidget(btn_up)
+        btns.addWidget(btn_dn)
+        btns.addWidget(btn_del_r)
         btns.addWidget(self._btn_copy)
         btns.addWidget(self._btn_load_first)
+        btns.addWidget(self._btn_load_and_save)
         btns.addStretch()
         btn_close = QPushButton("Zamknij")
         btn_close.setAutoDefault(False)
@@ -334,18 +352,44 @@ class _SessionPlanDialog(QDialog):
         self._tbl.blockSignals(False)
         self._sync_save_btn_label()
 
-    def _selected_plan_rounds(self) -> list[list[RankingSessionItem]]:
-        out: list[list[RankingSessionItem]] = []
-        for row, items in enumerate(self._plan):
+    def _move_selected_round(self, delta: int) -> None:
+        row = self._tbl.currentRow()
+        target = row + int(delta)
+        if not (0 <= row < len(self._plan)) or not (0 <= target < len(self._plan)):
+            return
+        self._plan[row], self._plan[target] = self._plan[target], self._plan[row]
+        self._populate_plan()
+        self._tbl.setCurrentCell(target, 1)
+
+    def _remove_selected_round(self) -> None:
+        row = self._tbl.currentRow()
+        if not (0 <= row < len(self._plan)) or len(self._plan) <= 1:
+            return
+        self._plan.pop(row)
+        self._populate_plan()
+        self._tbl.setCurrentCell(min(row, len(self._plan) - 1), 1)
+
+    def _selected_plan_indices(self) -> list[int]:
+        out: list[int] = []
+        for row in range(len(self._plan)):
             it = self._tbl.item(row, 0)
             if it is None or it.checkState() == Qt.CheckState.Checked:
-                out.append(items)
+                out.append(row)
         return out
 
+    def _selected_plan_rounds(self) -> list[list[RankingSessionItem]]:
+        return [self._plan[row] for row in self._selected_plan_indices()]
+
     def _sync_save_btn_label(self) -> None:
-        cnt = len(self._selected_plan_rounds())
+        idxs = self._selected_plan_indices()
+        cnt = len(idxs)
         self._btn_save.setEnabled(cnt > 0)
         self._btn_save.setText(f"⏳ Zapisz zaznaczone jako testy w toku ({cnt})")
+        self._btn_copy.setEnabled(cnt > 0)
+        self._btn_load_first.setEnabled(cnt > 0)
+        self._btn_load_first.setText(f"▶ Wczytaj Rundę #{idxs[0] + 1}" if cnt > 0 else "▶ Wczytaj Rundę")
+        if hasattr(self, "_btn_load_and_save"):
+            self._btn_load_and_save.setEnabled(cnt >= 2)
 
     def _regenerate_plan(self) -> None:
         if self._generate_cb is None:
@@ -356,8 +400,10 @@ class _SessionPlanDialog(QDialog):
             self._populate_plan()
 
     def _copy_plan(self) -> None:
+        chosen = self._selected_plan_rounds()
+        if not chosen:
+            return
         lines = []
-        chosen = self._selected_plan_rounds() or self._plan
         for idx, items in enumerate(chosen, start=1):
             parts = []
             for it in items:
@@ -371,6 +417,8 @@ class _SessionPlanDialog(QDialog):
             self._copy_reset_timer.start()
 
     def _on_double_click_round(self, item: QTableWidgetItem) -> None:
+        if item.column() == 0:
+            return
         row = item.row()
         if 0 <= row < len(self._plan):
             self.selected_rounds = [self._plan[row]]
@@ -379,7 +427,7 @@ class _SessionPlanDialog(QDialog):
             self.accept()
 
     def _on_load_first(self) -> None:
-        chosen = self._selected_plan_rounds() or self._plan
+        chosen = self._selected_plan_rounds()
         if not chosen:
             return
         self.selected_rounds = [chosen[0]]
@@ -387,11 +435,21 @@ class _SessionPlanDialog(QDialog):
         self.save_as_active = False
         self.accept()
 
+    def _on_load_first_and_save_rest(self) -> None:
+        chosen = self._selected_plan_rounds()
+        if not chosen:
+            return
+        self.selected_rounds = chosen
+        self.load_first_round = True
+        self.save_as_active = True
+        self.accept()
+
     def _on_save_all(self) -> None:
         chosen = self._selected_plan_rounds()
         if not chosen:
             return
         self.selected_rounds = chosen
+        self.load_first_round = False
         self.save_as_active = True
         self.accept()
 

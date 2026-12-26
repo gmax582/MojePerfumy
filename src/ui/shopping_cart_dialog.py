@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
@@ -51,6 +51,8 @@ class ShoppingCartDialog(QDialog):
         owned_perfumes: Sequence[Perfume] = (),
         all_shop_perfumes: Sequence[Perfume] = (),
         shops: Sequence[Shop] = (),
+        on_jump_perfume: Callable[[int], None] | None = None,
+        on_send_to_arena: Callable[[list[int]], None] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -62,6 +64,8 @@ class ShoppingCartDialog(QDialog):
         self._all_shop = list(all_shop_perfumes)
         self._avg_longevity_hours = dict(avg_longevity_hours or {})
         self._shops_by_id = {int(s.id): s for s in shops if s.id is not None}
+        self._on_jump_perfume = on_jump_perfume
+        self._on_send_to_arena = on_send_to_arena
         self._palette = palette
         self._selected_ids: set[int] = set(initial_selected_ids or ())
         self._qty_map: dict[int, int] = {
@@ -74,7 +78,8 @@ class ShoppingCartDialog(QDialog):
             for k, v in (initial_price_overrides or {}).items()
             if isinstance(k, (int, str)) and str(k).lstrip("-").isdigit() and float(v) > 0
         }
-        self._prev_selection_snapshot: set[int] | None = None
+        self._prev_selection_snapshot: dict[str, object] | None = None
+        self._selection_undo_stack: list[dict[str, object]] = []
         self._initial_allow_ph_fallback = bool(initial_allow_ph_fallback)
         self._initial_budget = max(0.0, float(initial_budget_pln))
         self._initial_priority = initial_priority
@@ -157,6 +162,10 @@ class ShoppingCartDialog(QDialog):
         btn_clear.setToolTip("Odznacza wszystkie pozycje w koszyku (także ukryte filtrem)")
         btn_clear.clicked.connect(self._on_clear_selection)
         cl.addWidget(btn_clear)
+        self._btn_select_visible = QPushButton("☑ Zaznacz widoczne")
+        self._btn_select_visible.setToolTip("Zaznacza wszystkie obecnie widoczne wiersze (bez usuwania ukrytych zaznaczeń)")
+        self._btn_select_visible.clicked.connect(self._on_select_visible)
+        cl.addWidget(self._btn_select_visible)
         self._btn_clear_visible = QPushButton("Odznacz widoczne")
         self._btn_clear_visible.setToolTip("Odznacza tylko obecnie widoczne wiersze, zostawiając ukryte zaznaczenia")
         self._btn_clear_visible.clicked.connect(self._on_clear_visible_selection)
@@ -213,6 +222,7 @@ class ShoppingCartDialog(QDialog):
         self._table.itemChanged.connect(self._on_item_changed)
         self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._table.customContextMenuRequested.connect(self._show_row_context_menu)
+        self._table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         root.addWidget(self._table, 1)
         self._empty_lbl = set_plain_text_format(QLabel(""))
         self._empty_lbl.setProperty("muted", True)
@@ -255,9 +265,19 @@ class ShoppingCartDialog(QDialog):
             self._ledger_status_combo.setCurrentIndex(ls_idx)
         self._ledger_status_combo.setEnabled(self._initial_book_ledger)
         self._chk_book_ledger.toggled.connect(self._ledger_status_combo.setEnabled)
+        self._chk_defer_owned = QCheckBox("Przenieś do Kolekcji dopiero przy odbiorze paczki")
+        self._chk_defer_owned.setToolTip(
+            "Gdy status to „🚚 W drodze”, pozycje z Listy Życzeń zostają na niej do momentu kliknięcia „📬 Odbierz paczkę” w Księdze."
+        )
+        self._was_defer_ordered = self._initial_ledger_status == "ordered"
+        self._chk_defer_owned.setChecked(self._was_defer_ordered)
+        self._sync_defer_owned_state()
+        self._chk_book_ledger.toggled.connect(lambda _c: self._sync_defer_owned_state())
+        self._ledger_status_combo.currentIndexChanged.connect(lambda _i: self._sync_defer_owned_state())
         ledger_row.addWidget(self._chk_book_ledger)
         ledger_row.addWidget(QLabel("Status:"))
         ledger_row.addWidget(self._ledger_status_combo)
+        ledger_row.addWidget(self._chk_defer_owned)
         ledger_row.addStretch()
         root.addLayout(ledger_row)
 
@@ -269,6 +289,11 @@ class ShoppingCartDialog(QDialog):
         self._btn_optimize_cart.setToolTip("Otwiera Optymalizator Multi-Shop dla aktualnie zaznaczonych pozycji w koszyku")
         self._btn_optimize_cart.clicked.connect(self._on_optimize_cart)
 
+        self._btn_swap_cheaper = QPushButton("🔄 Podmień na tańsze sklepy (0)")
+        self._btn_swap_cheaper.setToolTip("Podmienia zaznaczone pozycje na tańsze odpowiedniki z innych zapisanych sklepów (cofalne)")
+        self._btn_swap_cheaper.setEnabled(False)
+        self._btn_swap_cheaper.clicked.connect(self._on_swap_all_cheaper)
+
         self._btn_buy = QPushButton("✓ Przenieś kupione do Kolekcji")
         self._btn_buy.setProperty("variant", "primary")
         self._btn_buy.clicked.connect(lambda: self._on_mark_purchased(confirm=True))
@@ -278,6 +303,7 @@ class ShoppingCartDialog(QDialog):
 
         btn_row.addWidget(self._btn_copy)
         btn_row.addWidget(self._btn_optimize_cart)
+        btn_row.addWidget(self._btn_swap_cheaper)
         btn_row.addWidget(self._btn_buy)
         btn_row.addStretch()
         btn_row.addWidget(btn_close)
@@ -455,6 +481,25 @@ class ShoppingCartDialog(QDialog):
     def should_book_ledger(self) -> bool:
         return bool(self._chk_book_ledger.isChecked())
 
+    def _sync_defer_owned_state(self) -> None:
+        if not hasattr(self, "_chk_defer_owned"):
+            return
+        is_ordered = self.should_book_ledger() and self.ledger_status() == "ordered"
+        was_ordered = getattr(self, "_was_defer_ordered", False)
+        if is_ordered and not was_ordered:
+            self._chk_defer_owned.setChecked(True)
+        self._was_defer_ordered = is_ordered
+        self._chk_defer_owned.setVisible(is_ordered)
+        self._chk_defer_owned.setEnabled(is_ordered)
+
+    def should_defer_to_collection(self) -> bool:
+        return (
+            hasattr(self, "_chk_defer_owned")
+            and self.should_book_ledger()
+            and self.ledger_status() == "ordered"
+            and self._chk_defer_owned.isChecked()
+        )
+
     def ledger_status(self) -> str:
         val = str(self._ledger_status_combo.currentData() or "completed")
         return val if val in ("completed", "ordered") else "completed"
@@ -500,12 +545,24 @@ class ShoppingCartDialog(QDialog):
         if pid in self._price_overrides:
             ovr = self._price_overrides[pid]
             p100 = round((ovr / ln.volume_ml) * 100.0, 2) if (ln.volume_ml and ln.volume_ml > 0) else None
+            cheaper_hint = ln.cheaper_shop_hint
+            if cheaper_hint and p100 is not None:
+                cheaper_p = self._find_cheaper_shop_offer(ln.perfume)
+                ch_p100 = None
+                if cheaper_p is not None:
+                    from src.shopping_cart import _resolve_offer_pricing  # noqa: PLC0415
+
+                    _cp, _cv, ch_p100 = _resolve_offer_pricing(cheaper_p, allow_ph_fallback=False)
+                if ch_p100 is None or ch_p100 >= p100 * 0.99:
+                    cheaper_hint = ""
+            elif cheaper_hint:
+                cheaper_hint = ""
             return CartLine(
                 perfume=ln.perfume,
                 price_pln=ovr,
                 volume_ml=ln.volume_ml,
                 per_100ml=p100,
-                cheaper_shop_hint=ln.cheaper_shop_hint,
+                cheaper_shop_hint=cheaper_hint,
                 similar_owned_hint=ln.similar_owned_hint,
                 price_source="override",
                 qty=qty,
@@ -530,12 +587,15 @@ class ShoppingCartDialog(QDialog):
         if not isinstance(pid, int):
             return
         if item.column() == 0:
+            self._capture_selection_snapshot()
             if item.checkState() == Qt.CheckState.Checked:
                 self._selected_ids.add(pid)
             else:
                 self._selected_ids.discard(pid)
+            self._flag_shipping_stale()
             self._recompute_summary()
         elif item.column() == 9:
+            self._capture_selection_snapshot()
             raw = item.text().strip()
             try:
                 qty = max(1, min(20, int(raw)))
@@ -547,9 +607,12 @@ class ShoppingCartDialog(QDialog):
                 item.setText(str(qty))
             finally:
                 self._updating_table = False
+            self._flag_shipping_stale()
             self._recompute_summary()
         elif item.column() == 5:
             from src.models import parse_price_pln  # noqa: PLC0415
+
+            self._capture_selection_snapshot()
 
             perf = self._visible_candidates[row] if 0 <= row < len(self._visible_candidates) else None
             raw_txt = item.text().strip()
@@ -559,6 +622,11 @@ class ShoppingCartDialog(QDialog):
                 pr = parse_price_pln(raw_txt)
                 if pr is not None and pr > 0:
                     self._price_overrides[pid] = round(float(pr), 2)
+                elif hasattr(self, "_ship_breakdown_lbl"):
+                    self._ship_breakdown_lbl.setText(
+                        f"⚠ Nieprawidłowa cena „{raw_txt}” — przywrócono poprzednią wartość (wpisz np. 199,90)."
+                    )
+                    self._ship_breakdown_lbl.show()
             if perf is not None:
                 eff = self._effective_line(perf, pid)
                 self._updating_table = True
@@ -573,7 +641,15 @@ class ShoppingCartDialog(QDialog):
                         al_it.setText(" · ".join(alerts) if alerts else "—")
                 finally:
                     self._updating_table = False
+            self._flag_shipping_stale()
             self._recompute_summary()
+
+    def _flag_shipping_stale(self) -> None:
+        if hasattr(self, "_extra_cost_spin") and self._extra_cost_spin.value() > 0 and hasattr(self, "_ship_breakdown_lbl"):
+            self._ship_breakdown_lbl.setText(
+                "ℹ Zawartość koszyka uległa zmianie — kliknij „🚚 Wylicz wysyłkę”, aby zaktualizować koszt dostawy."
+            )
+            self._ship_breakdown_lbl.show()
 
     def _selected_perfumes(self) -> list[Perfume]:
         out: list[Perfume] = []
@@ -657,6 +733,13 @@ class ShoppingCartDialog(QDialog):
         self._btn_buy.setEnabled(bool(summary.lines))
         if hasattr(self, "_btn_calc_ship"):
             self._btn_calc_ship.setEnabled(bool(summary.lines))
+        if hasattr(self, "_btn_swap_cheaper"):
+            swap_cnt = 0
+            for idx_s, p_s in enumerate(self._candidates):
+                if self._key_for(p_s, idx_s) in self._selected_ids and self._find_cheaper_shop_offer(p_s) is not None:
+                    swap_cnt += 1
+            self._btn_swap_cheaper.setText(f"🔄 Podmień na tańsze sklepy ({swap_cnt})")
+            self._btn_swap_cheaper.setEnabled(swap_cnt > 0)
 
     def done(self, result: int) -> None:
         if hasattr(self, "_search_timer"):
@@ -701,7 +784,19 @@ class ShoppingCartDialog(QDialog):
                 self._ship_breakdown_lbl.hide()
 
     def _capture_selection_snapshot(self) -> None:
-        self._prev_selection_snapshot = set(self._selected_ids)
+        snap = {
+            "selected_ids": set(self._selected_ids),
+            "qty_map": dict(self._qty_map),
+            "price_overrides": dict(self._price_overrides),
+            "extra_cost_pln": float(self._extra_cost_spin.value()) if hasattr(self, "_extra_cost_spin") else 0.0,
+            "candidates": list(self._candidates),
+        }
+        if not hasattr(self, "_selection_undo_stack"):
+            self._selection_undo_stack = []
+        self._selection_undo_stack.append(snap)
+        if len(self._selection_undo_stack) > 20:
+            del self._selection_undo_stack[:-20]
+        self._prev_selection_snapshot = snap
         if hasattr(self, "_btn_undo_sel"):
             self._btn_undo_sel.show()
 
@@ -711,22 +806,52 @@ class ShoppingCartDialog(QDialog):
         self._on_undo_selection()
 
     def _on_undo_selection(self) -> None:
-        if self._prev_selection_snapshot is None:
+        stack = getattr(self, "_selection_undo_stack", None)
+        snap = stack.pop() if stack else self._prev_selection_snapshot
+        if snap is None:
             return
-        self._selected_ids = set(self._prev_selection_snapshot)
-        self._prev_selection_snapshot = None
+        self._prev_selection_snapshot = stack[-1] if stack else None
         if hasattr(self, "_btn_undo_sel"):
-            self._btn_undo_sel.hide()
+            self._btn_undo_sel.setVisible(bool(stack))
+        if isinstance(snap, dict):
+            self._selected_ids = set(snap.get("selected_ids") or ())  # type: ignore[arg-type]
+            self._qty_map = dict(snap.get("qty_map") or {})  # type: ignore[arg-type]
+            self._price_overrides = dict(snap.get("price_overrides") or {})  # type: ignore[arg-type]
+            if hasattr(self, "_extra_cost_spin") and "extra_cost_pln" in snap:
+                self._extra_cost_spin.blockSignals(True)
+                self._extra_cost_spin.setValue(float(snap.get("extra_cost_pln") or 0.0))  # type: ignore[arg-type]
+                self._extra_cost_spin.blockSignals(False)
+            prev_cands = snap.get("candidates")
+            if isinstance(prev_cands, list) and len(prev_cands) != len(self._candidates):
+                self._candidates = list(prev_cands)
+                self._rebuild_cart_lines(allow_ph_fallback=self.current_allow_ph_fallback())
+        else:
+            self._selected_ids = set(snap)
+        prev_scroll = self._table.verticalScrollBar().value()
+        cur_row = self._table.currentRow()
+        self._populate_table()
+        if 0 <= cur_row < self._table.rowCount():
+            self._table.setCurrentCell(cur_row, 0)
+        sb = self._table.verticalScrollBar()
+        if prev_scroll > 0 and sb.maximum() > 0:
+            sb.setValue(min(prev_scroll, sb.maximum()))
+
+    def _on_select_visible(self) -> None:
+        visible_keys = {self._key_for(p, row) for row, p in enumerate(self._visible_candidates)}
+        if not visible_keys or visible_keys.issubset(self._selected_ids):
+            return
+        self._capture_selection_snapshot()
+        self._selected_ids.update(visible_keys)
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
         try:
-            for row, p in enumerate(self._visible_candidates):
-                pid = self._key_for(p, row)
+            for row in range(self._table.rowCount()):
                 if cell := self._table.item(row, 0):
-                    cell.setCheckState(Qt.CheckState.Checked if pid in self._selected_ids else Qt.CheckState.Unchecked)
+                    cell.setCheckState(Qt.CheckState.Checked)
         finally:
             self._updating_table = False
             self._table.setUpdatesEnabled(True)
+        self._flag_shipping_stale()
         self._recompute_summary()
 
     def _on_auto_fill(self) -> None:
@@ -758,7 +883,19 @@ class ShoppingCartDialog(QDialog):
             allow_ph_fallback=allow_ph,
             exclude_identities=hidden_identities or None,
         )
-        chosen_set = {id(p) for p in chosen}
+        # Uwzględnij bieżące ilości (qty) i ręczne nadpisania cen, aby nie przekroczyć budżetu
+        chosen_set: set[int] = set()
+        spent_now = 0.0
+        obj_to_key = {id(p): self._key_for(p, row) for row, p in enumerate(self._visible_candidates)}
+        for p in chosen:
+            pk = obj_to_key.get(id(p))
+            if pk is None:
+                continue
+            eff_ln = self._effective_line(p, pk)
+            line_cost = float(eff_ln.price_pln or 0.0) * self._qty_map.get(pk, 1)
+            if line_cost <= 0 or spent_now + line_cost <= remaining_budget + 1e-6:
+                chosen_set.add(id(p))
+                spent_now += line_cost
         self._selected_ids.difference_update(visible_keys)
         self._updating_table = True
         self._table.setUpdatesEnabled(False)
@@ -821,6 +958,8 @@ class ShoppingCartDialog(QDialog):
             list(self._shops_by_id.values()),
             shop_offers,
             on_send_to_cart=lambda ids: pending_ids.append(set(ids)),
+            initial_qty_map=dict(self._qty_map),
+            initial_price_overrides=dict(self._price_overrides),
             parent=self,
         )
         dlg.exec()
@@ -829,6 +968,8 @@ class ShoppingCartDialog(QDialog):
                 pending_ids[0],
                 replace=bool(getattr(dlg, "replace_cart", True)),
                 shipping_pln=float(getattr(dlg, "selected_plan_shipping_pln", 0.0)),
+                mapped_qty=dict(getattr(dlg, "mapped_qty_by_offer_id", {})),
+                mapped_price_overrides=dict(getattr(dlg, "mapped_price_overrides_by_offer_id", {})),
             )
 
     def _apply_optimizer_selection(
@@ -837,9 +978,12 @@ class ShoppingCartDialog(QDialog):
         *,
         replace: bool = True,
         shipping_pln: float | None = None,
+        mapped_qty: dict[int, int] | None = None,
+        mapped_price_overrides: dict[int, float] | None = None,
     ) -> None:
         if not ids:
             return
+        self._capture_selection_snapshot()
         existing_ids = {int(c.id) for c in self._candidates if c.id is not None}
         missing_offers = [p for p in self._all_shop if p.id is not None and int(p.id) in ids and int(p.id) not in existing_ids]
         if missing_offers:
@@ -849,6 +993,14 @@ class ShoppingCartDialog(QDialog):
             self._selected_ids = set(ids)
         else:
             self._selected_ids = set(self._selected_ids) | set(ids)
+        if mapped_qty:
+            for oid, qv in mapped_qty.items():
+                if oid in ids and int(qv) > 1:
+                    self._qty_map[int(oid)] = int(qv)
+        if mapped_price_overrides:
+            for oid, pv in mapped_price_overrides.items():
+                if oid in ids:
+                    self._price_overrides[int(oid)] = float(pv)
         if shipping_pln is not None and hasattr(self, "_extra_cost_spin"):
             self._extra_cost_spin.setValue(max(0.0, float(shipping_pln)))
         if missing_offers:
@@ -875,21 +1027,29 @@ class ShoppingCartDialog(QDialog):
         self._recompute_summary()
 
     def _find_cheaper_shop_offer(self, perfume: Perfume) -> Perfume | None:
+        from src.deduplicator import PerfumeMatchIndex, candidate_names_for_perfume  # noqa: PLC0415
         from src.shopping_cart import _is_decant_item, _resolve_offer_pricing_with_source  # noqa: PLC0415
-        from src.text_utils import normalize_key  # noqa: PLC0415
 
         allow_ph = self.current_allow_ph_fallback()
         _p, _v, cur_p100, _src = _resolve_offer_pricing_with_source(perfume, allow_ph_fallback=allow_ph)
-        target_key = normalize_key(perfume.display_title)
         target_is_decant = _is_decant_item(perfume)
-        if not target_key:
-            return None
+        target_idx = PerfumeMatchIndex([perfume])
+        target_frag_url = (perfume.fragrantica_url or perfume.fragrantica_en_url or "").strip().rstrip("/").casefold()
         pool = list(self._all_shop) if getattr(self, "_all_shop", None) else [c for c in self._candidates if c.list_type == "shop"]
         best: tuple[float, Perfume] | None = None
         for cand in pool:
             if cand is perfume or cand.list_type != "shop":
                 continue
-            if normalize_key(cand.display_title) != target_key:
+            if perfume.id is not None and cand.id is not None and int(cand.id) == int(perfume.id):
+                continue
+            cand_frag_url = (cand.fragrantica_url or cand.fragrantica_en_url or "").strip().rstrip("/").casefold()
+            matched = bool(target_frag_url and cand_frag_url and target_frag_url == cand_frag_url)
+            if not matched:
+                for cand_nm in (*candidate_names_for_perfume(cand), cand.display_title):
+                    if cand_nm and target_idx.find_match(cand_nm, mode="smart") is not None:
+                        matched = True
+                        break
+            if not matched:
                 continue
             if _is_decant_item(cand) != target_is_decant:
                 continue
@@ -899,6 +1059,86 @@ class ShoppingCartDialog(QDialog):
             if (cur_p100 is None or cp100 < cur_p100 - 0.5) and (best is None or cp100 < best[0]):
                 best = (cp100, cand)
         return best[1] if best is not None else None
+
+    def _on_swap_all_cheaper(self) -> None:
+        swaps: list[tuple[int, Perfume]] = []
+        for idx, p in enumerate(self._candidates):
+            key = self._key_for(p, idx)
+            if key not in self._selected_ids:
+                continue
+            cheaper = self._find_cheaper_shop_offer(p)
+            if cheaper is not None and cheaper.id is not None:
+                swaps.append((key, cheaper))
+        if not swaps:
+            return
+        self._capture_selection_snapshot()
+        added_any = False
+        for old_key, cheaper in swaps:
+            new_key = int(cheaper.id)  # type: ignore[arg-type]
+            if new_key == old_key:
+                continue
+            old_qty = self._qty_map.pop(old_key, 1)
+            self._price_overrides.pop(old_key, None)
+            already_sel = new_key in self._selected_ids
+            self._selected_ids.discard(old_key)
+            self._selected_ids.add(new_key)
+            if already_sel:
+                prev_new_qty = self._qty_map.get(new_key, 1)
+                self._qty_map[new_key] = prev_new_qty + old_qty
+            elif old_qty > 1:
+                self._qty_map[new_key] = old_qty
+            if all(c.id != cheaper.id for c in self._candidates):
+                self._candidates.append(cheaper)
+                added_any = True
+        if added_any:
+            self._rebuild_cart_lines(allow_ph_fallback=self.current_allow_ph_fallback())
+        self._flag_shipping_stale()
+        self._populate_table()
+        self._recompute_summary()
+
+    def _on_cell_double_clicked(self, row: int, col: int) -> None:
+        if col != 8 or not (0 <= row < len(self._visible_candidates)):
+            return
+        perf = self._visible_candidates[row]
+        cheaper = self._find_cheaper_shop_offer(perf)
+        if cheaper is not None and cheaper.id is not None:
+            self._capture_selection_snapshot()
+            old_key = self._key_for(perf, row)
+            new_key = int(cheaper.id)
+            if new_key == old_key:
+                return
+            old_qty = self._qty_map.pop(old_key, 1)
+            self._price_overrides.pop(old_key, None)
+            already_sel = new_key in self._selected_ids
+            self._selected_ids.discard(old_key)
+            self._selected_ids.add(new_key)
+            if already_sel:
+                prev_new_qty = self._qty_map.get(new_key, 1)
+                self._qty_map[new_key] = prev_new_qty + old_qty
+            elif old_qty > 1:
+                self._qty_map[new_key] = old_qty
+            if all(c.id != cheaper.id for c in self._candidates):
+                self._candidates.append(cheaper)
+                self._rebuild_cart_lines(allow_ph_fallback=self.current_allow_ph_fallback())
+            self._flag_shipping_stale()
+            self._populate_table()
+            self._recompute_summary()
+            return
+        sim_owned = self._find_similar_owned(perf)
+        if sim_owned is not None:
+            from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
+
+            cmp_dlg = ComparePerfumesDialog(
+                [perf, sim_owned],
+                avg_longevity_hours=self._avg_longevity_hours or None,
+                on_jump_perfume=self._on_jump_perfume,
+                palette=self._palette,
+                parent=self,
+            )
+            cmp_dlg.exec()
+            if cmp_dlg.send_to_arena_ids and self._on_send_to_arena is not None:
+                self._on_send_to_arena(list(cmp_dlg.send_to_arena_ids))
+                self.accept()
 
     def _find_similar_owned(self, perfume: Perfume) -> Perfume | None:
         if not self._owned:
@@ -915,19 +1155,45 @@ class ShoppingCartDialog(QDialog):
         if not (0 <= row < len(self._visible_candidates)):
             return
         perf = self._visible_candidates[row]
+        pid_key = self._key_for(perf, row)
         cheaper = self._find_cheaper_shop_offer(perf)
         sim_owned = self._find_similar_owned(perf)
         menu = QMenu(self._table)
+        act_jump = None
+        if self._on_jump_perfume is not None and perf.id is not None:
+            act_jump = menu.addAction("👁 Pokaż zapach")
         act_swap = None
         if cheaper is not None and cheaper.id is not None:
             act_swap = menu.addAction(f"🔄 Podmień na tańszą ofertę ({escape_qt_mnemonic(cheaper.shop_name or 'Sklep')})")
         act_cmp = None
         if sim_owned is not None:
             act_cmp = menu.addAction(f"⚖️ Porównaj z podobnym w Kolekcji ({escape_qt_mnemonic(sim_owned.display_title)})")
+        act_reset_qty = None
+        if self._qty_map.get(pid_key, 1) > 1:
+            act_reset_qty = menu.addAction("↺ Resetuj ilość (→ 1)")
+        act_clear_ovr = None
+        if pid_key in self._price_overrides:
+            act_clear_ovr = menu.addAction("✕ Usuń własną cenę")
         if menu.isEmpty():
             return
         chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
-        if chosen == act_swap and cheaper is not None and cheaper.id is not None:
+        if chosen == act_jump and self._on_jump_perfume is not None and perf.id is not None:
+            self._on_jump_perfume(int(perf.id))
+            self.accept()
+        elif chosen == act_reset_qty:
+            self._capture_selection_snapshot()
+            self._qty_map.pop(pid_key, None)
+            self._flag_shipping_stale()
+            self._populate_table()
+            self._recompute_summary()
+        elif chosen == act_clear_ovr:
+            self._capture_selection_snapshot()
+            self._price_overrides.pop(pid_key, None)
+            self._flag_shipping_stale()
+            self._populate_table()
+            self._recompute_summary()
+        elif chosen == act_swap and cheaper is not None and cheaper.id is not None:
+            self._capture_selection_snapshot()
             old_key = self._key_for(perf, row)
             new_key = int(cheaper.id)
             old_qty = self._qty_map.pop(old_key, 1)
@@ -938,6 +1204,7 @@ class ShoppingCartDialog(QDialog):
             if all(c.id != cheaper.id for c in self._candidates):
                 self._candidates.append(cheaper)
                 self._rebuild_cart_lines(allow_ph_fallback=self.current_allow_ph_fallback())
+            self._flag_shipping_stale()
             self._populate_table()
             if all(c.id != cheaper.id for c in self._visible_candidates) and hasattr(self, "_ship_breakdown_lbl"):
                 self._ship_breakdown_lbl.setText(
@@ -947,12 +1214,17 @@ class ShoppingCartDialog(QDialog):
         elif chosen == act_cmp and sim_owned is not None:
             from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
 
-            ComparePerfumesDialog(
+            cmp_dlg = ComparePerfumesDialog(
                 [perf, sim_owned],
                 avg_longevity_hours=self._avg_longevity_hours or None,
+                on_jump_perfume=self._on_jump_perfume,
                 palette=self._palette,
                 parent=self,
-            ).exec()
+            )
+            cmp_dlg.exec()
+            if cmp_dlg.send_to_arena_ids and self._on_send_to_arena is not None:
+                self._on_send_to_arena(list(cmp_dlg.send_to_arena_ids))
+                self.accept()
 
     def _on_copy_order(self) -> None:
         txt = format_order_text(self._last_summary)
@@ -976,11 +1248,18 @@ class ShoppingCartDialog(QDialog):
                 for idx, p in enumerate(selected)
                 if self._effective_line(p, self._key_for(p, idx)).price_pln is None
             )
-            details = [
-                f"Wybrano {len(selected)} poz. ({total_units} szt.) na łączną kwotę {self._last_summary.total_pln:.2f} zł.",
-                f"• Z Listy Życzeń (przeniesienie / kopie szt.): {from_wl} szt.",
-                f"• Ze Sklepów (kopia do Kolekcji): {from_shop} szt.",
-            ]
+            if self.should_defer_to_collection():
+                details = [
+                    f"Wybrano {len(selected)} poz. ({total_units} szt.) na łączną kwotę {self._last_summary.total_pln:.2f} zł.",
+                    "• Status „🚚 W drodze”: pozycje z Listy Życzeń zostaną na niej do czasu kliknięcia „📬 Odbierz paczkę” w Księdze.",
+                    "• Pozycje ze Sklepów zostaną zaksięgowane jako wpisy „W drodze” bez natychmiastowej kopii do Kolekcji.",
+                ]
+            else:
+                details = [
+                    f"Wybrano {len(selected)} poz. ({total_units} szt.) na łączną kwotę {self._last_summary.total_pln:.2f} zł.",
+                    f"• Z Listy Życzeń (przeniesienie / kopie szt.): {from_wl} szt.",
+                    f"• Ze Sklepów (kopia do Kolekcji): {from_shop} szt.",
+                ]
             if self.should_book_ledger() and unpriced > 0:
                 details.append(f"• Uwaga: {unpriced} poz. bez ceny zostanie pominiętych w Księdze.")
             reply = show_plain_message(

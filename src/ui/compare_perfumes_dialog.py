@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -98,6 +98,7 @@ class ComparePerfumesDialog(QDialog):
         *,
         arena_stats_by_id: dict[int, PerfumeRatingStats] | None = None,
         avg_longevity_hours: dict[int, float] | None = None,
+        on_jump_perfume: Callable[[int], None] | None = None,
         palette: ThemePalette = DARK_PALETTE,
         parent: QWidget | None = None,
     ) -> None:
@@ -106,6 +107,7 @@ class ComparePerfumesDialog(QDialog):
         self._perfumes = list(perfumes)[:4]
         self._arena_stats = arena_stats_by_id or {}
         self._measured_longevity = avg_longevity_hours or {}
+        self._on_jump_perfume = on_jump_perfume
         self._palette = palette
         self.send_to_arena_ids: list[int] = []
         self._rows_for_export: list[tuple[str, list[str]]] = []
@@ -169,7 +171,9 @@ class ComparePerfumesDialog(QDialog):
             if common_accords:
                 comm_parts.append("✦ Wspólne akordy: " + ", ".join(self._common_accords_display))
             if common_notes:
-                comm_parts.append("✦ Wspólne nuty: " + ", ".join(self._common_notes_display[:12]))
+                more_cnt = max(0, len(self._common_notes_display) - 12)
+                more_sfx = f" (+{more_cnt} więcej)" if more_cnt else ""
+                comm_parts.append("✦ Wspólne nuty: " + ", ".join(self._common_notes_display[:12]) + more_sfx)
             comm_lbl = set_plain_text_format(QLabel("\n".join(comm_parts)))
             comm_lbl.setStyleSheet(
                 f"font-size: 11.5px; font-weight: 700; color: {self._palette.accent}; background: transparent;"
@@ -238,6 +242,30 @@ class ComparePerfumesDialog(QDialog):
                 s_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 s_lbl.setStyleSheet("font-size: 10.5px; background: transparent;")
                 cl.addWidget(s_lbl)
+            p_link = p.primary_link
+            has_jump = self._on_jump_perfume is not None and p.id is not None
+            if has_jump or p_link:
+                act_row = QHBoxLayout()
+                act_row.setSpacing(4)
+                act_row.addStretch()
+                if has_jump:
+                    btn_jmp = QPushButton("👁 Pokaż")
+                    btn_jmp.setProperty("variant", "ghost")
+                    btn_jmp.setToolTip("Przejdź do tego zapachu w aplikacji")
+                    btn_jmp.setStyleSheet("font-size: 10px; padding: 1px 6px;")
+                    btn_jmp.clicked.connect(lambda _=False, pid=int(p.id): self._jump_to_perfume(pid))  # type: ignore[arg-type]
+                    act_row.addWidget(btn_jmp)
+                if p_link:
+                    from src.enrichment import open_external_url  # noqa: PLC0415
+
+                    btn_lnk = QPushButton("↗ Link")
+                    btn_lnk.setProperty("variant", "ghost")
+                    btn_lnk.setToolTip(p_link)
+                    btn_lnk.setStyleSheet("font-size: 10px; padding: 1px 6px;")
+                    btn_lnk.clicked.connect(lambda _=False, u=p_link: open_external_url(u))
+                    act_row.addWidget(btn_lnk)
+                act_row.addStretch()
+                cl.addLayout(act_row)
             if len(self._perfumes) > 2:
                 btn_rm = QPushButton("✕ Usuń z porównania")
                 btn_rm.setProperty("variant", "ghost")
@@ -409,12 +437,18 @@ class ComparePerfumesDialog(QDialog):
             for w in widgets:
                 w.setVisible(not hide)
 
+    def _jump_to_perfume(self, perfume_id: int) -> None:
+        if self._on_jump_perfume is not None:
+            self._on_jump_perfume(perfume_id)
+            self.accept()
+
     def _remove_at_index(self, idx: int) -> None:
         if len(self._perfumes) <= 2 or not (0 <= idx < len(self._perfumes)):
             return
         keep_only_diff = hasattr(self, "_chk_only_diff") and self._chk_only_diff.isChecked()
         remaining = [p for i, p in enumerate(self._perfumes) if i != idx]
         self._perfumes = remaining
+        self._truncated_count = max(0, self._truncated_count + 1) if self._truncated_count > 0 else 0
         # Przebuduj dialog zaktualizowaną listą
         old_layout = self.layout()
         if old_layout is not None:
@@ -434,7 +468,9 @@ class ComparePerfumesDialog(QDialog):
         if getattr(self, "_common_accords_display", None):
             lines.append("**Wspólne akordy:** " + ", ".join(self._common_accords_display))
         if getattr(self, "_common_notes_display", None):
-            lines.append("**Wspólne nuty:** " + ", ".join(self._common_notes_display[:12]))
+            more_cnt = max(0, len(self._common_notes_display) - 12)
+            more_sfx = f" (+{more_cnt} więcej)" if more_cnt else ""
+            lines.append("**Wspólne nuty:** " + ", ".join(self._common_notes_display[:12]) + more_sfx)
         if lines:
             lines.append("")
         hdr = (

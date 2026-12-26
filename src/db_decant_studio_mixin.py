@@ -134,6 +134,7 @@ class DecantStudioDatabaseMixin:
         total_pln: float | None = None,
         status: str = "reserved",
         note: str = "",
+        created_at: str | None = None,
         profile_id: int | None = None,
     ) -> DecantReservation:
         pid = self._resolve_profile_id(profile_id)
@@ -147,7 +148,7 @@ class DecantStudioDatabaseMixin:
         if offer_row is None:
             raise ValueError(f"Oferta rozlewki o ID {offer_id} nie istnieje w tym profilu.")
         calc_total = round(float(offer_row["price_per_ml"]) * vol + glass, 2) if total_pln is None else round(max(0.0, float(total_pln)), 2)
-        now = utc_now_iso()
+        now = (created_at or "").strip() or utc_now_iso()
         with self._conn:
             cur = self._conn.execute(
                 """

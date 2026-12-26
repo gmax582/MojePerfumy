@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -395,6 +396,15 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._btn_clear_places = QPushButton("Wyczyść miejsca")
         self._btn_clear_places.clicked.connect(self._clear_all_places)
 
+        self._btn_reset_spots = QPushButton("↺ Resetuj strefy")
+        self._btn_reset_spots.setToolTip("Przywraca domyślne etykiety stref (Nadgarstki/Łokcie lub Blottery) dla bieżących slotów")
+        self._btn_reset_spots.clicked.connect(self._reset_spot_labels_to_preset)
+
+        self._btn_round_undo = QPushButton("↩ Cofnij")
+        self._btn_round_undo.setToolTip("Cofa ostatnią zmianę w bieżącej rundzie (zamianę, podmianę, strefy, miejsca) [Ctrl+Z]")
+        self._btn_round_undo.clicked.connect(self._undo_last_round_change)
+        self._btn_round_undo.setEnabled(False)
+
         self._chk_log_start = QCheckBox("🧴 Zapisz godzinę aplikacji")
         self._chk_log_start.setChecked(False)
         self._chk_log_start.setToolTip(
@@ -413,7 +423,9 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         opt_row.addWidget(self._chk_allow_ties)
         opt_row.addWidget(self._btn_winner_only)
         opt_row.addWidget(self._btn_shuffle_slots)
+        opt_row.addWidget(self._btn_reset_spots)
         opt_row.addWidget(self._btn_clear_places)
+        opt_row.addWidget(self._btn_round_undo)
         opt_row.addWidget(self._chk_log_start)
         opt_row.addWidget(self._chk_sync_card_notes)
         opt_row.addStretch()
@@ -444,6 +456,9 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._submit_shortcut_enter = QShortcut(QKeySequence("Ctrl+Enter"), page)
         self._submit_shortcut_enter.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._submit_shortcut_enter.activated.connect(self._submit_completed_session)
+        self._round_undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), page)
+        self._round_undo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._round_undo_shortcut.activated.connect(self._on_round_undo_shortcut)
 
         note_row.addWidget(self._session_note_edit, 1)
         note_row.addWidget(self._btn_save_active)
@@ -536,6 +551,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         ):
             chk.setChecked(default_chk)
         self._last_group_size = int(self._group_size_combo.currentData() or 4)
+        self._last_spot_preset = str(self._spot_combo.currentData() or "skin")
         self._pending_tag_pref = ""
 
     def _load_arena_prefs(self) -> None:
@@ -565,6 +581,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                     if idx >= 0:
                         combo.setCurrentIndex(idx)
             self._last_group_size = int(self._group_size_combo.currentData() or 4)
+            self._last_spot_preset = str(self._spot_combo.currentData() or "skin")
             for chk, key in (
                 (self._chk_skip_empty, "skip_empty"),
                 (self._chk_match_vibe, "match_vibe"),
@@ -610,6 +627,8 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
 
     def _on_card_spot_changed(self, slot_index: int, new_label: str) -> None:
         if 0 <= slot_index < len(self._current_items):
+            if self._current_items[slot_index].spot_label != new_label:
+                self._push_round_undo()
             self._current_items[slot_index].spot_label = new_label
 
     def _on_card_exclude_requested(self, slot_index: int) -> None:
@@ -619,18 +638,31 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if not self._confirm_overwrite_slot_work(slot_index):
             return
         pid = int(self._current_items[slot_index].perfume_id)
-        new_excl = set(self._excluded_ids) | {pid}
+        prev_excl = set(self._excluded_ids)
+        new_excl = prev_excl | {pid}
         self._db.set_ranking_excluded_ids(new_excl)
         self._excluded_ids = new_excl
         old_id = pid
-        self._on_card_reroll(slot_index)
+        self._on_card_reroll(slot_index, skip_confirm=True)
         replaced = (
             slot_index < len(self._current_items) and int(self._current_items[slot_index].perfume_id) != old_id
         )
-        if replaced:
-            self.toastRequested.emit("🚫 Wykluczono zapach z losowania i wymieniono slot")
-        else:
-            self.toastRequested.emit("🚫 Wykluczono zapach z losowania (brak wolnego kandydata do podmiany)")
+        self._render_ranking_table()
+
+        def _undo_exclude_and_slot(p_excl=prev_excl, did_replace=replaced) -> None:
+            self._db.set_ranking_excluded_ids(p_excl)
+            self._excluded_ids = set(p_excl)
+            if did_replace:
+                self._undo_last_round_change()
+            self._render_ranking_table()
+            self.toastRequested.emit("↩ Cofnięto wykluczenie z Areny")
+
+        msg = (
+            "🚫 Wykluczono zapach z losowania i wymieniono slot"
+            if replaced
+            else "🚫 Wykluczono zapach z losowania (brak wolnego kandydata do podmiany)"
+        )
+        self._emit_toast_with_undo(msg, _undo_exclude_and_slot)
 
     def reset_for_profile_switch(self) -> None:
         self.stop_timers()
@@ -641,6 +673,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._excluded_ids = set()
         self._ranking_cache_key = None
         self._last_completed_sig = None
+        self._clear_round_undo_stack()
         self._clear_editing_session_meta()
         self._pending_round_mode = ""
         if self._auto_enabled_ties:
@@ -653,7 +686,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if hasattr(self, "_deleted_history_stack"):
             self._deleted_history_stack.clear()
         self._last_deleted_sessions = []
-        self._last_round_undo = None
+        self._clear_round_undo_stack()
         self._pending_tag_pref = ""
         self._prefs_need_reload = True
         if hasattr(self, "_pool_search_edit"):
@@ -748,10 +781,11 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                 self._pending_tag_pref = ""
         by_id = {int(p.id): p for p in all_perfumes if p.id is not None}
         pool = self._pool_perfumes()
-        # Ranking liczymy dla całej aktywnej puli (uwzględniając też perfumy z historii, jeśli były testowane)
-        pool_ids = {int(p.id) for p in pool if p.id is not None}
+        # Spójne uniwersum Rankingu (identyczne jak MainWindow): cała Kolekcja + wszystkie przetestowane spoza Kolekcji
         tested_ids = {int(it.perfume_id) for s in self._sessions if s.status == "completed" for it in s.items}
-        ranking_universe = [p for p in all_perfumes if p.id is not None and (int(p.id) in pool_ids or int(p.id) in tested_ids)]
+        ranking_universe = [
+            p for p in all_perfumes if p.id is not None and (p.list_type == "owned" or int(p.id) in tested_ids)
+        ]
         if not ranking_universe:
             ranking_universe = list(self._get_perfumes("owned"))
 
@@ -920,6 +954,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             return False
         spot_preset = str(self._spot_combo.currentData() or "skin")
         spots = default_spot_labels(len(clean_ids), preset=spot_preset)
+        self._clear_round_undo_stack()
         self._clear_editing_session_meta()
         self._pending_round_mode = "manual"
         self._auto_enabled_ties = False
@@ -1069,6 +1104,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             match_vibe=self._chk_match_vibe.isChecked(),
             spot_preset=spot_preset,
         )
+        self._clear_round_undo_stack()
         self._clear_editing_session_meta()
         self._pending_round_mode = ""
         self._auto_enabled_ties = False
@@ -1154,6 +1190,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
+        self._clear_round_undo_stack()
         self._clear_editing_session_meta()
         self._pending_round_mode = ""
         self._auto_enabled_ties = False
@@ -1241,6 +1278,37 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._btn_clear_places.setEnabled(has_items)
         self._update_places_progress()
 
+    def _update_round_undo_button(self) -> None:
+        btn = getattr(self, "_btn_round_undo", None)
+        if btn is None:
+            return
+        depth = len(getattr(self, "_round_undo_stack", []))
+        btn.setEnabled(depth > 0)
+        btn.setText(f"↩ Cofnij ({depth})" if depth > 1 else "↩ Cofnij")
+
+    def _on_round_undo_shortcut(self) -> None:
+        from PySide6.QtWidgets import QAbstractSpinBox, QApplication  # noqa: PLC0415
+
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox)):
+            return
+        self._undo_last_round_change()
+
+    def _push_round_undo(self) -> None:
+        stack: list[dict[str, object]] = getattr(self, "_round_undo_stack", [])
+        snap = self._capture_round_undo()
+        stack.append(snap)
+        if len(stack) > 20:
+            del stack[:-20]
+        self._round_undo_stack = stack
+        self._last_round_undo = snap
+        self._update_round_undo_button()
+
+    def _clear_round_undo_stack(self) -> None:
+        self._round_undo_stack = []
+        self._last_round_undo = None
+        self._update_round_undo_button()
+
     def _capture_round_undo(self) -> dict[str, object]:
         import copy  # noqa: PLC0415
 
@@ -1253,13 +1321,21 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             "editing_session_filter_label": self._editing_session_filter_label,
             "editing_session_completed_at": self._editing_session_completed_at,
             "session_note": self._session_note_edit.toPlainText(),
+            "allow_ties": self._chk_allow_ties.isChecked(),
+            "auto_enabled_ties": self._auto_enabled_ties,
         }
 
     def _undo_last_round_change(self) -> None:
-        snap = getattr(self, "_last_round_undo", None)
+        stack: list[dict[str, object]] = getattr(self, "_round_undo_stack", [])
+        snap: dict[str, object] | None = stack.pop() if stack else None
+        if snap is None:
+            legacy = getattr(self, "_last_round_undo", None)
+            if isinstance(legacy, dict):
+                snap = legacy
+        self._last_round_undo = stack[-1] if stack else None
+        self._update_round_undo_button()
         if not isinstance(snap, dict):
             return
-        self._last_round_undo = None
         items = list(snap.get("items") or [])  # type: ignore[arg-type]
         if not items:
             return
@@ -1270,6 +1346,14 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._editing_session_completed_at = str(snap.get("editing_session_completed_at") or "")
         self._session_note_edit.setPlainText(str(snap.get("session_note") or ""))
         self._session_note_edit.moveCursor(QTextCursor.MoveOperation.End)
+        if "allow_ties" in snap:
+            self._chk_allow_ties.blockSignals(True)
+            try:
+                self._chk_allow_ties.setChecked(bool(snap.get("allow_ties")))
+            finally:
+                self._chk_allow_ties.blockSignals(False)
+        if "auto_enabled_ties" in snap:
+            self._auto_enabled_ties = bool(snap.get("auto_enabled_ties"))
         new_gs = len(items)
         idx_gs = self._group_size_combo.findData(new_gs)
         if idx_gs >= 0:
@@ -1292,7 +1376,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if not (0 <= slot_a < len(self._current_items) and 0 <= slot_b < len(self._current_items)):
             return
         self._sync_notes_from_cards()
-        self._last_round_undo = self._capture_round_undo()
+        self._push_round_undo()
         it_a = self._current_items[slot_a]
         it_b = self._current_items[slot_b]
         spot_a, spot_b = it_a.spot_label, it_b.spot_label
@@ -1316,7 +1400,8 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if len(self._current_items) < 2:
             return
         self._sync_notes_from_cards()
-        self._last_round_undo = self._capture_round_undo()
+        self._push_round_undo()
+        pins_before = [card.is_pinned() for card in self._slot_cards[: len(self._current_items)]]
         spots = [it.spot_label for it in self._current_items]
         order = list(range(len(self._current_items)))
         random.shuffle(order)
@@ -1328,6 +1413,9 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             it.spot_label = spots[idx]
         self._current_items = shuffled
         self._render_current_cards()
+        for idx, orig_idx in enumerate(order):
+            if idx < len(self._slot_cards) and orig_idx < len(pins_before):
+                self._slot_cards[idx].set_pinned(bool(pins_before[orig_idx]))
         self._emit_toast_with_undo("🔀 Przelosowano kolejność slotów A–D", self._undo_last_round_change)
 
     def _on_card_place_picked(self, slot_index: int, place: int) -> None:
@@ -1359,6 +1447,10 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             self.toastRequested.emit("Najpierw kliknij 🥇 1. na karcie zwycięzcy")
             return
         non_winners = [idx for idx in range(len(self._current_items)) if idx not in winners]
+        if not non_winners:
+            return
+        self._sync_notes_from_cards()
+        self._push_round_undo()
         if len(non_winners) >= 2 and not self._chk_allow_ties.isChecked():
             self._chk_allow_ties.setChecked(True)
             self._auto_enabled_ties = True
@@ -1366,12 +1458,13 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             self._current_items[idx].rank_place = 2
             self._slot_cards[idx].set_place(2)
         self._update_places_progress()
+        self._emit_toast_with_undo("⚡ Ustawiono tylko 1. miejsce (reszta remis 2.)", self._undo_last_round_change)
 
     def _clear_all_places(self) -> None:
         if not any(it.rank_place is not None for it in self._current_items):
             return
         self._sync_notes_from_cards()
-        self._last_round_undo = self._capture_round_undo()
+        self._push_round_undo()
         for idx, it in enumerate(self._current_items):
             it.rank_place = None
             self._slot_cards[idx].set_place(None)
@@ -1395,11 +1488,11 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         )
         return reply == QMessageBox.StandardButton.Yes
 
-    def _on_card_reroll(self, slot_index: int) -> None:
+    def _on_card_reroll(self, slot_index: int, *, skip_confirm: bool = False) -> None:
         if not (0 <= slot_index < len(self._current_items)):
             return
         self._sync_notes_from_cards()
-        if not self._confirm_overwrite_slot_work(slot_index):
+        if not skip_confirm and not self._confirm_overwrite_slot_work(slot_index):
             return
         old_id = self._current_items[slot_index].perfume_id
         other_ids = [it.perfume_id for idx, it in enumerate(self._current_items) if idx != slot_index]
@@ -1440,7 +1533,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if not new_items:
             self.toastRequested.emit("Brak innego wolnego zapachu w tej puli")
             return
-        self._last_round_undo = self._capture_round_undo()
+        self._push_round_undo()
         avoid_set.add(new_items[0].perfume_id)
         reroll_avoid[slot_index] = avoid_set
         self._slot_reroll_avoid = reroll_avoid
@@ -1500,6 +1593,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         used_spots = {it.spot_label for it in self._current_items if it.spot_label}
         preset_spots = default_spot_labels(4, preset=str(self._spot_combo.currentData() or "skin"))
         spot = next((s for s in preset_spots if s not in used_spots), f"Slot {len(self._current_items) + 1}")
+        self._push_round_undo()
         self._current_items.append(
             RankingSessionItem(
                 perfume_id=dlg.selected_perfume_id,
@@ -1522,6 +1616,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._session_status_lbl.setText(
             f"➕ Dodano perfum ({len(self._current_items)}/4). Dotychczasowe miejsca zachowane — przyznaj miejsce nowemu."
         )
+        self._emit_toast_with_undo(f"➕ Dodano slot ({len(self._current_items)}/4)", self._undo_last_round_change)
 
     def _on_card_manual_pick(self, slot_index: int) -> None:
         if not (0 <= slot_index < len(self._current_items)):
@@ -1539,7 +1634,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_perfume_id is not None:
-            self._last_round_undo = self._capture_round_undo()
+            self._push_round_undo()
             self._current_items[slot_index].perfume_id = dlg.selected_perfume_id
             self._current_items[slot_index].selection_reason = "📌 Wybrany ręcznie"
             self._current_items[slot_index].rank_place = None
@@ -1602,16 +1697,18 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                 icon=QMessageBox.Icon.Warning,
             )
             return
-        if self._chk_log_start.isChecked() and not self._chk_blind.isChecked():
-            has_start_note = False
-            if not was_new and saved.id is not None:
-                for it in self._current_items:
-                    if any(n.entry_type == "start" for n in self._db.list_perfume_notes(it.perfume_id, session_id=saved.id)):
-                        has_start_note = True
-                        break
-            if was_new or not has_start_note:
-                now_local = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
-                for it in self._current_items:
+        if self._chk_log_start.isChecked() and not self._chk_blind.isChecked() and saved.id is not None:
+            now_local = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+            added_any_start = False
+            for it in self._current_items:
+                has_start_for_pid = (
+                    not was_new
+                    and any(
+                        n.entry_type == "start"
+                        for n in self._db.list_perfume_notes(it.perfume_id, session_id=saved.id)
+                    )
+                )
+                if not has_start_for_pid:
                     spot_txt = f" ({it.spot_label})" if it.spot_label else ""
                     self._db.add_perfume_note(
                         it.perfume_id,
@@ -1620,6 +1717,8 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                         created_at=now_local,
                         session_id=saved.id,
                     )
+                    added_any_start = True
+            if added_any_start:
                 self.notesChanged.emit()
         self._set_session_blind_flag(saved.id, self._chk_blind.isChecked())
         self._editing_session_id = saved.id
@@ -1695,24 +1794,57 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         self._set_session_blind_flag(saved_sess.id, False)
 
         now_local = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
-        notes_added = False
-        if not was_completed_before and self._chk_sync_card_notes.isChecked():
+        notes_changed = False
+        if self._chk_sync_card_notes.isChecked() and saved_sess.id is not None:
+            current_pids = {int(it.perfume_id) for it in self._current_items}
+            existing_arena_notes: dict[int, list] = {}
+            if was_completed_before and hasattr(self._db, "_conn"):
+                prof_id = getattr(self._db, "active_profile_id", None)
+                rows = (
+                    self._db._conn.execute(
+                        "SELECT id, perfume_id, entry_type, content FROM perfume_notes WHERE session_id = ? AND profile_id = ?",
+                        (int(saved_sess.id), int(prof_id)),
+                    ).fetchall()
+                    if prof_id is not None
+                    else self._db._conn.execute(
+                        "SELECT id, perfume_id, entry_type, content FROM perfume_notes WHERE session_id = ?",
+                        (int(saved_sess.id),),
+                    ).fetchall()
+                )
+                for r in rows:
+                    if str(r["entry_type"]) == "note" and str(r["content"]).startswith("Arena"):
+                        r_pid = int(r["perfume_id"])
+                        if r_pid not in current_pids:
+                            self._db.delete_perfume_note(int(r["id"]))
+                            notes_changed = True
+                        else:
+                            existing_arena_notes.setdefault(r_pid, []).append(int(r["id"]))
             for it in self._current_items:
                 txt = (it.note or "").strip()
-                if txt:
-                    place_txt = f" [#{it.rank_place}]" if it.rank_place is not None else ""
-                    spot_txt = f" ({it.spot_label})" if it.spot_label else ""
+                place_txt = f" [#{it.rank_place}]" if it.rank_place is not None else ""
+                spot_txt = f" ({it.spot_label})" if it.spot_label else ""
+                new_body = f"Arena{place_txt}{spot_txt}: {txt}" if txt else ""
+                old_ids = existing_arena_notes.get(int(it.perfume_id), [])
+                if old_ids:
+                    if new_body:
+                        self._db.update_perfume_note(old_ids[0], new_body)
+                        notes_changed = True
+                    else:
+                        self._db.delete_perfume_note(old_ids[0])
+                        notes_changed = True
+                elif new_body:
                     self._db.add_perfume_note(
                         it.perfume_id,
-                        f"Arena{place_txt}{spot_txt}: {txt}",
+                        new_body,
                         entry_type="note",
                         created_at=now_local,
                         session_id=saved_sess.id,
                     )
-                    notes_added = True
-        if notes_added:
+                    notes_changed = True
+        if notes_changed:
             self.notesChanged.emit()
 
+        self._clear_round_undo_stack()
         self._clear_editing_session_meta()
         self._pending_round_mode = ""
         if self._auto_enabled_ties:
@@ -1738,7 +1870,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
                 summary_parts.append(f"{p.display_title} ({sign}{diff} pkt → #{new_st.rank_index})")
         summary_txt = " · ".join(summary_parts)
         saved_sid = int(saved_sess.id) if saved_sess.id is not None else None
-        self._last_round_undo = None
+        self._clear_round_undo_stack()
         toast_msg = f"✓ Zapisano wynik: {summary_txt}" if summary_txt else "✓ Zapisano wynik"
         if saved_sid is not None and getattr(self, "_toast_action_enabled", False):
             self.toastActionRequested.emit(
@@ -1803,6 +1935,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if len(valid_items) < 2:
             self.toastRequested.emit("⚠ Część perfum z tej sesji została usunięta z bazy")
             return
+        self._clear_round_undo_stack()
         self._editing_session_id = target.id
         self._editing_session_mode = target.mode
         self._editing_session_filter_label = target.filter_label
@@ -1840,30 +1973,55 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             return
         self.comparePerfumesRequested.emit(perfumes)
 
-    def _on_spot_preset_changed(self) -> None:
-        self._save_arena_prefs()
+    def _reset_spot_labels_to_preset(self) -> None:
         if not self._current_items:
             return
         preset = str(self._spot_combo.currentData() or "skin")
-        all_known = set(default_spot_labels(4, preset="skin")) | set(default_spot_labels(4, preset="blotter"))
-        has_custom = any(it.spot_label and it.spot_label not in all_known for it in self._current_items)
-        if has_custom:
-            reply = show_plain_message(
-                self,
-                "Nadpisać etykiety stref?",
-                "Zmieniono ręcznie etykiety stref na kartach. Zastąpić je nowym presetem?",
-                icon=QMessageBox.Icon.Question,
-                buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                default_button=QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
         spots = default_spot_labels(len(self._current_items), preset=preset)
+        if all(
+            idx < len(spots) and it.spot_label == spots[idx]
+            for idx, it in enumerate(self._current_items)
+        ):
+            return
+        self._push_round_undo()
         for idx, it in enumerate(self._current_items):
             if idx < len(spots):
                 it.spot_label = spots[idx]
                 if idx < len(self._slot_cards):
                     self._slot_cards[idx].set_spot_label(spots[idx])
+        self.toastRequested.emit("↺ Przywrócono domyślne etykiety stref")
+
+    def _on_spot_preset_changed(self) -> None:
+        preset = str(self._spot_combo.currentData() or "skin")
+        prev_preset = str(getattr(self, "_last_spot_preset", "skin") or "skin")
+        if self._current_items:
+            all_known = set(default_spot_labels(4, preset="skin")) | set(default_spot_labels(4, preset="blotter"))
+            has_custom = any(it.spot_label and it.spot_label not in all_known for it in self._current_items)
+            if has_custom:
+                reply = show_plain_message(
+                    self,
+                    "Nadpisać etykiety stref?",
+                    "Zmieniono ręcznie etykiety stref na kartach. Zastąpić je nowym presetem?",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    default_button=QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    prev_idx = self._spot_combo.findData(prev_preset)
+                    if prev_idx >= 0:
+                        self._spot_combo.blockSignals(True)
+                        self._spot_combo.setCurrentIndex(prev_idx)
+                        self._spot_combo.blockSignals(False)
+                    return
+            self._push_round_undo()
+            spots = default_spot_labels(len(self._current_items), preset=preset)
+            for idx, it in enumerate(self._current_items):
+                if idx < len(spots):
+                    it.spot_label = spots[idx]
+                    if idx < len(self._slot_cards):
+                        self._slot_cards[idx].set_spot_label(spots[idx])
+        self._last_spot_preset = preset
+        self._save_arena_prefs()
 
     def _on_remove_slot(self, slot_index: int) -> None:
         if len(self._current_items) <= 2 or not (0 <= slot_index < len(self._current_items)):
@@ -1871,7 +2029,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if not self._confirm_overwrite_slot_work(slot_index):
             return
         self._sync_notes_from_cards()
-        self._last_round_undo = self._capture_round_undo()
+        self._push_round_undo()
         self._current_items.pop(slot_index)
         new_gs = len(self._current_items)
         cleared_places = 0
@@ -1916,6 +2074,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             ).fetchall()
             prev_sess._linked_note_ids_tmp = [int(r["id"]) for r in note_rows]  # type: ignore[attr-defined]
         if self._editing_session_id == sid:
+            self._clear_round_undo_stack()
             self._clear_editing_session_meta()
             self._clear_slot_pins()
             self._current_items = []
@@ -1979,6 +2138,7 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
             first_round = dlg.selected_rounds[0]
             if not self._confirm_discard_round_work():
                 return
+            self._clear_round_undo_stack()
             self._clear_editing_session_meta()
             self._pending_round_mode = strategy
             self._auto_enabled_ties = False
@@ -2009,18 +2169,60 @@ class RankingArenaTab(RankingArenaViewsMixin, QWidget):
         if dlg.save_as_active and dlg.selected_rounds:
             flt_lbl = self._current_filter_label()
             keep_blind = self._chk_blind.isChecked()
-            for items in dlg.selected_rounds:
+            rounds_to_save = list(dlg.selected_rounds)
+            if dlg.load_first_round and rounds_to_save:
+                first_round = rounds_to_save.pop(0)
+                if not self._confirm_discard_round_work():
+                    return
+                self._clear_round_undo_stack()
+                self._clear_editing_session_meta()
+                self._pending_round_mode = strategy
+                self._auto_enabled_ties = False
+                self._clear_slot_pins()
+                self._current_items = [
+                    RankingSessionItem(
+                        perfume_id=it.perfume_id,
+                        slot_index=idx,
+                        spot_label=it.spot_label,
+                        selection_reason=it.selection_reason,
+                    )
+                    for idx, it in enumerate(first_round)
+                ]
+                self._session_note_edit.setPlainText(f"[Plan R1/{len(dlg.selected_rounds)}]")
+                new_gs = len(first_round)
+                idx_gs = self._group_size_combo.findData(new_gs)
+                if idx_gs >= 0:
+                    self._group_size_combo.blockSignals(True)
+                    try:
+                        self._group_size_combo.setCurrentIndex(idx_gs)
+                    finally:
+                        self._group_size_combo.blockSignals(False)
+                self._last_group_size = new_gs
+                self._render_current_cards()
+                start_idx = 2
+            else:
+                start_idx = 1
+            total_plan = len(dlg.selected_rounds)
+            # Zapisuj od końca, aby w combo (DESC) runda R1/R2 była na górze przed kolejnymi
+            for offset, items in reversed(list(enumerate(rounds_to_save))):
+                round_no = start_idx + offset
                 created_s = self._db.create_ranking_session(
                     RankingSession(
                         status="active",
                         group_size=len(items),
                         mode=strategy,
                         filter_label=flt_lbl,
+                        notes=f"[Plan R{round_no}/{total_plan}]",
                         items=items,
                     )
                 )
                 if keep_blind:
                     self._set_session_blind_flag(created_s.id, True)
             self.refresh()
-            self.toastRequested.emit(f"📅 Zapisano {len(dlg.selected_rounds)} rund jako testy w toku")
+            if dlg.load_first_round:
+                self._session_status_lbl.setText(f"📅 Wczytano R1/{total_plan} i zapisano {len(rounds_to_save)} pozostałych jako testy w toku.")
+                self._subtabs.setCurrentIndex(0)
+                self.toastRequested.emit(f"📅 Wczytano R1/{total_plan} · zapisano pozostałe ({len(rounds_to_save)})")
+            else:
+                self.toastRequested.emit(f"📅 Zapisano {len(rounds_to_save)} rund jako testy w toku")
 

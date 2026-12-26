@@ -336,3 +336,47 @@ def copy_text_with_button_feedback(
         button._copy_reset_timer = timer  # type: ignore[attr-defined]
     timer.start(max(300, int(duration_ms)))
     return True
+
+
+def apply_filtered_empty_state(
+    data_widget: QWidget,
+    empty_label: QWidget,
+    *,
+    has_total_rows: bool,
+    has_visible_rows: bool,
+    empty_text: str,
+    filtered_text: str,
+    hide_data_widget: bool = True,
+) -> None:
+    """Przełącza pusty stan tabeli/listy z rozróżnieniem braku danych vs aktywnych filtrów."""
+    if has_visible_rows:
+        data_widget.setVisible(True)
+        empty_label.setVisible(False)
+        return
+    if hasattr(empty_label, "setText"):
+        empty_label.setText(filtered_text if has_total_rows else empty_text)  # type: ignore[attr-defined]
+    if hide_data_widget:
+        data_widget.setVisible(False)
+    empty_label.setVisible(True)
+
+
+def bind_table_delete_shortcut(
+    target_widget: QWidget,
+    callback: Callable[[], None],
+) -> object:
+    """Rejestruje skrót Delete na tabeli/liście, ignorując sytuacje gdy fokus jest w polu edycji tekstu."""
+    from PySide6.QtCore import Qt  # noqa: PLC0415
+    from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
+    from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QTextEdit  # noqa: PLC0415
+
+    sc = QShortcut(QKeySequence("Delete"), target_widget)
+    sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+
+    def _run() -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return
+        callback()
+
+    sc.activated.connect(_run)
+    return sc

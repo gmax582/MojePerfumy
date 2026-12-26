@@ -109,6 +109,19 @@ class ManageLinksDialog(QDialog):
         self.setWindowTitle(f"Zarządzaj linkami — {perfume.display_title}")
         self.resize(740, 650)
         self._build_ui()
+        from PySide6.QtGui import QKeySequence, QShortcut  # noqa: PLC0415
+
+        undo_sc = QShortcut(QKeySequence.StandardKey.Undo, self)
+        undo_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        undo_sc.activated.connect(self._on_undo_url_shortcut)
+
+    def _on_undo_url_shortcut(self) -> None:
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit) and not fw.isReadOnly() and fw.isUndoAvailable():
+            return
+        self._on_revert_picked_url()
 
     def _make_url_row(
         self,
@@ -156,7 +169,14 @@ class ManageLinksDialog(QDialog):
         btn_clr.setAutoDefault(False)
         btn_clr.setToolTip(clear_tooltip)
         btn_clr.setFixedWidth(34)
-        btn_clr.clicked.connect(edit.clear)
+        def _clear_with_undo(_checked: bool = False, ed: QLineEdit = edit) -> None:
+            prev = ed.text()
+            if prev:
+                self._url_undo_stack.append([(ed, prev)])
+                self._update_revert_url_button()
+                ed.clear()
+
+        btn_clr.clicked.connect(_clear_with_undo)
         row.addWidget(edit, 1)
         row.addWidget(btn_copy)
         row.addWidget(btn_open)
@@ -476,8 +496,9 @@ class ManageLinksDialog(QDialog):
         if hasattr(self, "_btn_swap_pl_com"):
             self._btn_swap_pl_com.setVisible(bool(warnings))
         if errors:
+            extra_warn = f"\nUwaga: {'; '.join(warnings)}." if warnings else ""
             self._show_validation_hint(
-                f"⚠️ Niepoprawny adres w polu: {', '.join(errors)}.",
+                f"⚠️ Niepoprawny adres w polu: {', '.join(errors)}.{extra_warn}",
                 is_error=True,
             )
         elif warnings:
@@ -667,6 +688,7 @@ class ManageLinksDialog(QDialog):
         new_val = norm or url_str
         prev_val = target_edit.text()
         if prev_val != new_val:
+            self._last_pick_undo = (target_edit, prev_val)
             self._url_undo_stack.append([(target_edit, prev_val)])
             self._update_revert_url_button()
             target_edit.setText(new_val)
@@ -700,7 +722,17 @@ class ManageLinksDialog(QDialog):
                     default_button=QMessageBox.StandardButton.No,
                 )
                 if reply != QMessageBox.StandardButton.Yes:
+                    last_pick = getattr(self, "_last_pick_undo", None)
+                    if isinstance(last_pick, tuple) and len(last_pick) == 2:
+                        ed_prev, val_prev = last_pick
+                        if ed_prev.text().rstrip("/") == (_norm or url_str).rstrip("/"):
+                            ed_prev.setText(val_prev)
+                            if self._url_undo_stack and self._url_undo_stack[-1] == [(ed_prev, val_prev)]:
+                                self._url_undo_stack.pop()
+                                self._update_revert_url_button()
+                        self._last_pick_undo = None
                     return
+        self._last_pick_undo = None
         self._on_candidate_picked(item)
         self._on_accept()
 

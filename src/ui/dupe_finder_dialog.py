@@ -55,6 +55,8 @@ class DupeFinderDialog(QDialog):
         on_compare_pair: Callable[[Perfume, Perfume], None] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
         on_add_wishlist: Callable[[Perfume], None] | None = None,
+        on_add_to_cart: Callable[[int], None] | None = None,
+        on_send_to_arena: Callable[[list[int]], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -64,6 +66,8 @@ class DupeFinderDialog(QDialog):
         self._on_compare = on_compare_pair
         self._on_jump = on_jump_perfume
         self._on_add_wishlist = on_add_wishlist
+        self._on_add_to_cart = on_add_to_cart
+        self._on_send_to_arena = on_send_to_arena
         self._added_wl_keys: set[int] = set()
         self._hits: list[DupeCandidate] = []
         self._search_timer = QTimer(self)
@@ -161,12 +165,21 @@ class DupeFinderDialog(QDialog):
         self._btn_set_target.clicked.connect(self._on_set_selected_as_target)
         self._btn_wl = QPushButton("☆ Na Listę Życzeń")
         self._btn_wl.clicked.connect(self._on_add_wishlist_clicked)
+        self._btn_cart = QPushButton("🛒 Do Koszyka")
+        self._btn_cart.setEnabled(False)
+        self._btn_cart.clicked.connect(self._on_add_cart_clicked)
+        self._btn_arena = QPushButton("⚔️ Pojedynek 1:1")
+        self._btn_arena.setToolTip("Wyślij cel i zaznaczony zamiennik prosto do Areny Testów (gdy oba są w Kolekcji/Życzeniach)")
+        self._btn_arena.setEnabled(False)
+        self._btn_arena.clicked.connect(self._on_send_arena_clicked)
         self._btn_copy = QPushButton("📋 Kopiuj wyniki")
         self._btn_copy.clicked.connect(self._on_copy_results)
         btns.addWidget(self._btn_cmp)
         btns.addWidget(self._btn_jump)
         btns.addWidget(self._btn_set_target)
         btns.addWidget(self._btn_wl)
+        btns.addWidget(self._btn_cart)
+        btns.addWidget(self._btn_arena)
         btns.addWidget(self._btn_copy)
         btns.addStretch()
         btn_close = QPushButton("Zamknij")
@@ -283,6 +296,26 @@ class DupeFinderDialog(QDialog):
         already_wl = hit is not None and (hit.perfume.list_type == "wishlist" or id(hit.perfume) in self._added_wl_keys)
         self._btn_wl.setText("✓ Na Liście Życzeń" if already_wl else "☆ Na Listę Życzeń")
         self._btn_wl.setEnabled(self._on_add_wishlist is not None and hit is not None and not already_wl)
+        if hasattr(self, "_btn_cart"):
+            self._btn_cart.setEnabled(
+                self._on_add_to_cart is not None
+                and hit is not None
+                and hit.perfume.id is not None
+                and hit.perfume.list_type in ("wishlist", "shop")
+            )
+        if hasattr(self, "_btn_arena"):
+            tgt = self._current_target()
+            can_arena = (
+                self._on_send_to_arena is not None
+                and tgt is not None
+                and hit is not None
+                and tgt.id is not None
+                and hit.perfume.id is not None
+                and tgt.id != hit.perfume.id
+                and tgt.list_type in ("owned", "wishlist")
+                and hit.perfume.list_type in ("owned", "wishlist")
+            )
+            self._btn_arena.setEnabled(can_arena)
 
     def _on_set_selected_as_target(self) -> None:
         hit = self._selected_hit()
@@ -340,6 +373,25 @@ class DupeFinderDialog(QDialog):
         hit = self._hit_for_row(row)
         if hit is not None and self._on_jump is not None and hit.perfume.id is not None:
             self._on_jump(int(hit.perfume.id))
+            self.accept()
+
+    def _on_add_cart_clicked(self) -> None:
+        hit = self._selected_hit()
+        if hit is not None and hit.perfume.id is not None and self._on_add_to_cart is not None:
+            self._on_add_to_cart(int(hit.perfume.id))
+            self.accept()
+
+    def _on_send_arena_clicked(self) -> None:
+        tgt = self._current_target()
+        hit = self._selected_hit()
+        if (
+            tgt is not None
+            and hit is not None
+            and tgt.id is not None
+            and hit.perfume.id is not None
+            and self._on_send_to_arena is not None
+        ):
+            self._on_send_to_arena([int(tgt.id), int(hit.perfume.id)])
             self.accept()
 
     def _on_add_wishlist_clicked(self) -> None:

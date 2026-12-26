@@ -96,13 +96,18 @@ _VALUE_LABELS: dict[str, dict[str, str]] = {
 }
 
 
-def format_saved_view_tooltip(cfg: Mapping[str, object]) -> str:
+def format_saved_view_tooltip(
+    cfg: Mapping[str, object],
+    *,
+    shop_names_by_id: Mapping[int, str] | None = None,
+) -> str:
     """Buduje czytelny polski opis tooltipu podsumowujący aktywne kryteria i sortowanie zapisanego widoku."""
     labels: list[tuple[tuple[str, ...], str, str]] = [
         (("query", "q"), "Szukaj", ""),
         (("tier",), "Tier", ""),
         (("season",), "Sezon", "season"),
         (("time_of_day", "time"), "Pora dnia", "time_of_day"),
+        (("season_thr",), "Próg sezonu %", ""),
         (("gender",), "Płeć", "gender"),
         (("kind",), "Forma", ""),
         (("status",), "Status", "status"),
@@ -112,6 +117,13 @@ def format_saved_view_tooltip(cfg: Mapping[str, object]) -> str:
         (("sort_key",), "Sortowanie", "sort_key"),
     ]
     parts: list[str] = []
+    raw_sid = str(cfg.get("shop_id") or "").strip()
+    if raw_sid == "-1":
+        parts.append("Sklep: Wszystkie sklepy")
+    elif raw_sid and shop_names_by_id is not None and raw_sid.lstrip("-").isdigit():
+        sname = shop_names_by_id.get(int(raw_sid))
+        if sname:
+            parts.append(f"Sklep: {sname}")
     for keys, lbl, map_key in labels:
         raw = next((str(cfg.get(k) or "").strip() for k in keys if str(cfg.get(k) or "").strip()), "")
         if raw and raw not in ("0", "0.0"):

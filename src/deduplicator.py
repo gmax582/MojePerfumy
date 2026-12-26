@@ -724,7 +724,7 @@ def deduplicate_store_list(
                 matched = DuplicateMatch(
                     entry=entry,
                     matched_against=display_name,
-                    match_source="internal",
+                    match_source="shop",
                     similarity=sim,
                     reason=f"Już w wybranym sklepie ({reason})",
                 )

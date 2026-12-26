@@ -13,7 +13,6 @@ import json
 import os
 import re
 import tempfile
-import unicodedata
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -24,10 +23,10 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from src import __version__
 from src.models import LIST_TYPE_LABELS, Perfume, Shop
 from src.name_cleaner import clean_perfume_line
+from src.text_utils import is_formula_injection_risk as _is_formula_injection_risk
+from src.text_utils import sanitize_csv_cell as _sanitize_csv_cell
 from src.url_utils import is_safe_http_url
 
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-_FORMULA_LEADING_SIGNS = ("=", "+", "-", "@")
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _XLSX_MAX_CELL_LEN = 32_767
 MAX_JSON_IMPORT_BYTES = 25 * 1024 * 1024  # 25 MB limit bezpieczeństwa przy imporcie kopii JSON
@@ -107,28 +106,6 @@ PUBLIC_JSON_EXPORT_FIELDS: frozenset[str] = DEFAULT_JSON_EXPORT_FIELDS - {
     "raw_input",
     "bottle_info",
 }
-
-
-def _is_formula_injection_risk(value: str) -> bool:
-    """Wykrywa próby Formula Injection również poprzedzone dowolną sekwencją białych/niewidocznych znaków Unicode."""
-    if not value:
-        return False
-    if value[0] in _FORMULA_PREFIXES:
-        return True
-    for ch in value:
-        if ch.isspace() or unicodedata.category(ch) in ("Cf", "Cc"):
-            continue
-        return ch in _FORMULA_LEADING_SIGNS
-    return False
-
-
-def _sanitize_csv_cell(value: object) -> object:
-    """Chroni arkusze Excel/LibreOffice przed Formula Injection (także z niewidocznymi prefiksami Unicode)."""
-    if not isinstance(value, str) or not value:
-        return value
-    if _is_formula_injection_risk(value):
-        return "'" + value
-    return value
 
 
 def _sanitize_xlsx_str(value: str) -> str:
@@ -548,9 +525,11 @@ def _serialize_perfume_notes(
     notes: Iterable[object],
     perfume_by_id: dict[int, Perfume],
     export_id_by_sid: dict[int, int] | None = None,
+    wear_weather_by_note_id: dict[int, object] | None = None,
 ) -> list[dict[str, object]]:
     out: list[dict[str, object]] = []
     sid_map = export_id_by_sid or {}
+    w_map = wear_weather_by_note_id or {}
     for n in notes:
         pid = int(getattr(n, "perfume_id", 0))
         perf = perfume_by_id.get(pid)
@@ -565,6 +544,19 @@ def _serialize_perfume_notes(
         raw_sid = getattr(n, "session_id", None)
         if raw_sid is not None and int(raw_sid) in sid_map:
             entry["session_export_id"] = sid_map[int(raw_sid)]
+        raw_nid = getattr(n, "id", None)
+        w_snap = w_map.get(int(raw_nid)) if raw_nid is not None else None
+        if w_snap is not None:
+            entry["weather"] = {
+                "temp_c": float(getattr(w_snap, "temp_c", 0.0)),
+                "humidity_pct": (
+                    float(w_snap.humidity_pct)
+                    if getattr(w_snap, "humidity_pct", None) is not None
+                    else None
+                ),
+                "condition": str(getattr(w_snap, "condition", "") or ""),
+                "location_name": str(getattr(w_snap, "location_name", "") or ""),
+            }
         out.append(entry)
     return out
 
@@ -578,6 +570,7 @@ def export_json(
     omit_empty: bool = False,
     ranking_sessions: Iterable[object] | None = None,
     perfume_notes: Iterable[object] | None = None,
+    wear_weather_by_note_id: dict[int, object] | None = None,
     shops: Sequence[Shop] | None = None,
 ) -> str:
     """Eksportuje listę perfum do JSON (.json), opcjonalnie z historią Areny Testów, Dziennikiem i metadanymi sklepów."""
@@ -661,7 +654,12 @@ def export_json(
         if ser_sessions:
             payload["ranking_sessions"] = ser_sessions
     if perfume_notes is not None and include_notes:
-        ser_notes = _serialize_perfume_notes(perfume_notes, perfume_by_id, export_id_by_sid)
+        ser_notes = _serialize_perfume_notes(
+            perfume_notes,
+            perfume_by_id,
+            export_id_by_sid,
+            wear_weather_by_note_id=wear_weather_by_note_id,
+        )
         if ser_notes:
             payload["perfume_notes"] = ser_notes
     return json.dumps(payload, indent=2, ensure_ascii=False)
@@ -1038,6 +1036,7 @@ def save_export(
     csv_decimal_comma: bool = False,
     ranking_sessions: Iterable[object] | None = None,
     perfume_notes: Iterable[object] | None = None,
+    wear_weather_by_note_id: dict[int, object] | None = None,
     shops: Sequence[Shop] | None = None,
 ) -> Path:
     """Atomowo zapisuje wyeksportowane dane do wskazanego pliku."""
@@ -1056,6 +1055,7 @@ def save_export(
             omit_empty=omit_empty,
             ranking_sessions=ranking_sessions,
             perfume_notes=perfume_notes,
+            wear_weather_by_note_id=wear_weather_by_note_id,
             shops=shops,
         )
         return _atomic_write_text(out_path, content, encoding="utf-8")

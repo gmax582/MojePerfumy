@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -58,6 +59,19 @@ def _group_perfumes(perfumes: Sequence[Perfume], mode: str) -> list[tuple[str, l
             key = p.perfumer.strip() or "Nieznany perfumiarz"
         elif mode == "kind":
             key = p.item_kind.strip() or "Nieokreślona forma"
+        elif mode == "tags":
+            key = p.user_tags[0].strip() if (p.user_tags and p.user_tags[0].strip()) else "Bez tagów"
+        elif mode == "remaining":
+            if p.remaining_pct is None:
+                key = "Nieśledzony poziom"
+            elif int(p.remaining_pct) == 0:
+                key = "🫙 Puste (0%)"
+            elif int(p.remaining_pct) <= 20:
+                key = "📉 Końcówki (1–20%)"
+            elif int(p.remaining_pct) <= 60:
+                key = "💧 W połowie (21–60%)"
+            else:
+                key = "🧴 Pełne (61–100%)"
         else:
             key = f"Tier {p.tier}" if p.tier else "Bez Tieru"
         buckets[key].append(p)
@@ -73,6 +87,11 @@ def _group_perfumes(perfumes: Sequence[Perfume], mode: str) -> list[tuple[str, l
         "☀ Lato": 12,
         "🍂 Jesień": 13,
         "Brak danych sezonowych": 14,
+        "🧴 Pełne (61–100%)": 20,
+        "💧 W połowie (21–60%)": 21,
+        "📉 Końcówki (1–20%)": 22,
+        "🫙 Puste (0%)": 23,
+        "Nieśledzony poziom": 24,
     }
     return sorted(buckets.items(), key=lambda kv: (order.get(kv[0], 99), kv[0].casefold()))
 
@@ -81,6 +100,7 @@ def render_shelf_poster_png(
     perfumes: Sequence[Perfume],
     *,
     group_by: str = "tier",
+    title: str = "🪞 Moja Wirtualna Półka — MojePerfumy",
     palette: ThemePalette = DARK_PALETTE,
 ) -> QImage:
     """Renderuje plakat całej wirtualnej półki w PNG (QPainter)."""
@@ -100,7 +120,8 @@ def render_shelf_poster_png(
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setFont(QFont("Segoe UI", 22, QFont.Weight.Bold))
         painter.setPen(QColor(palette.accent))
-        painter.drawText(QRect(pad, 20, w - 2 * pad, 42), Qt.AlignmentFlag.AlignLeft, "🪞 Moja Wirtualna Półka — MojePerfumy")
+        poster_title = (title or "").strip() or "🪞 Moja Wirtualna Półka — MojePerfumy"
+        painter.drawText(QRect(pad, 20, w - 2 * pad, 42), Qt.AlignmentFlag.AlignLeft, poster_title)
         y = 82
         for lbl, items in groups:
             painter.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
@@ -163,6 +184,11 @@ class ShelfGalleryDialog(QDialog):
         *,
         arena_stats_by_id: Mapping[int, PerfumeRatingStats] | None = None,
         on_jump_perfume: Callable[[int], None] | None = None,
+        on_wear_today: Callable[[Perfume], None] | None = None,
+        on_set_remaining_pct: Callable[[Perfume, int | None], None] | None = None,
+        on_set_tier: Callable[[Perfume, str], None] | None = None,
+        on_send_to_arena: Callable[[Perfume], None] | None = None,
+        on_open_decant_studio: Callable[[Perfume], None] | None = None,
         get_setting_cb: Callable[[str, str], str] | None = None,
         set_setting_cb: Callable[[str, str], None] | None = None,
         profile_id: int | None = None,
@@ -175,6 +201,11 @@ class ShelfGalleryDialog(QDialog):
         self._owned = list(owned_perfumes)
         self._arena_stats = arena_stats_by_id or {}
         self._on_jump = on_jump_perfume
+        self._on_wear_today = on_wear_today
+        self._on_set_remaining_pct = on_set_remaining_pct
+        self._on_set_tier = on_set_tier
+        self._on_send_to_arena = on_send_to_arena
+        self._on_open_decant_studio = on_open_decant_studio
         self._get_setting_cb = get_setting_cb
         self._set_setting_cb = set_setting_cb
         self._profile_id = profile_id
@@ -206,6 +237,8 @@ class ShelfGalleryDialog(QDialog):
         self._group_combo.addItem("Grupuj: Koncentracja", "concentration")
         self._group_combo.addItem("Grupuj: Perfumiarz", "perfumer")
         self._group_combo.addItem("Grupuj: Forma", "kind")
+        self._group_combo.addItem("Grupuj: Własne tagi", "tags")
+        self._group_combo.addItem("Grupuj: Stan zużycia", "remaining")
         self._group_combo.currentIndexChanged.connect(self._render_shelves)
         self._zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self._zoom_slider.setRange(110, 190)
@@ -246,6 +279,11 @@ class ShelfGalleryDialog(QDialog):
         flt.addWidget(self._chk_hide_empty)
         flt.addWidget(self._chk_full_only)
         flt.addWidget(self._sort_combo)
+        self._poster_title_edit = QLineEdit()
+        self._poster_title_edit.setPlaceholderText("Tytuł plakatu PNG (opcjonalny)...")
+        self._poster_title_edit.setMaximumWidth(230)
+        self._poster_title_edit.editingFinished.connect(self._save_prefs)
+        flt.addWidget(self._poster_title_edit)
         root.addLayout(flt)
 
         self._scroll = QScrollArea()
@@ -343,6 +381,8 @@ class ShelfGalleryDialog(QDialog):
                 self._chk_full_only.setChecked(data["full_only"])
             if isinstance(data.get("sort"), str) and (si := self._sort_combo.findData(data["sort"])) >= 0:
                 self._sort_combo.setCurrentIndex(si)
+            if isinstance(data.get("title"), str) and hasattr(self, "_poster_title_edit"):
+                self._poster_title_edit.setText(data["title"])
         finally:
             self._loading_prefs = False
 
@@ -360,6 +400,7 @@ class ShelfGalleryDialog(QDialog):
                     "hide_empty": self._chk_hide_empty.isChecked(),
                     "full_only": self._chk_full_only.isChecked(),
                     "sort": str(self._sort_combo.currentData() or ""),
+                    "title": self._poster_title_edit.text().strip() if hasattr(self, "_poster_title_edit") else "",
                 }
             ),
         )
@@ -388,6 +429,14 @@ class ShelfGalleryDialog(QDialog):
                 card = QFrame()
                 card.setProperty("card", "subtle")
                 card.setFixedWidth(tile_w)
+                card.setCursor(Qt.CursorShape.PointingHandCursor)
+                card.setToolTip(f"{p.display_title}\n2× klik = Pokaż · PPM = szybkie akcje")
+                if p.id is not None and self._on_jump is not None:
+                    card.mouseDoubleClickEvent = lambda _ev, pid=int(p.id): self._jump(pid)  # type: ignore[method-assign]
+                card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                card.customContextMenuRequested.connect(
+                    lambda pos, w=card, perf=p: self._show_tile_menu(w, pos, perf)
+                )
                 cl = QVBoxLayout(card)
                 cl.setContentsMargins(8, 8, 8, 8)
                 cl.setSpacing(4)
@@ -454,6 +503,64 @@ class ShelfGalleryDialog(QDialog):
             self._shelves_layout.addWidget(wrap)
         self._shelves_layout.addStretch()
 
+    def _current_poster_title(self) -> str:
+        raw = self._poster_title_edit.text().strip() if hasattr(self, "_poster_title_edit") else ""
+        return raw or "🪞 Moja Wirtualna Półka — MojePerfumy"
+
+    def _show_tile_menu(self, anchor: QWidget, pos, perfume: Perfume) -> None:
+        from PySide6.QtWidgets import QInputDialog  # noqa: PLC0415
+
+        from src.models import REMAINING_PCT_PRESETS, VALID_TIERS  # noqa: PLC0415
+
+        menu = QMenu(anchor)
+        if perfume.id is not None and self._on_jump is not None:
+            menu.addAction("👁 Pokaż w Kolekcji", lambda: self._jump(int(perfume.id)))
+        if self._on_wear_today is not None:
+            menu.addAction("🧴 Zaloguj noszenie dziś", lambda: self._on_wear_today(perfume))
+        if self._on_set_remaining_pct is not None:
+            rem_m = menu.addMenu("💧 Ustaw poziom płynu %")
+            for pct_val, pct_lbl in REMAINING_PCT_PRESETS:
+                rem_m.addAction(
+                    f"{'✓ ' if perfume.remaining_pct == pct_val else ''}{pct_lbl}",
+                    lambda _=False, v=pct_val: self._on_tile_remaining_changed(perfume, v),
+                )
+
+            def _prompt_pct() -> None:
+                cur_v = int(perfume.remaining_pct) if perfume.remaining_pct is not None else 50
+                val, ok = QInputDialog.getInt(self, "Poziom płynu", "Pozostało (%):", cur_v, 0, 100, 1)
+                if ok:
+                    self._on_tile_remaining_changed(perfume, val)
+
+            rem_m.addSeparator()
+            rem_m.addAction("Własny %...", _prompt_pct)
+        if self._on_set_tier is not None:
+            tier_m = menu.addMenu("🏅 Ustaw Tier")
+            for t_val in VALID_TIERS:
+                tier_m.addAction(
+                    f"{'✓ ' if perfume.tier == t_val else ''}Tier {t_val}",
+                    lambda _=False, t=t_val: self._on_tile_tier_changed(perfume, t),
+                )
+            tier_m.addSeparator()
+            tier_m.addAction("✕ Wyczyść tier", lambda: self._on_tile_tier_changed(perfume, ""))
+        if self._on_send_to_arena is not None:
+            menu.addAction("⚔️ Wyślij do Areny", lambda: (self._on_send_to_arena(perfume), self.accept()))
+        if self._on_open_decant_studio is not None:
+            menu.addAction("🧪 Wystaw w Straganie", lambda: (self._on_open_decant_studio(perfume), self.accept()))
+        if not menu.isEmpty():
+            menu.exec(anchor.mapToGlobal(pos))
+
+    def _on_tile_remaining_changed(self, perfume: Perfume, pct: int | None) -> None:
+        if self._on_set_remaining_pct is not None:
+            self._on_set_remaining_pct(perfume, pct)
+            perfume.remaining_pct = pct
+            self._render_shelves()
+
+    def _on_tile_tier_changed(self, perfume: Perfume, tier: str) -> None:
+        if self._on_set_tier is not None:
+            self._on_set_tier(perfume, tier)
+            perfume.tier = tier
+            self._render_shelves()
+
     def _jump(self, pid: int) -> None:
         if self._on_jump is not None:
             self._on_jump(pid)
@@ -466,7 +573,7 @@ class ShelfGalleryDialog(QDialog):
             if hasattr(self, "_status_lbl"):
                 self._status_lbl.setText("⚠ Brak flakonów do skopiowania.")
             return
-        img = render_shelf_poster_png(items, group_by=mode, palette=self._palette)
+        img = render_shelf_poster_png(items, group_by=mode, title=self._current_poster_title(), palette=self._palette)
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setImage(img)
@@ -481,7 +588,7 @@ class ShelfGalleryDialog(QDialog):
             path = f"{path}.png"
         mode = str(self._group_combo.currentData() or "tier")
         items = self._filtered_items()
-        img = render_shelf_poster_png(items, group_by=mode, palette=self._palette)
+        img = render_shelf_poster_png(items, group_by=mode, title=self._current_poster_title(), palette=self._palette)
         ok = img.save(path, "PNG")
         if hasattr(self, "_status_lbl"):
             self._status_lbl.setText(

@@ -11,7 +11,11 @@ from src.backup_merge import merge_worker_result
 from src.enrichment import open_external_url
 from src.models import PARFUMO_METRIC_ATTRS, Perfume
 from src.name_cleaner import extract_supported_urls_from_text
-from src.parfumo_bridge import DEFAULT_BRIDGE_PORT, match_perfume_for_bridge
+from src.parfumo_bridge import (
+    DEFAULT_BRIDGE_PORT,
+    match_perfume_for_bridge,
+    normalize_parfumo_match_key,
+)
 from src.ui.parfumo_sync_dialog import FragranticaAutoSyncDialog, ParfumoAutoSyncDialog
 from src.ui.widgets import PixmapCache, show_plain_message
 
@@ -330,13 +334,46 @@ class MainWindowSyncMixin:
                 return
             fresh = reloaded
 
+        prev_parfumo_state: dict[str, object] | None = None
+        is_different_parf = False
+        new_url = str(parsed.get("parfumo_url") or "").strip()
+        if perfume_id == 0 and is_active_profile:
+            old_pkey = normalize_parfumo_match_key(fresh.parfumo_url) if fresh.parfumo_url else ""
+            new_pkey = normalize_parfumo_match_key(new_url) if new_url else ""
+            urls_differ = (
+                bool(old_pkey and new_pkey and old_pkey != new_pkey)
+                if (old_pkey and new_pkey)
+                else (
+                    bool(fresh.parfumo_url and new_url)
+                    and fresh.parfumo_url.rstrip("/").casefold() != new_url.rstrip("/").casefold()
+                )
+            )
+            if urls_differ:
+                is_different_parf = True
+                reply = show_plain_message(
+                    self,  # type: ignore[arg-type]
+                    "Inny adres Parfumo",
+                    f"Odebrana strona ({new_url}) ma inny link niż zaznaczony zapach „{fresh.display_title}”.\nCzy na pewno nadpisać jego dane Parfumo?",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    default_button=QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+            prev_parfumo_state = {
+                "parfumo_url": fresh.parfumo_url,
+                "enrichment_sources": list(fresh.enrichment_sources),
+                "enrichment_status": fresh.enrichment_status,
+                "enrichment_error": fresh.enrichment_error,
+                "metrics": {attr: getattr(fresh.metrics, attr) for attr in PARFUMO_METRIC_ATTRS},
+            }
+
         saved_metrics = 0
         for attr in PARFUMO_METRIC_ATTRS:
             val = parsed.get(attr)
             if val is not None:
                 setattr(fresh.metrics, attr, val)
                 saved_metrics += 1
-        new_url = str(parsed.get("parfumo_url") or "").strip()
         if new_url:
             fresh.parfumo_url = new_url
         if (saved_metrics > 0 or new_url) and "Parfumo" not in fresh.enrichment_sources:
@@ -351,7 +388,23 @@ class MainWindowSyncMixin:
             self._sync_single_perfume_in_ui(fresh, external_only=True, sync_parfumo=True)
             self._mark_secondary_tabs_dirty()
             if perfume_id == 0:
-                self.show_toast(f"✓ Zapisano oceny Parfumo: {fresh.display_title}")
+                if prev_parfumo_state is not None and hasattr(self, "_push_undo"):
+                    undo_entry: dict[str, object] = {
+                        "kind": "parfumo_snapshot",
+                        "perfume_id": int(fresh.id),
+                        "list_type": fresh.list_type,
+                        "prev_state": prev_parfumo_state,
+                    }
+                    self._push_undo(undo_entry)  # type: ignore[attr-defined]
+                    prefix = "✓ Nadpisano dane Parfumo" if is_different_parf else "✓ Zapisano oceny Parfumo"
+                    self.show_toast(
+                        f"{prefix}: {fresh.display_title}",
+                        duration_ms=6000,
+                        action_label="↩ Cofnij",
+                        on_action=lambda e=undo_entry: self._undo_specific_entry(e),  # type: ignore[attr-defined]
+                    )
+                else:
+                    self.show_toast(f"✓ Zapisano oceny Parfumo: {fresh.display_title}")
 
     def _on_bridge_fragrantica_data(self, perfume_id: int, profile_id: int, parsed: dict) -> None:
         if self._logged_out and perfume_id <= 0:
@@ -443,9 +496,20 @@ class MainWindowSyncMixin:
                 return
             fresh = reloaded
 
+        frag_undo_entry: dict[str, object] | None = None
         if is_different_frag:
+            import copy  # noqa: PLC0415
+
             from src.backup_merge import is_custom_cover_path  # noqa: PLC0415
 
+            if hasattr(self, "_push_undo"):
+                frag_undo_entry = {
+                    "kind": "full_perfume_snapshot",
+                    "perfume_id": int(fresh.id),
+                    "list_type": fresh.list_type,
+                    "snapshot": copy.deepcopy(fresh),
+                }
+                self._push_undo(frag_undo_entry)  # type: ignore[attr-defined]
             custom_cover = fresh.image_local_path if is_custom_cover_path(fresh.image_local_path) else ""
             fresh.clear_fragrantica_fields()
             if custom_cover:
@@ -473,7 +537,14 @@ class MainWindowSyncMixin:
             if fresh.list_type == "owned" and hasattr(self, "_shop_tab"):
                 self._shop_tab.invalidate_taste_cache()
             self._mark_secondary_tabs_dirty()
-            if perfume_id == 0:
+            if frag_undo_entry is not None:
+                self.show_toast(
+                    f"✓ Nadpisano dane Fragrantica: {fresh.display_title}",
+                    duration_ms=6000,
+                    action_label="↩ Cofnij",
+                    on_action=lambda e=frag_undo_entry: self._undo_specific_entry(e),  # type: ignore[attr-defined]
+                )
+            elif perfume_id == 0:
                 self.show_toast(f"✓ Zapisano dane Fragrantica: {fresh.display_title}")
 
     def _on_parfumo_sync_progress(self, done: int, total: int, label: str) -> None:

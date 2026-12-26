@@ -44,6 +44,8 @@ class DeclutterDialog(QDialog):
         arena_stats_by_id: dict[int, PerfumeRatingStats] | None = None,
         on_toggle_sell_tag: Callable[[int], bool] | None = None,
         on_open_decant_studio: Callable[[], None] | None = None,
+        on_dispose_bottle: Callable[[Perfume], bool] | None = None,
+        on_bulk_create_decant_drafts: Callable[[list[int]], None] | None = None,
         get_setting_cb: Callable[[str, str], str] | None = None,
         set_setting_cb: Callable[[str, str], None] | None = None,
         settings_key: str = "declutter_prefs",
@@ -58,6 +60,8 @@ class DeclutterDialog(QDialog):
         self._arena_stats = arena_stats_by_id or {}
         self._on_toggle_sell_tag = on_toggle_sell_tag
         self._on_open_decant_studio = on_open_decant_studio
+        self._on_dispose_bottle = on_dispose_bottle
+        self._on_bulk_create_decant_drafts = on_bulk_create_decant_drafts
         self._get_setting_cb = get_setting_cb
         self._set_setting_cb = set_setting_cb
         self._settings_key = settings_key
@@ -188,6 +192,14 @@ class DeclutterDialog(QDialog):
         btn_row.addWidget(self._btn_bulk_undo)
         btn_row.addWidget(self._btn_copy_sell)
         btn_row.addWidget(self._btn_copy_sell_csv)
+        if self._on_bulk_create_decant_drafts is not None:
+            self._btn_bulk_stragan = QPushButton("🧪 Utwórz oferty w Straganie (0)")
+            self._btn_bulk_stragan.setAutoDefault(False)
+            self._btn_bulk_stragan.setToolTip(
+                "Dla flakonów oznaczonych tagiem „Do sprzedaży” tworzy szkice ofert w Straganie i otwiera Decant Studio"
+            )
+            self._btn_bulk_stragan.clicked.connect(self._on_bulk_stragan_clicked)
+            btn_row.addWidget(self._btn_bulk_stragan)
         if self._on_open_decant_studio is not None:
             btn_dec = QPushButton("🧪 Stragan")
             btn_dec.setAutoDefault(False)
@@ -420,6 +432,13 @@ class DeclutterDialog(QDialog):
                 btn_dec_card.setToolTip("Wystaw część tego flakonu jako odlewkę w Straganie")
                 btn_dec_card.clicked.connect(lambda _=False, i=pid: self._pick("decant", i))
                 cl.addWidget(btn_dec_card)
+            if self._on_dispose_bottle is not None and pid > 0:
+                btn_disp = QPushButton("💸 Sprzedano / Oddano")
+                btn_disp.setProperty("variant", "chip")
+                btn_disp.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_disp.setToolTip("Zaksięguj sprzedaż lub oddanie w Księdze Transakcji w 1 kroku")
+                btn_disp.clicked.connect(lambda _=False, perf=p: self._on_dispose_card_clicked(perf))
+                cl.addWidget(btn_disp)
             cl.addWidget(btn_arena)
             box.addWidget(card)
         if not show_all and len(filtered) > 40:
@@ -526,12 +545,29 @@ class DeclutterDialog(QDialog):
             return
         self._update_copy_sell_button()
 
+    def _on_dispose_card_clicked(self, perfume: Perfume) -> None:
+        if self._on_dispose_bottle is not None and self._on_dispose_bottle(perfume):
+            self._owned = [x for x in self._owned if x.id != perfume.id]
+            if perfume.id is not None:
+                self._sell_tagged_ids.discard(int(perfume.id))
+            self._refresh()
+
+    def _on_bulk_stragan_clicked(self) -> None:
+        if self._on_bulk_create_decant_drafts is None or not self._sell_tagged_ids:
+            return
+        pids = sorted(self._sell_tagged_ids)
+        self._on_bulk_create_decant_drafts(pids)
+        self.accept()
+
     def _update_copy_sell_button(self) -> None:
         count = len(self._sell_tagged_ids)
         self._btn_copy_sell.setText(f"📋 Kopiuj listę „Do sprzedaży” ({count})")
         self._btn_copy_sell.setEnabled(count > 0)
         if hasattr(self, "_btn_copy_sell_csv"):
             self._btn_copy_sell_csv.setEnabled(count > 0)
+        if hasattr(self, "_btn_bulk_stragan"):
+            self._btn_bulk_stragan.setText(f"🧪 Utwórz oferty w Straganie ({count})")
+            self._btn_bulk_stragan.setEnabled(count > 0)
 
     def _ordered_sell_perfumes(self) -> list[Perfume]:
         raw_q = self._search_edit.text() if hasattr(self, "_search_edit") else ""

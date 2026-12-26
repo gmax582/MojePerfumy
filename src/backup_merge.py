@@ -367,6 +367,8 @@ class ExtrasImportPlan:
     notes_to_add: list[PerfumeNoteEntry] = field(default_factory=list)
     # Mapa: indeks w notes_to_add -> indeks nowo dodawanej sesji w sessions_to_add (odtwarza session_id)
     note_session_indices: dict[int, int] = field(default_factory=dict)
+    # Mapa: indeks w notes_to_add -> słownik pogody (opcjonalne pole weather z kopii JSON)
+    note_weather_by_index: dict[int, dict[str, object]] = field(default_factory=dict)
     unmatched_sessions: int = 0
     unmatched_notes: int = 0
 
@@ -547,6 +549,7 @@ def plan_extras_import(
     existing_note_content_sigs = {(n.perfume_id, n.entry_type, n.content) for n in existing_notes}
     notes_to_add: list[PerfumeNoteEntry] = []
     note_session_indices: dict[int, int] = {}
+    note_weather_by_index: dict[int, dict[str, object]] = {}
     unmatched_notes = 0
     for rn in raw_notes:
         if not isinstance(rn, dict):
@@ -574,6 +577,18 @@ def plan_extras_import(
                 resolved_session_id = target_val
             else:
                 note_session_indices[len(notes_to_add)] = target_val
+        raw_weather = rn.get("weather")
+        if isinstance(raw_weather, dict) and raw_weather.get("temp_c") is not None:
+            try:
+                hum_raw = raw_weather.get("humidity_pct")
+                note_weather_by_index[len(notes_to_add)] = {
+                    "temp_c": float(raw_weather["temp_c"]),
+                    "humidity_pct": float(hum_raw) if hum_raw is not None else None,
+                    "condition": str(raw_weather.get("condition") or "")[:80],
+                    "location_name": str(raw_weather.get("location_name") or "")[:120],
+                }
+            except (TypeError, ValueError):
+                pass
         notes_to_add.append(
             PerfumeNoteEntry(
                 perfume_id=pid,
@@ -590,6 +605,7 @@ def plan_extras_import(
         sessions_to_add=sessions_to_add,
         notes_to_add=notes_to_add,
         note_session_indices=note_session_indices,
+        note_weather_by_index=note_weather_by_index,
         unmatched_sessions=unmatched_sessions,
         unmatched_notes=unmatched_notes,
     )

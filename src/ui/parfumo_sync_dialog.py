@@ -434,6 +434,19 @@ class _BaseBrowserAutoSyncDialog(QDialog):
             self._excluded_pids.add(pid_int)
         self._recompute_selection()
 
+    @staticmethod
+    def _qualification_reason(p: Perfume) -> str:
+        missing: list[str] = []
+        if not p.parfumo_url:
+            missing.append("brak URL")
+        if p.metrics.parfumo_scent is None and p.metrics.parfumo_longevity is None:
+            missing.append("brak ocen")
+        elif p.metrics.parfumo_masculine is None or p.metrics.parfumo_modern is None:
+            missing.append("brak % stylu")
+        if not p.image_local_path:
+            missing.append("brak zdjęcia")
+        return ", ".join(missing)
+
     def _filter_queue_list(self) -> None:
         q = self._queue_search.text().strip().casefold() if hasattr(self, "_queue_search") else ""
         for i in range(self._queue_list.count()):
@@ -516,12 +529,18 @@ class _BaseBrowserAutoSyncDialog(QDialog):
                     pid = int(p.id)  # type: ignore[arg-type]
                     mode_tag = "🔗" if url else "🔍"
                     suffix = " (poza limitem)" if pid in over_limit_pids else ""
-                    li = QListWidgetItem(f"{mode_tag} {p.display_title}{suffix}")
+                    reason_lbl = self._qualification_reason(p)
+                    reason_sfx = f" · {reason_lbl}" if reason_lbl else ""
+                    li = QListWidgetItem(f"{mode_tag} {p.display_title}{reason_sfx}{suffix}")
                     li.setData(Qt.ItemDataRole.UserRole, pid)
                     li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                     li.setCheckState(Qt.CheckState.Unchecked if pid in self._excluded_pids else Qt.CheckState.Checked)
+                    tip_parts = [f"Docelowo: {url}" if url else "Wyszukiwanie po nazwie"]
+                    if reason_lbl:
+                        tip_parts.append(f"Powód: {reason_lbl}")
                     if pid in over_limit_pids:
-                        li.setToolTip("Poza aktualnym limitem partii — zwiększ limit lub odhacz wcześniejszą pozycję.")
+                        tip_parts.append("Poza aktualnym limitem partii — zwiększ limit lub odhacz wcześniejszą pozycję.")
+                    li.setToolTip("\n".join(tip_parts))
                     self._queue_list.addItem(li)
                 self._queue_sig = new_sig
             else:
@@ -533,20 +552,24 @@ class _BaseBrowserAutoSyncDialog(QDialog):
                     p, url = candidates[i]
                     mode_tag = "🔗" if url else "🔍"
                     suffix = " (poza limitem)" if pid_val in over_limit_pids else ""
-                    li.setText(f"{mode_tag} {p.display_title}{suffix}")
+                    reason_lbl = self._qualification_reason(p)
+                    reason_sfx = f" · {reason_lbl}" if reason_lbl else ""
+                    li.setText(f"{mode_tag} {p.display_title}{reason_sfx}{suffix}")
                     li.setCheckState(Qt.CheckState.Unchecked if pid_val in self._excluded_pids else Qt.CheckState.Checked)
-                    li.setToolTip(
-                        "Poza aktualnym limitem partii — zwiększ limit lub odhacz wcześniejszą pozycję."
-                        if pid_val in over_limit_pids
-                        else ""
-                    )
+                    tip_parts = [f"Docelowo: {url}" if url else "Wyszukiwanie po nazwie"]
+                    if reason_lbl:
+                        tip_parts.append(f"Powód: {reason_lbl}")
+                    if pid_val in over_limit_pids:
+                        tip_parts.append("Poza aktualnym limitem partii — zwiększ limit lub odhacz wcześniejszą pozycję.")
+                    li.setToolTip("\n".join(tip_parts))
         finally:
             self._rebuilding_queue = False
         self._filter_queue_list()
 
         self.selected_items = items
         has_candidates = bool(candidates)
-        self._btn_queue_all.setEnabled(has_candidates and bool(self._excluded_pids))
+        cand_pids = {int(p.id) for p, _u in candidates if p.id is not None}
+        self._btn_queue_all.setEnabled(has_candidates and bool(self._excluded_pids & cand_pids))
         self._btn_queue_none.setEnabled(has_candidates and bool(included_pids or over_limit_pids))
 
         if not items:

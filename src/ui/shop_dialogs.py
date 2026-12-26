@@ -193,9 +193,14 @@ class ShopEditorDialog(QDialog):
 
             self.saved_store_url = validate_shop_store_url(self.url_edit.text())
         except ValueError as exc:
-            self._error_lbl.setText(str(exc))
+            err_txt = str(exc)
+            self._error_lbl.setText(err_txt)
             self._error_lbl.show()
-            self.notes_edit.setFocus()
+            if "url" in err_txt.casefold() or "http" in err_txt.casefold() or "adres" in err_txt.casefold():
+                self.url_edit.setFocus()
+                self.url_edit.selectAll()
+            else:
+                self.notes_edit.setFocus()
             return
         self.saved_name = clean_name
         self.saved_shipping_cost_pln = round(float(self.shipping_spin.value()), 2)
@@ -345,6 +350,7 @@ class PasteShopOfferDialog(QDialog):
         existing_shop_perfumes: list[Perfume] | None = None,
         get_setting_cb: Callable[[str, str], str] | None = None,
         set_setting_cb: Callable[[str, str], None] | None = None,
+        profile_id: int | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -354,6 +360,7 @@ class PasteShopOfferDialog(QDialog):
         self._existing_shop_perfumes: list[Perfume] = list(existing_shop_perfumes or [])
         self._get_setting = get_setting_cb
         self._set_setting = set_setting_cb
+        self._profile_id = profile_id
         self._has_shop_picker = shops is not None
         self._shops: list[Shop] = list(shops or [])
         self._shops_by_id: dict[int, Shop] = {int(s.id): s for s in self._shops if s.id is not None}
@@ -363,6 +370,9 @@ class PasteShopOfferDialog(QDialog):
         self._skip_flags: list[bool] = []  # True = pomiń duplikat, False = zachowaj (użytkownik odznaczył)
         self._manual_keep_keys: set[tuple[str, str]] = set()
         self._excluded_kept_keys: set[tuple[str, str]] = set()
+        self._kept_undo_stack: list[tuple[list[CleanedPerfumeEntry], set[tuple[str, str]]]] = []
+        self._has_manual_edits = False
+        self._syncing_filter_controls = False
         self._updating_dups_table = False
         self._updating_kept_table = False
         self._total_input = 0
@@ -464,7 +474,10 @@ class PasteShopOfferDialog(QDialog):
         self._mode_combo.addItem("Inteligentny (Zalecany)", "smart")
         self._mode_combo.addItem("Ścisły", "strict")
         self._mode_combo.addItem("Agresywny", "aggressive")
-        self._mode_combo.currentIndexChanged.connect(self._recompute_preview)
+        saved_mode = self._load_str_pref("paste_shop_mode", "smart")
+        if (m_idx := self._mode_combo.findData(saved_mode)) >= 0:
+            self._mode_combo.setCurrentIndex(m_idx)
+        self._mode_combo.currentIndexChanged.connect(self._on_pref_or_filter_changed)
         text_hdr_row.addWidget(btn_paste_txt)
         text_hdr_row.addWidget(btn_load_txt)
         text_hdr_row.addStretch()
@@ -479,7 +492,7 @@ class PasteShopOfferDialog(QDialog):
             "2. Dior Sauvage EDP (5ml odlewka) - 29 zł\n"
             "3. Parfums de Marly Layton 125ml - 789 zł"
         )
-        self._text_edit.textChanged.connect(self._timer.start)
+        self._text_edit.textChanged.connect(self._on_raw_text_changed)
         root.addWidget(self._text_edit, 1)
 
         opts = QFrame()
@@ -494,7 +507,7 @@ class PasteShopOfferDialog(QDialog):
             else "Zastąp obecną ofertę sklepu"
         )
         self._chk_replace.setChecked(False)
-        self._chk_replace.toggled.connect(self._recompute_preview)
+        self._chk_replace.toggled.connect(self._on_pref_or_filter_changed)
 
         self._chk_skip_owned = QCheckBox("Pomiń perfumy, które już mam w Mojej Kolekcji")
         self._chk_skip_owned.setChecked(self._load_bool_pref("paste_shop_skip_owned", True))
@@ -568,6 +581,24 @@ class PasteShopOfferDialog(QDialog):
         self._kept_hdr = set_plain_text_format(QLabel("✓ Pozycje do zapisania (0):"))
         self._kept_hdr.setProperty("tone", "success")
         self._kept_hdr.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
+        kept_hdr_row = QHBoxLayout()
+        kept_hdr_row.setSpacing(6)
+        kept_hdr_row.addWidget(self._kept_hdr, 1)
+        self._kept_search = QLineEdit()
+        self._kept_search.setPlaceholderText("🔎 Filtruj...")
+        self._kept_search.setClearButtonEnabled(True)
+        self._kept_search.setMaximumWidth(200)
+        self._kept_search.textChanged.connect(self._apply_kept_search_filter)
+        self._btn_kept_remove = QPushButton("🗑 Usuń zaznaczone")
+        self._btn_kept_remove.setAutoDefault(False)
+        self._btn_kept_remove.clicked.connect(self._remove_selected_kept_rows)
+        self._btn_kept_undo = QPushButton("↩ Cofnij")
+        self._btn_kept_undo.setAutoDefault(False)
+        self._btn_kept_undo.clicked.connect(self._undo_kept_change)
+        self._btn_kept_undo.hide()
+        kept_hdr_row.addWidget(self._kept_search)
+        kept_hdr_row.addWidget(self._btn_kept_remove)
+        kept_hdr_row.addWidget(self._btn_kept_undo)
         self._kept_table = QTableWidget(0, 5)
         self._kept_table.setHorizontalHeaderLabels(["Nazwa", "Pojemność", "Forma", "Cena", "zł/100ml"])
         self._kept_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -575,6 +606,9 @@ class PasteShopOfferDialog(QDialog):
         self._kept_table.verticalHeader().setVisible(False)
         self._kept_table.setMinimumHeight(110)
         self._kept_table.setSortingEnabled(True)
+        from src.ui.bulk_import_tab import _ItemKindDelegate  # noqa: PLC0415
+
+        self._kept_table.setItemDelegateForColumn(2, _ItemKindDelegate(self._kept_table))
         kh = self._kept_table.horizontalHeader()
         kh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         kh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -582,7 +616,22 @@ class PasteShopOfferDialog(QDialog):
         kh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         kh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self._kept_table.itemChanged.connect(self._on_kept_item_changed)
-        kbl.addWidget(self._kept_hdr)
+        self._manual_edits_banner = QWidget()
+        mbl = QHBoxLayout(self._manual_edits_banner)
+        mbl.setContentsMargins(0, 0, 0, 0)
+        self._manual_edits_lbl = QLabel(
+            "⚠ Masz ręczne poprawki w tabeli — zmiana tekstu nie nadpisała ich automatycznie."
+        )
+        self._manual_edits_lbl.setProperty("tone", "warning")
+        self._manual_edits_lbl.setWordWrap(True)
+        self._btn_reparse_kept = QPushButton("↺ Przeparsuj")
+        self._btn_reparse_kept.setAutoDefault(False)
+        self._btn_reparse_kept.clicked.connect(self._force_reparse_preview)
+        mbl.addWidget(self._manual_edits_lbl, 1)
+        mbl.addWidget(self._btn_reparse_kept)
+        self._manual_edits_banner.hide()
+        kbl.addWidget(self._manual_edits_banner)
+        kbl.addLayout(kept_hdr_row)
         kbl.addWidget(self._kept_table)
         self._kept_box.hide()
         self._preview_split.addWidget(self._kept_box)
@@ -596,6 +645,9 @@ class PasteShopOfferDialog(QDialog):
         self._dups_space_sc = QShortcut(QKeySequence(Qt.Key.Key_Space), self._dups_table)
         self._dups_space_sc.setContext(Qt.ShortcutContext.WidgetShortcut)
         self._dups_space_sc.activated.connect(self._toggle_selected_dup_rows)
+        self._kept_undo_sc = QShortcut(QKeySequence.StandardKey.Undo, self)
+        self._kept_undo_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._kept_undo_sc.activated.connect(self._on_kept_undo_shortcut)
         dl.addWidget(self._dups_table)
         self._dups_box.hide()
         self._preview_split.addWidget(self._dups_box)
@@ -623,21 +675,75 @@ class PasteShopOfferDialog(QDialog):
         if self._has_shop_picker:
             self._on_shop_target_changed()
 
+    def _pref_key(self, base_key: str) -> str:
+        from src.ui.saved_views import profile_pref_key  # noqa: PLC0415
+
+        return profile_pref_key(base_key, self._profile_id)
+
+    def _load_str_pref(self, key: str, default: str) -> str:
+        from src.ui.saved_views import read_profile_pref  # noqa: PLC0415
+
+        val = read_profile_pref(self._get_setting, key, self._profile_id, default)
+        return val if val else default
+
     def _load_bool_pref(self, key: str, default: bool) -> bool:
-        if self._get_setting is None:
-            return default
-        raw = self._get_setting(key, "1" if default else "0")
+        from src.ui.saved_views import read_profile_pref  # noqa: PLC0415
+
+        raw = read_profile_pref(self._get_setting, key, self._profile_id, "1" if default else "0")
         return raw == "1"
 
     def _save_prefs(self) -> None:
         if self._set_setting is None:
             return
-        self._set_setting("paste_shop_skip_owned", "1" if self._chk_skip_owned.isChecked() else "0")
-        self._set_setting("paste_shop_skip_wl", "1" if self._chk_skip_wishlist.isChecked() else "0")
-        self._set_setting("paste_shop_skip_internal", "1" if self._chk_skip_internal.isChecked() else "0")
-        self._set_setting("paste_shop_auto_enrich", "1" if self._chk_auto_enrich.isChecked() else "0")
+        self._set_setting(self._pref_key("paste_shop_skip_owned"), "1" if self._chk_skip_owned.isChecked() else "0")
+        self._set_setting(self._pref_key("paste_shop_skip_wl"), "1" if self._chk_skip_wishlist.isChecked() else "0")
+        self._set_setting(self._pref_key("paste_shop_skip_internal"), "1" if self._chk_skip_internal.isChecked() else "0")
+        self._set_setting(self._pref_key("paste_shop_auto_enrich"), "1" if self._chk_auto_enrich.isChecked() else "0")
+        if hasattr(self, "_mode_combo"):
+            self._set_setting(self._pref_key("paste_shop_mode"), str(self._mode_combo.currentData() or "smart"))
+
+    def _snapshot_filter_state(self) -> tuple[bool, bool, bool, bool, int]:
+        return (
+            self._chk_replace.isChecked(),
+            self._chk_skip_owned.isChecked(),
+            self._chk_skip_wishlist.isChecked(),
+            self._chk_skip_internal.isChecked(),
+            self._mode_combo.currentIndex() if hasattr(self, "_mode_combo") else 0,
+        )
+
+    def _restore_filter_state(self, st: tuple[bool, bool, bool, bool, int]) -> None:
+        self._syncing_filter_controls = True
+        try:
+            self._chk_replace.setChecked(st[0])
+            self._chk_skip_owned.setChecked(st[1])
+            self._chk_skip_wishlist.setChecked(st[2])
+            self._chk_skip_internal.setChecked(st[3])
+            if hasattr(self, "_mode_combo"):
+                self._mode_combo.setCurrentIndex(st[4])
+        finally:
+            self._syncing_filter_controls = False
+
+    def _confirm_discard_manual_edits(self) -> bool:
+        if not (self._has_manual_edits and self._kept_entries):
+            return True
+        reply = show_plain_message(
+            self,
+            "Nadpisać ręczne poprawki?",
+            "Zmiana opcji lub wklejenie nowej listy przeliczy podgląd od nowa i zastąpi ręczne poprawki w tabeli.\nKontynuować?",
+            icon=QMessageBox.Icon.Question,
+            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            default_button=QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
 
     def _on_pref_or_filter_changed(self) -> None:
+        if self._syncing_filter_controls:
+            return
+        if self._text_edit.toPlainText().strip() and not self._confirm_discard_manual_edits():
+            prev = getattr(self, "_last_filter_state", None)
+            if prev is not None:
+                self._restore_filter_state(prev)
+            return
         self._save_prefs()
         self._recompute_preview()
 
@@ -666,7 +772,47 @@ class PasteShopOfferDialog(QDialog):
                 else f"Zastąp obecną ofertę sklepu „{safe_name}”"
             )
         if self._text_edit.toPlainText().strip():
-            self._recompute_preview()
+            if self._has_manual_edits and self._kept_entries:
+                self._rematch_duplicates_preserving_kept()
+            else:
+                self._recompute_preview()
+
+    def _on_raw_text_changed(self) -> None:
+        if self._has_manual_edits and self._kept_entries:
+            if hasattr(self, "_manual_edits_banner"):
+                self._manual_edits_banner.show()
+            return
+        self._timer.start()
+
+    def _force_reparse_preview(self) -> None:
+        if hasattr(self, "_manual_edits_banner"):
+            self._manual_edits_banner.hide()
+        self._recompute_preview()
+
+    def _rematch_duplicates_preserving_kept(self) -> None:
+        raw = self._text_edit.toPlainText()
+        target_shop_items = self._current_target_shop_items()
+        mode = str(self._mode_combo.currentData() or "smart") if hasattr(self, "_mode_combo") else "smart"
+        report = deduplicate_store_list(
+            raw,
+            self._owned if self._chk_skip_owned.isChecked() else (),
+            wishlist_perfumes=self._wishlist if self._chk_skip_wishlist.isChecked() else (),
+            remove_wishlist_duplicates=self._chk_skip_wishlist.isChecked(),
+            remove_internal_duplicates=self._chk_skip_internal.isChecked(),
+            target_shop_perfumes=target_shop_items,
+            mode=mode,
+        )
+        self._removed_matches = list(report.removed)
+        self._skip_flags = [self._match_key(m) not in self._manual_keep_keys for m in self._removed_matches]
+        self._render_duplicates_table()
+        self._render_kept_table()
+        self._update_summary_counts()
+
+    def _on_kept_undo_shortcut(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            return
+        self._undo_kept_change()
 
     def _current_target_shop_items(self) -> list[Perfume]:
         if not self._existing_shop_perfumes or self._chk_replace.isChecked():
@@ -689,10 +835,17 @@ class PasteShopOfferDialog(QDialog):
         cb = QApplication.clipboard()
         txt = cb.text() if cb is not None else ""
         if txt.strip():
+            if self._text_edit.toPlainText().strip() and not self._confirm_discard_manual_edits():
+                return
+            self._has_manual_edits = False
+            if hasattr(self, "_manual_edits_banner"):
+                self._manual_edits_banner.hide()
             self._text_edit.setPlainText(txt)
             self._recompute_preview()
 
     def _load_text_file(self) -> None:
+        if self._text_edit.toPlainText().strip() and not self._confirm_discard_manual_edits():
+            return
         path_str, _flt = QFileDialog.getOpenFileName(
             self,
             "Wczytaj ofertę sklepu",
@@ -753,6 +906,10 @@ class PasteShopOfferDialog(QDialog):
         # Zachowaj ręcznie odznaczone wiersze przy zmianie opcji filtrowania
         self._skip_flags = [self._match_key(m) not in self._manual_keep_keys for m in self._removed_matches]
         self._total_input = report.total_input
+        self._has_manual_edits = False
+        if hasattr(self, "_manual_edits_banner"):
+            self._manual_edits_banner.hide()
+        self._last_filter_state = self._snapshot_filter_state()
         self._render_duplicates_table()
         self._render_kept_table()
         self._update_summary_counts()
@@ -812,6 +969,22 @@ class PasteShopOfferDialog(QDialog):
             self._kept_table.setSortingEnabled(was_sorting)
             self._kept_table.setUpdatesEnabled(True)
             self._updating_kept_table = False
+        self._apply_kept_search_filter()
+
+    def _apply_kept_search_filter(self) -> None:
+        if not hasattr(self, "_kept_search"):
+            return
+        from src.collection_filter import matches_parsed_query  # noqa: PLC0415
+
+        q = self._kept_search.text().strip()
+        for row in range(self._kept_table.rowCount()):
+            c0 = self._kept_table.item(row, 0)
+            entry = c0.data(Qt.ItemDataRole.UserRole) if c0 is not None else None
+            if isinstance(entry, CleanedPerfumeEntry):
+                hay = f"{c0.text() if c0 is not None else ''} {entry.extracted_volume or ''} {entry.extracted_kind or ''} {entry.extracted_price or ''} {entry.raw_line or ''}"
+            else:
+                hay = c0.text() if c0 is not None else ""
+            self._kept_table.setRowHidden(row, bool(q and not matches_parsed_query(hay, q)))
 
     def _on_kept_item_changed(self, item: QTableWidgetItem) -> None:
         if self._updating_kept_table:
@@ -823,29 +996,83 @@ class PasteShopOfferDialog(QDialog):
             return
         col = item.column()
         val = item.text().strip()
-        if col == 0:
-            clean_val = val.removeprefix("↩ ").strip()
-            if clean_val:
+        was_sorting = self._kept_table.isSortingEnabled()
+        self._kept_table.setSortingEnabled(False)
+        try:
+            if col == 0:
+                clean_val = val.removeprefix("↩ ").strip()
+                if not clean_val:
+                    self._updating_kept_table = True
+                    try:
+                        item.setText(entry.clean_name)
+                    finally:
+                        self._updating_kept_table = False
+                    return
                 entry.clean_name = clean_val
                 entry.search_query = clean_val
-        elif col == 1:
-            entry.extracted_volume = "" if val == "—" else val
-        elif col == 2:
-            entry.extracted_kind = "" if val == "—" else val
-        elif col == 3:
-            entry.extracted_price = "" if val == "—" else val
-        if col in (1, 3):
-            self._updating_kept_table = True
+                self._has_manual_edits = True
+            elif col == 1:
+                entry.extracted_volume = "" if val == "—" else val
+                self._has_manual_edits = True
+            elif col == 2:
+                entry.extracted_kind = "" if val == "—" else val
+                self._has_manual_edits = True
+            elif col == 3:
+                entry.extracted_price = "" if val == "—" else val
+                self._has_manual_edits = True
+            if col in (1, 3):
+                self._updating_kept_table = True
+                try:
+                    self._kept_table.setItem(row, 4, self._make_p100_item(entry))
+                finally:
+                    self._updating_kept_table = False
+        finally:
+            self._kept_table.setSortingEnabled(was_sorting)
+
+    def _undo_kept_change(self) -> None:
+        if not self._kept_undo_stack:
+            return
+        snap = self._kept_undo_stack.pop()
+        if len(snap) >= 4:
+            prev_kept, prev_excl, prev_skip, prev_manual = snap[:4]
+            self._skip_flags = list(prev_skip)
+            self._manual_keep_keys = set(prev_manual)
+            self._updating_dups_table = True
             try:
-                self._kept_table.setItem(row, 4, self._make_p100_item(entry))
+                for i, flag in enumerate(self._skip_flags):
+                    cell = self._dups_table.item(i, 0)
+                    if cell is not None:
+                        cell.setCheckState(Qt.CheckState.Checked if flag else Qt.CheckState.Unchecked)
+                        cell.setText("Pomiń" if flag else "Zachowaj")
             finally:
-                self._updating_kept_table = False
+                self._updating_dups_table = False
+        else:
+            prev_kept, prev_excl = snap[:2]
+        self._kept_entries = prev_kept
+        self._excluded_kept_keys = prev_excl
+        if hasattr(self, "_btn_kept_undo"):
+            self._btn_kept_undo.setVisible(bool(self._kept_undo_stack))
+        self._render_kept_table()
+        self._update_summary_counts()
 
     def _remove_selected_kept_rows(self) -> None:
         sm = self._kept_table.selectionModel()
-        rows = sorted({idx.row() for idx in sm.selectedRows()}) if sm is not None else []
-        if not rows and self._kept_table.currentRow() >= 0:
+        rows = sorted(
+            {idx.row() for idx in sm.selectedRows() if not self._kept_table.isRowHidden(idx.row())}
+        ) if sm is not None else []
+        if not rows and self._kept_table.currentRow() >= 0 and not self._kept_table.isRowHidden(self._kept_table.currentRow()):
             rows = [self._kept_table.currentRow()]
+        if rows:
+            self._kept_undo_stack.append(
+                (
+                    list(self._kept_entries),
+                    set(self._excluded_kept_keys),
+                    list(self._skip_flags),
+                    set(self._manual_keep_keys),
+                )
+            )
+            if hasattr(self, "_btn_kept_undo"):
+                self._btn_kept_undo.show()
         removed_any = False
         for row in rows:
             c0 = self._kept_table.item(row, 0)
@@ -1021,7 +1248,8 @@ class PasteShopOfferDialog(QDialog):
     def _on_save(self) -> None:
         if self._timer.isActive():
             self._timer.stop()
-            self._recompute_preview()
+            if not self._has_manual_edits:
+                self._recompute_preview()
         final_entries = self._final_entries_to_save()
         if not final_entries:
             return
@@ -1265,6 +1493,10 @@ class CopyShopToProfileDialog(QDialog):
             if self._list_shops_cb is not None:
                 self._target_shops = list(self._list_shops_cb(int(prof.id)))
                 self._target_shops_by_id = {int(s.id): s for s in self._target_shops if s.id is not None}
+                self._on_profile_changed()
+                self._err_lbl.setText("✓ Odblokowano profil — wybierz docelowy sklep i kliknij ponownie.")
+                self._err_lbl.show()
+                return
 
         data = self._shop_combo.currentData()
         mode = str(self._mode_combo.currentData() or "merge_skip_dups")

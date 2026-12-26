@@ -1,6 +1,8 @@
 """Pakiet niestandardowych widgetów PySide6 dla MojePerfumy (kompatybilny re-eksport)."""
 
 from src.ui.widgets.colors import (
+    apply_filtered_empty_state,
+    bind_table_delete_shortcut,
     build_fetch_menu,
     build_reminder_menu,
     clear_layout_widgets,
@@ -55,6 +57,8 @@ __all__ = [
     "PixmapCache",
     "ToastNotification",
     "WearCalendarHeatmap",
+    "apply_filtered_empty_state",
+    "bind_table_delete_shortcut",
     "build_fetch_menu",
     "build_reminder_menu",
     "clear_layout_widgets",

@@ -311,3 +311,29 @@ def extract_concentration_label(text: str) -> str:
         if pat.search(text):
             return label
     return ""
+
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_LEADING_SIGNS = ("=", "+", "-", "@")
+
+
+def is_formula_injection_risk(value: str) -> bool:
+    """Wykrywa próby Formula Injection również poprzedzone dowolną sekwencją białych/niewidocznych znaków Unicode."""
+    if not value:
+        return False
+    if value[0] in _FORMULA_PREFIXES:
+        return True
+    for ch in value:
+        if ch.isspace() or unicodedata.category(ch) in ("Cf", "Cc"):
+            continue
+        return ch in _FORMULA_LEADING_SIGNS
+    return False
+
+
+def sanitize_csv_cell(value: object) -> object:
+    """Chroni arkusze Excel/LibreOffice przed Formula Injection (także z niewidocznymi prefiksami Unicode)."""
+    if not isinstance(value, str) or not value:
+        return value
+    if is_formula_injection_risk(value):
+        return "'" + value
+    return value

@@ -114,6 +114,11 @@ class ShopTab(QWidget):
     dealsCenterRequested = Signal()
     orderOptimizerRequested = Signal()
     smartViewsChanged = Signal(list)  # list[dict] zapisanych presetów widoków
+    seasonThresholdChanged = Signal(int)  # 40 | 50 | 60
+    exportFilteredRequested = Signal(list, str)  # list[Perfume], label
+    shareCardFilteredRequested = Signal(list, str)  # list[Perfume], label
+    shopAutoSortRequested = Signal(str)  # sort_key (trwałe sortowanie jednego sklepu bez filtrów)
+    shopUndoSortRequested = Signal()
 
     def __init__(
         self,
@@ -345,13 +350,19 @@ class ShopTab(QWidget):
         self.sort_combo.addItem("Rok premiery (najnowsze)", "release_year")
         self.sort_combo.addItem("Data dodania (najnowsze)", "created_at")
         self.sort_combo.addItem("Alfabetycznie A→Z", "alpha")
-        self.sort_combo.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
+        self.sort_combo.currentIndexChanged.connect(self._on_shop_sort_selected)
+
+        self.btn_shop_undo_sort = QPushButton("↩ Cofnij sortowanie")
+        self.btn_shop_undo_sort.setToolTip("Przywraca kolejność oferty sklepu sprzed ostatniego auto-sortowania [Ctrl+Z]")
+        self.btn_shop_undo_sort.clicked.connect(self.shopUndoSortRequested.emit)
+        self.btn_shop_undo_sort.hide()
 
         filter_row.addWidget(self.search_edit, 2)
         filter_row.addWidget(self._btn_up)
         filter_row.addWidget(self._btn_down)
         filter_row.addWidget(self._btn_top)
         filter_row.addWidget(self.sort_combo, 1)
+        filter_row.addWidget(self.btn_shop_undo_sort)
         layout.addLayout(filter_row)
 
         adv_host = QWidget()
@@ -373,6 +384,15 @@ class ShopTab(QWidget):
         self.time_filter = QComboBox()
         populate_combo_options(self.time_filter, TIME_OF_DAY_FILTER_OPTIONS, all_label="Pora dnia: wszystkie")
         self.time_filter.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
+
+        self.season_threshold_combo = QComboBox()
+        self.season_threshold_combo.addItem("Próg sez.: ≥60%", 60)
+        self.season_threshold_combo.addItem("Próg sez.: ≥50%", 50)
+        self.season_threshold_combo.addItem("Próg sez.: ≥40%", 40)
+        self.season_threshold_combo.setToolTip(
+            "Minimalny % głosów dla filtru Pory roku i Pory dnia (niższy próg uwzględnia zapachy uniwersalne)"
+        )
+        self.season_threshold_combo.currentIndexChanged.connect(self._on_season_threshold_changed)
 
         self.gender_filter = QComboBox()
         populate_combo_options(self.gender_filter, GENDER_FILTER_OPTIONS, all_label="Płeć: wszystkie")
@@ -399,6 +419,8 @@ class ShopTab(QWidget):
         self.status_filter.addItem("⚔️ Przetestowane w Arenie", "in_arena")
         self.status_filter.addItem("Nieprzetestowane w Arenie", "not_in_arena")
         self.status_filter.addItem("Brak linku / niepobrane", "missing")
+        self.status_filter.addItem("Brak danych Parfumo", "missing_parfumo")
+        self.status_filter.addItem("Brak danych Fragrantica", "missing_fragrantica")
         self.status_filter.currentIndexChanged.connect(lambda: self.apply_filter(emit_if_same_id=False))
 
         self.tag_filter = QComboBox()
@@ -430,6 +452,9 @@ class ShopTab(QWidget):
         copy_menu.addAction("Czyste nazwy", lambda: self._copy_shown_offers("plain"))
         copy_menu.addAction("Nazwy + poj. + cena", lambda: self._copy_shown_offers("details"))
         copy_menu.addAction("Z linkami Fragrantica", lambda: self._copy_shown_offers("links"))
+        copy_menu.addSeparator()
+        copy_menu.addAction("📤 Otwórz widoczne w Eksporcie (CSV / XLSX / MD)...", self._emit_export_filtered)
+        copy_menu.addAction("🖼️ Generuj Kartę PNG z widocznych...", self._emit_share_card_filtered)
         self._btn_copy_filtered.setMenu(copy_menu)
 
         self._btn_select_visible = QPushButton("☑ Zaznacz widoczne")
@@ -466,6 +491,7 @@ class ShopTab(QWidget):
         adv_row.addWidget(self.tier_filter)
         adv_row.addWidget(self.season_filter)
         adv_row.addWidget(self.time_filter)
+        adv_row.addWidget(self.season_threshold_combo)
         adv_row.addWidget(self.gender_filter)
         adv_row.addWidget(self.kind_filter)
         adv_row.addWidget(self.status_filter)
@@ -599,6 +625,31 @@ class ShopTab(QWidget):
         if raw:
             self.quickAddRequested.emit(raw)
 
+    def set_profile_id(self, profile_id: int | None) -> None:
+        self._profile_id = int(profile_id) if profile_id is not None else None
+
+    def set_undo_sort_visible(self, visible: bool) -> None:
+        if hasattr(self, "btn_shop_undo_sort"):
+            self.btn_shop_undo_sort.setVisible(visible)
+
+    def _on_shop_sort_selected(self, idx: int) -> None:
+        key = str(self.sort_combo.currentData() or "")
+        can_auto = (
+            self._active_shop_id is not None
+            and self._active_shop_id != ALL_SHOPS_ID
+            and self.current_shop() is not None
+            and not self._has_active_filters()
+            and not getattr(self, "_view_sort_active", False)
+        )
+        if can_auto and idx > 0 and key:
+            self.sort_combo.blockSignals(True)
+            self.sort_combo.setCurrentIndex(0)
+            self.sort_combo.blockSignals(False)
+            self.shopAutoSortRequested.emit(key)
+            return
+        self._view_sort_active = bool(key)
+        self.apply_filter(emit_if_same_id=False)
+
     def _open_paste_offer_dialog(self) -> None:
         cur = self.current_shop()
         all_shop_items = list(self._get_all_shop()) if self._get_all_shop is not None else list(self._all_shop)
@@ -611,6 +662,7 @@ class ShopTab(QWidget):
             active_shop_id=self._active_shop_id,
             get_setting_cb=self._get_setting_cb,
             set_setting_cb=self._set_setting_cb,
+            profile_id=getattr(self, "_profile_id", None),
             parent=self,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_data is not None:
@@ -660,6 +712,7 @@ class ShopTab(QWidget):
     def set_other_profiles(self, profiles: list[UserProfile]) -> None:
         self._other_profiles = list(profiles)
         self.batch_bar.set_other_profiles(profiles)
+        self.detail_panel.set_other_profiles(profiles)
         self._sync_copy_shop_btn()
 
     def focus_search(self) -> None:
@@ -691,11 +744,49 @@ class ShopTab(QWidget):
         self._saved_views = [dict(v) for v in views if isinstance(v, dict) and v.get("name")][:16]
         self._rebuild_smart_chips()
 
+    def season_threshold_pct(self) -> int:
+        if hasattr(self, "season_threshold_combo"):
+            val = self.season_threshold_combo.currentData()
+            if isinstance(val, int) and val in (40, 50, 60):
+                return val
+        return 60
+
+    def set_season_threshold_pct(self, pct: int, *, emit_signal: bool = False) -> None:
+        if not hasattr(self, "season_threshold_combo"):
+            return
+        norm = int(pct) if int(pct) in (40, 50, 60) else 60
+        idx = self.season_threshold_combo.findData(norm)
+        if idx < 0:
+            return
+        self.season_threshold_combo.blockSignals(not emit_signal)
+        self.season_threshold_combo.setCurrentIndex(idx)
+        self.season_threshold_combo.blockSignals(False)
+        if not emit_signal and (self.season_filter.currentData() or self.time_filter.currentData()):
+            self.apply_filter(emit_if_same_id=False)
+
+    def _on_season_threshold_changed(self) -> None:
+        self.seasonThresholdChanged.emit(self.season_threshold_pct())
+        self.apply_filter(emit_if_same_id=False)
+
+    def _emit_export_filtered(self) -> None:
+        items = list(self._last_shown)
+        cur_shop = self.current_shop()
+        base = f"Sklep: {cur_shop.name}" if cur_shop is not None else "Sklepy"
+        self.exportFilteredRequested.emit(items, f"{base} ({len(items)})")
+
+    def _emit_share_card_filtered(self) -> None:
+        items = list(self._last_shown)
+        cur_shop = self.current_shop()
+        base = f"Oferta — {cur_shop.name}" if cur_shop is not None else "Oferty sklepów"
+        self.shareCardFilteredRequested.emit(items, base)
+
     def _current_filter_config(self) -> dict[str, str]:
+        thr = self.season_threshold_pct()
         return {
             "query": self.search_edit.text().strip(),
             "season": str(self.season_filter.currentData() or ""),
             "time_of_day": str(self.time_filter.currentData() or ""),
+            "season_thr": str(thr) if thr != 60 else "",
             "gender": str(self.gender_filter.currentData() or ""),
             "kind": str(self.kind_filter.currentData() or ""),
             "status": str(self.status_filter.currentData() or ""),
@@ -706,6 +797,11 @@ class ShopTab(QWidget):
             "max_price": (
                 f"{self._max_price_spin.value():.0f}"
                 if (hasattr(self, "_max_price_spin") and self._max_price_spin.value() > 0)
+                else ""
+            ),
+            "shop_id": (
+                str(self._active_shop_id)
+                if (self._active_shop_id is not None and self._active_shop_id != ALL_SHOPS_ID)
                 else ""
             ),
         }
@@ -733,7 +829,8 @@ class ShopTab(QWidget):
             vbtn = QPushButton(f"🔖 {escape_qt_mnemonic(name)}")
             vbtn.setProperty("variant", "chip")
             vbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-            vbtn.setToolTip(format_saved_view_tooltip(view))
+            shop_names_map = {int(s.id): s.name for s in self._shops if s.id is not None}
+            vbtn.setToolTip(format_saved_view_tooltip(view, shop_names_by_id=shop_names_map))
             vbtn.clicked.connect(lambda _=False, v=view: self._apply_saved_view(v))
             vbtn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             vbtn.customContextMenuRequested.connect(
@@ -752,14 +849,30 @@ class ShopTab(QWidget):
 
     def _is_saved_view_active(self, view: dict[str, str]) -> bool:
         cur_cfg = self._current_filter_config()
-        if not any(v for k, v in cur_cfg.items() if k != "sort_key"):
+        if not any(v for k, v in cur_cfg.items() if k not in ("sort_key", "shop_id")):
             return False
-        return all(str(view.get(k) or "") == str(cur_cfg.get(k) or "") for k in cur_cfg)
+        for k in cur_cfg:
+            if k == "shop_id" and not str(view.get("shop_id") or ""):
+                continue
+            if str(view.get(k) or "") != str(cur_cfg.get(k) or ""):
+                return False
+        return True
 
     def _apply_saved_view(self, cfg: dict[str, str]) -> None:
         if self._is_saved_view_active(cfg):
             self.clear_all_filters(emit_if_same_id=False)
             return
+        saved_sid_raw = str(cfg.get("shop_id") or "").strip()
+        if saved_sid_raw.isdigit():
+            saved_sid = int(saved_sid_raw)
+            if saved_sid != self._active_shop_id and any(s.id == saved_sid for s in self._shops):
+                self._active_shop_id = saved_sid
+                idx_s = self.shop_combo.findData(saved_sid)
+                if idx_s >= 0:
+                    self.shop_combo.blockSignals(True)
+                    self.shop_combo.setCurrentIndex(idx_s)
+                    self.shop_combo.blockSignals(False)
+                self.shopSelected.emit(saved_sid)
         self._search_timer.stop()
         self.search_edit.blockSignals(True)
         self.search_edit.setText(str(cfg.get("query") or ""))
@@ -778,20 +891,24 @@ class ShopTab(QWidget):
             idx = combo.findData(str(cfg.get(key) or ""))
             combo.setCurrentIndex(idx if idx >= 0 else 0)
             combo.blockSignals(False)
+        self._view_sort_active = bool(str(cfg.get("sort_key") or "").strip())
         raw_max = str(cfg.get("max_p100") or "").strip()
         self._max_p100_spin.blockSignals(True)
-        self._max_p100_spin.setValue(float(raw_max) if raw_max.isdigit() else 0.0)
+        self._max_p100_spin.setValue(float(raw_max) if raw_max.replace(".", "", 1).isdigit() else 0.0)
         self._max_p100_spin.blockSignals(False)
         raw_max_pr = str(cfg.get("max_price") or "").strip()
         if hasattr(self, "_max_price_spin"):
             self._max_price_spin.blockSignals(True)
-            self._max_price_spin.setValue(float(raw_max_pr) if raw_max_pr.isdigit() else 0.0)
+            self._max_price_spin.setValue(float(raw_max_pr) if raw_max_pr.replace(".", "", 1).isdigit() else 0.0)
             self._max_price_spin.blockSignals(False)
+        raw_thr = str(cfg.get("season_thr") or "").strip()
+        if raw_thr.isdigit() and int(raw_thr) in (40, 50, 60):
+            self.set_season_threshold_pct(int(raw_thr), emit_signal=False)
         self.apply_filter(emit_if_same_id=False)
 
     def _on_save_current_view(self) -> None:
         cfg = self._current_filter_config()
-        if not any(v for k, v in cfg.items() if k != "sort_key"):
+        if not any(v for k, v in cfg.items() if k not in ("sort_key", "shop_id")):
             show_plain_message(
                 self,
                 "Brak aktywnych filtrów",
@@ -888,7 +1005,7 @@ class ShopTab(QWidget):
                 self.smartViewsChanged.emit(list(self._saved_views))
         elif chosen == act_ovr:
             cfg = self._current_filter_config()
-            if any(v for k, v in cfg.items() if k != "sort_key"):
+            if any(v for k, v in cfg.items() if k not in ("sort_key", "shop_id")):
                 cfg["name"] = view_name
                 self._saved_views[index] = cfg
                 self._rebuild_smart_chips()
@@ -922,9 +1039,13 @@ class ShopTab(QWidget):
             else:
                 btn.setStyleSheet("padding: 3px 9px; font-size: 11px;")
         cur_cfg = self._current_filter_config()
-        has_real_filter = any(v for k, v in cur_cfg.items() if k != "sort_key")
+        has_real_filter = any(v for k, v in cur_cfg.items() if k not in ("sort_key", "shop_id"))
         for btn, view in getattr(self, "_saved_view_btns", []):
-            matches = has_real_filter and all(str(view.get(k) or "") == str(cur_cfg.get(k) or "") for k in cur_cfg)
+            matches = has_real_filter and all(
+                (k == "shop_id" and not str(view.get("shop_id") or ""))
+                or str(view.get(k) or "") == str(cur_cfg.get(k) or "")
+                for k in cur_cfg
+            )
             if matches:
                 btn.setStyleSheet(
                     f"padding: 3px 9px; font-size: 11px; font-weight: 700; "
@@ -1169,12 +1290,20 @@ class ShopTab(QWidget):
             self._max_price_spin.blockSignals(True)
             self._max_price_spin.setValue(0.0)
             self._max_price_spin.blockSignals(False)
+        self._view_sort_active = False
         self.apply_filter(emit_if_same_id=emit_if_same_id)
 
     def _get_owned_taste_vectors(self) -> tuple[dict[str, float], dict[str, float], float, float, float]:
         owned = self._get_owned()
         sig = tuple(
-            (p.id, p.rank_position, float(p.user_rating or 0.0), p.tier, len(p.accords), len(p.notes.all_notes()))
+            (
+                p.id,
+                p.rank_position,
+                float(p.user_rating or 0.0),
+                p.tier,
+                tuple((a.name, a.percentage) for a in p.accords),
+                len(p.notes.all_notes()),
+            )
             for p in owned
         )
         if self._taste_cache_val is not None and self._taste_cache_sig == sig:
@@ -1285,6 +1414,8 @@ class ShopTab(QWidget):
                 status_f=base_status,
                 tag_f=tag_f,
                 haystack_cache=self._haystack_cache,
+                min_season_pct=float(self.season_threshold_pct()),
+                min_time_pct=float(self.season_threshold_pct()),
             )
             if (q or tier_f or season_f or time_f or gender_f or kind_f or base_status or tag_f)
             else list(self._all_shop)

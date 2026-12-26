@@ -20,7 +20,6 @@ from PySide6.QtWidgets import (
 
 from src.enrichment import classify_supported_url, open_external_url, parse_parfumo_text
 from src.ui.widgets import FlowLayout, install_no_wheel_without_focus, set_plain_text_format
-from src.url_utils import is_safe_http_url
 
 if TYPE_CHECKING:
     from src.models import Perfume
@@ -230,7 +229,11 @@ class DetailPanelParfumoMixin:
                 s for s in self._perfume.enrichment_sources if s.casefold() != "parfumo"
             ]
         self._pf_paste_status.hide()
-        self._schedule_metrics_save()
+        self._metrics_dirty = True
+        if self._perfume is not None:
+            self._render_header_and_links(self._perfume, update_name=False)
+        self._save_timer.stop()
+        self._flush_user_edits()
 
     def _sync_parfumo_url_input(self, perfume: Perfume) -> None:
         if hasattr(self, "_pf_url_edit"):
@@ -243,10 +246,12 @@ class DetailPanelParfumoMixin:
         if self._loading or self._perfume is None:
             return
         raw = text.strip()
-        if raw and not is_safe_http_url(raw):
-            self._pf_url_err_lbl.setText("⚠ Podaj poprawny adres HTTP/HTTPS.")
-            self._pf_url_err_lbl.show()
-            return
+        if raw:
+            src, _norm = classify_supported_url(raw)
+            if src != "parfumo":
+                self._pf_url_err_lbl.setText("⚠ Podaj poprawny adres ze strony parfumo.com/.net/.de.")
+                self._pf_url_err_lbl.show()
+                return
         self._pf_url_err_lbl.hide()
         self._schedule_metrics_save()
 
@@ -260,12 +265,8 @@ class DetailPanelParfumoMixin:
                 self._render_header_and_links(perfume, update_name=False)
             return
         src, norm = classify_supported_url(raw)
-        if src == "parfumo":
-            if perfume.parfumo_url != norm:
-                perfume.parfumo_url = norm
-                self._render_header_and_links(perfume, update_name=False)
-        elif is_safe_http_url(raw) and perfume.parfumo_url != raw:
-            perfume.parfumo_url = raw
+        if src == "parfumo" and perfume.parfumo_url != norm:
+            perfume.parfumo_url = norm
             self._render_header_and_links(perfume, update_name=False)
 
     def _update_parfumo_vote_tooltips(self) -> None:

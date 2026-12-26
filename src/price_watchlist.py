@@ -33,9 +33,13 @@ def evaluate_watchlist_deals(
     drops_vs_avg: dict[int, float],
     list_history_cb: Callable[[int], list[dict[str, object]]] | None = None,
     shop_perfumes: Sequence[Perfume] = (),
+    muted_pids: set[int] | None = None,
 ) -> list[DealHit]:
     """Łączy reguły alertów, spadki względem średniej z price_history, ATL i tańsze oferty ze wszystkich sklepów."""
     alert_by_pid = {int(a.perfume_id): a for a in alerts if a.enabled}
+    muted_set = {int(pid) for pid in (muted_pids or ())} | {
+        int(a.perfume_id) for a in alerts if not a.enabled
+    }
 
     # Indeks per-sklep: dzięki temu tańsza oferta w drugim sklepie z nieco inną nazwą nie jest gubiona.
     shop_indexes: dict[int | str, PerfumeMatchIndex] = {}
@@ -59,6 +63,8 @@ def evaluate_watchlist_deals(
         if p.id is None:
             continue
         pid = int(p.id)
+        if pid in muted_set:
+            continue
         from src.models import effective_perfumehub_price_per_100ml, parse_volume_ml  # noqa: PLC0415
 
         alert = alert_by_pid.get(pid)
@@ -78,15 +84,20 @@ def evaluate_watchlist_deals(
             hist = list_history_cb(pid)
             p_vol_ml = float(p.metrics.perfumehub_volume_ml or 0.0) or (parse_volume_ml(p.volume) or 0.0)
             p_is_small = 0.0 < p_vol_ml < 15.0
-            vals: list[float] = []
+            same_vol_vals: list[float] = []
+            bucket_vals: list[float] = []
             for r in hist:
                 r_p100 = float(r.get("per_100ml") or 0.0)
                 if r_p100 <= 0:
                     continue
                 r_vol = float(r.get("volume_ml") or 0.0)
-                if p_vol_ml > 0 and r_vol > 0 and ((r_vol < 15.0) != p_is_small):
-                    continue
-                vals.append(r_p100)
+                if p_vol_ml > 0 and r_vol > 0:
+                    if abs(r_vol - p_vol_ml) <= 0.5:
+                        same_vol_vals.append(r_p100)
+                    if (r_vol < 15.0) != p_is_small:
+                        continue
+                bucket_vals.append(r_p100)
+            vals = same_vol_vals if len(same_vol_vals) >= 2 else bucket_vals
             if len(vals) >= 2:
                 hist_avg = sum(vals) / len(vals)
                 real_drop_pct = ((cur_p100 - hist_avg) / hist_avg) * 100.0 if hist_avg > 0 else 0.0

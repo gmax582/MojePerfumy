@@ -1339,7 +1339,9 @@ def _run_fragrantica_search_mode(ctx: _DiscoveryCtx) -> None:
     budget = max(1, criteria.max_checked)
     got_any_hit = False
     frag_html_paused = False
-    need_accords = bool([k for k in criteria.accord_keywords if k.strip()])
+    need_accords = bool([k for k in criteria.accord_keywords if k.strip()]) or bool(
+        [k for k in criteria.exclude_accords if k.strip()]
+    )
     unisex_all_selected = {"female_unisex", "unisex", "male_unisex"}.issubset(criteria.allowed_genders)
 
     for page_idx, nb_hits, hits, page_warn in _iter_fragrantica_search_pages(ctx.http, criteria, ctx.cancel_event):

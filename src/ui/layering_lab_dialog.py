@@ -509,15 +509,49 @@ class LayeringLabDialog(QDialog):
         rec = self._db.get_layering_recipe(rid)
         if rec is None:
             return
+        from src.ledger_analytics import (  # noqa: PLC0415
+            apply_spray_deduction,
+            resolve_sprays_per_wear,
+            snapshot_bottle_ml_accumulators,
+        )
+
+        pid_prof = self._db.active_profile_id
+        ded_key = f"auto_deduct_sprays_p{int(pid_prof)}" if pid_prof is not None else "auto_deduct_sprays"
+        do_deduct = self._db.get_setting(ded_key, "0").strip() == "1"
+        created_note_ids: list[int] = []
+        deduct_snaps: list[tuple[int, int | None, dict[str, object]]] = []
+        ded_infos: list[str] = []
         for it in rec.items:
             if it.perfume_id in self._by_id:
                 z_part = f" [{it.zone_label}]" if (it.zone_label or "").strip() else ""
-                self._db.add_perfume_note(
+                note = self._db.add_perfume_note(
                     it.perfume_id,
                     f"Layering: {rec.name} ({it.sprays} psik){z_part}",
                     entry_type="start",
                 )
-        self._status_lbl.setText(f"✓ Zalogowano aplikację przepisu „{rec.name}”")
+                if note is not None and note.id is not None:
+                    created_note_ids.append(int(note.id))
+                if do_deduct:
+                    p_cur = self._db.get_perfume(it.perfume_id)
+                    if p_cur is not None and p_cur.list_type == "owned":
+                        prev_rem = p_cur.remaining_pct
+                        prev_acc = snapshot_bottle_ml_accumulators(self._db, it.perfume_id)
+                        sprays = max(1, int(it.sprays or resolve_sprays_per_wear(self._db, pid_prof)))
+                        changed, info_txt = apply_spray_deduction(self._db, it.perfume_id, sprays)
+                        deduct_snaps.append((int(it.perfume_id), prev_rem, prev_acc))
+                        if info_txt:
+                            ded_infos.append(f"{p_cur.display_title}: {info_txt}")
+                        if changed:
+                            updated = self._db.get_perfume(it.perfume_id)
+                            if updated is not None:
+                                self._by_id[it.perfume_id] = updated
+        self.last_apply_undo: dict[str, object] = {
+            "recipe_name": rec.name,
+            "note_ids": created_note_ids,
+            "deduct_snaps": deduct_snaps,
+        }
+        ded_suffix = f" · {' | '.join(ded_infos[:2])}" if ded_infos else ""
+        self._status_lbl.setText(f"✓ Zalogowano aplikację przepisu „{rec.name}”{ded_suffix}")
         if self._on_applied is not None:
             self._on_applied(rec.name)
 

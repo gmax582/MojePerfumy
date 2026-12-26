@@ -29,7 +29,7 @@ from src.collection_filter import normalize_search_text, parse_search_query
 from src.database import PerfumeDatabase
 from src.db_alerts_mixin import PriceAlertRule
 from src.db_schema import utc_now_iso
-from src.models import Perfume
+from src.models import Perfume, effective_perfumehub_price_per_100ml
 from src.price_watchlist import DealHit, evaluate_watchlist_deals
 from src.ui.widgets import copy_text_with_button_feedback, set_plain_text_format, show_plain_message
 
@@ -97,9 +97,57 @@ class DealsCenterDialog(QDialog):
         undo_sc = QShortcut(QKeySequence.StandardKey.Undo, self)
         undo_sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         undo_sc.activated.connect(self._on_undo_shortcut)
-        self._refresh(mark_triggered=True)
+        self._refresh(mark_triggered=False)
+        self._restore_ui_prefs()
+        self._tabs.currentChanged.connect(lambda _i: self._save_ui_prefs())
+        self._deal_filter.currentIndexChanged.connect(lambda _i: self._save_ui_prefs())
         if self._initial_perfume_id is not None:
             self._apply_initial_perfume(self._initial_perfume_id)
+
+    def _prefs_key(self) -> str:
+        pid = getattr(self._db, "active_profile_id", None)
+        return f"deals_center_prefs_p{int(pid)}" if pid is not None else "deals_center_prefs"
+
+    def _save_ui_prefs(self) -> None:
+        import json as _json  # noqa: PLC0415
+
+        if not hasattr(self._db, "set_setting"):
+            return
+        self._db.set_setting(
+            self._prefs_key(),
+            _json.dumps(
+                {
+                    "tab": int(self._tabs.currentIndex()),
+                    "deal_filter": str(self._deal_filter.currentData() or "all"),
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+    def _restore_ui_prefs(self) -> None:
+        import json as _json  # noqa: PLC0415
+
+        if not hasattr(self._db, "get_setting"):
+            return
+        raw = (self._db.get_setting(self._prefs_key(), "") or "").strip()
+        if not raw:
+            return
+        try:
+            data = _json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        flt = str(data.get("deal_filter") or "all")
+        f_idx = self._deal_filter.findData(flt)
+        if f_idx >= 0:
+            self._deal_filter.blockSignals(True)
+            self._deal_filter.setCurrentIndex(f_idx)
+            self._deal_filter.blockSignals(False)
+            self._render_deals_table()
+        tab_i = data.get("tab")
+        if isinstance(tab_i, int) and 0 <= tab_i < self._tabs.count():
+            self._tabs.setCurrentIndex(tab_i)
 
     def _apply_initial_perfume(self, pid: int) -> None:
         existing = next((a for a in self._all_alerts if int(a.perfume_id) == pid), None)
@@ -128,7 +176,7 @@ class DealsCenterDialog(QDialog):
             self._perf_combo.setCurrentIndex(idx)
             p = self._watched_by_id.get(pid)
             if p is not None:
-                ph_rate = p.metrics.perfumehub_per_100ml
+                ph_rate = effective_perfumehub_price_per_100ml(p.metrics)
                 if ph_rate is not None and ph_rate > 0:
                     tip = f"Wybrano: {p.display_title} · aktualna cena PerfumeHub: {ph_rate:.2f} zł/100ml"
                     self._perf_combo.setToolTip(tip)
@@ -205,6 +253,7 @@ class DealsCenterDialog(QDialog):
         self._deal_filter.addItem("Wszystkie okazje", "all")
         self._deal_filter.addItem("Lista życzeń", "wishlist")
         self._deal_filter.addItem("Kolekcja", "owned")
+        self._deal_filter.addItem("🎯 Osiągnięto cel", "target")
         self._deal_filter.addItem("Tylko ATL (historyczne minimum)", "atl")
         self._deal_filter.addItem("Taniej w sklepie", "shop")
         self._deal_filter.currentIndexChanged.connect(self._render_deals_table)
@@ -225,6 +274,9 @@ class DealsCenterDialog(QDialog):
         self._table.verticalHeader().setVisible(False)
         self._table.itemSelectionChanged.connect(self._update_deal_buttons)
         self._table.itemDoubleClicked.connect(lambda _it: self._on_jump_clicked())
+        from src.ui.widgets import bind_table_delete_shortcut  # noqa: PLC0415
+
+        bind_table_delete_shortcut(self._table, self._on_delete_alert)
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
@@ -285,8 +337,10 @@ class DealsCenterDialog(QDialog):
         a_flt_row.addWidget(self._alerts_search, 1)
         a_flt_row.addWidget(self._alerts_status_flt)
         al.addLayout(a_flt_row)
-        self._alerts_table = QTableWidget(0, 5)
-        self._alerts_table.setHorizontalHeaderLabels(["Perfum", "Cel zł/100ml", "Min. spadek", "Aktywny", "Ostatnie trafienie"])
+        self._alerts_table = QTableWidget(0, 8)
+        self._alerts_table.setHorizontalHeaderLabels(
+            ["Perfum", "Aktualna cena PH", "Lista", "Sklep", "Cel zł/100ml", "Min. spadek", "Aktywny", "Ostatnie trafienie"]
+        )
         self._alerts_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._alerts_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._alerts_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -296,6 +350,7 @@ class DealsCenterDialog(QDialog):
         ah.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._alerts_table.itemDoubleClicked.connect(lambda _it: self._on_load_alert_into_form())
         self._alerts_table.itemSelectionChanged.connect(self._update_alert_buttons)
+        bind_table_delete_shortcut(self._alerts_table, self._on_delete_alert_from_tab)
         al.addWidget(self._alerts_table, 1)
         self._alerts_empty_lbl = QLabel("")
         self._alerts_empty_lbl.setProperty("muted", True)
@@ -475,6 +530,12 @@ class DealsCenterDialog(QDialog):
         if not self._deleted_alerts_stack:
             return
         batch = self._deleted_alerts_stack.pop()
+        if isinstance(batch, tuple) and len(batch) == 2 and batch[0] == "bulk_add":
+            for pid in batch[1]:
+                self._db.delete_price_alert(int(pid))
+            self._update_undo_buttons()
+            self._refresh(mark_triggered=False)
+            return
         for rule in batch:
             self._db.upsert_price_alert(
                 int(rule.perfume_id),
@@ -701,11 +762,30 @@ class DealsCenterDialog(QDialog):
     def _on_copy_alerts_tab(self) -> None:
         from src.ui.widgets import copy_text_with_button_feedback  # noqa: PLC0415
 
-        sel_rows = sorted({idx.row() for idx in self._alerts_table.selectionModel().selectedRows()}) if self._alerts_table.selectionModel() else []
-        rows_to_copy = sel_rows if sel_rows else list(range(self._alerts_table.rowCount()))
-        lines = ["Perfum | Cel zł/100ml | Min. spadek | Aktywny | Ostatnie trafienie"]
+        sel_rows = (
+            sorted(
+                {
+                    idx.row()
+                    for idx in self._alerts_table.selectionModel().selectedRows()
+                    if not self._alerts_table.isRowHidden(idx.row())
+                }
+            )
+            if self._alerts_table.selectionModel()
+            else []
+        )
+        rows_to_copy = (
+            sel_rows
+            if sel_rows
+            else [r for r in range(self._alerts_table.rowCount()) if not self._alerts_table.isRowHidden(r)]
+        )
+        col_count = self._alerts_table.columnCount()
+        headers = [
+            (hdr.text().strip() if (hdr := self._alerts_table.horizontalHeaderItem(c)) is not None else "")
+            for c in range(col_count)
+        ]
+        lines = [" | ".join(headers)]
         for r in rows_to_copy:
-            vals = [self._alerts_table.item(r, c).text() if self._alerts_table.item(r, c) else "" for c in range(5)]
+            vals = [self._alerts_table.item(r, c).text() if self._alerts_table.item(r, c) else "" for c in range(col_count)]
             lines.append(" | ".join(vals))
         if len(lines) > 1:
             copy_text_with_button_feedback(
@@ -722,6 +802,7 @@ class DealsCenterDialog(QDialog):
             rules = [single] if single is not None else []
         if not rules:
             return
+        prev_rules = list(rules)
         for rule in rules:
             self._db.upsert_price_alert(
                 int(rule.perfume_id),
@@ -729,6 +810,8 @@ class DealsCenterDialog(QDialog):
                 min_drop_pct=float(rule.min_drop_pct),
                 enabled=not rule.enabled,
             )
+        self._deleted_alerts_stack.append(prev_rules)
+        self._update_undo_buttons()
         self._refresh(mark_triggered=False)
 
     def _on_bulk_add_wishlist_alerts(self, *, confirm: bool = True) -> None:
@@ -756,8 +839,14 @@ class DealsCenterDialog(QDialog):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
+        added_pids: list[int] = []
         for p in wl_missing:
             self._db.upsert_price_alert(int(p.id), target_per_100ml=None, min_drop_pct=drop_pct, enabled=True)  # type: ignore[arg-type]
+            if p.id is not None:
+                added_pids.append(int(p.id))
+        if added_pids:
+            self._deleted_alerts_stack.append(("bulk_add", added_pids))  # type: ignore[arg-type]
+            self._update_undo_buttons()
         self._refresh(mark_triggered=False)
 
     def _on_send_to_cart_clicked(self) -> None:
@@ -844,6 +933,8 @@ class DealsCenterDialog(QDialog):
                 continue
             if mode == "owned" and h.perfume.list_type != "owned":
                 continue
+            if mode == "target" and not any("Osiągnięto cel" in rs for rs in h.reasons):
+                continue
             if mode == "atl" and not h.is_atl:
                 continue
             if mode == "shop" and h.cheaper_shop_perfume_id is None:
@@ -925,23 +1016,40 @@ class DealsCenterDialog(QDialog):
         was_sorting = self._alerts_table.isSortingEnabled()
         self._alerts_table.setSortingEnabled(False)
         self._alerts_table.setRowCount(len(shown))
+        hits_by_pid = {int(h.perfume.id): h for h in self._all_hits if h.perfume.id is not None}
         for r, (rule, title) in enumerate(shown):
             it_n = QTableWidgetItem(title)
             it_n.setData(Qt.ItemDataRole.UserRole, int(rule.perfume_id))
             it_n.setData(Qt.ItemDataRole.UserRole + 1, rule)
+            p_obj = self._watched_by_id.get(int(rule.perfume_id))
+            ph_now = effective_perfumehub_price_per_100ml(p_obj.metrics) if p_obj is not None else None
+            list_lbl = {"owned": "Kolekcja", "wishlist": "Życzenia", "shop": "Sklep"}.get(
+                p_obj.list_type if p_obj is not None else "", "—"
+            )
+            hit_obj = hits_by_pid.get(int(rule.perfume_id))
+            shop_hint = (hit_obj.cheaper_shop_hint if hit_obj is not None else "") or (
+                p_obj.shop_name if (p_obj is not None and p_obj.list_type == "shop") else "—"
+            )
             self._alerts_table.setItem(r, 0, it_n)
             self._alerts_table.setItem(
                 r,
                 1,
+                _NumericSortItem(f"{ph_now:.0f} zł" if ph_now else "—", float(ph_now) if ph_now else None),
+            )
+            self._alerts_table.setItem(r, 2, QTableWidgetItem(list_lbl))
+            self._alerts_table.setItem(r, 3, QTableWidgetItem(shop_hint))
+            self._alerts_table.setItem(
+                r,
+                4,
                 _NumericSortItem(
                     f"{rule.target_per_100ml:.2f} zł" if rule.target_per_100ml else "—",
                     float(rule.target_per_100ml) if rule.target_per_100ml else None,
                 ),
             )
-            self._alerts_table.setItem(r, 2, _NumericSortItem(f"{rule.min_drop_pct:.1f}%", float(rule.min_drop_pct)))
-            self._alerts_table.setItem(r, 3, QTableWidgetItem("✓ Tak" if rule.enabled else "✕ Nie"))
+            self._alerts_table.setItem(r, 5, _NumericSortItem(f"{rule.min_drop_pct:.1f}%", float(rule.min_drop_pct)))
+            self._alerts_table.setItem(r, 6, QTableWidgetItem("✓ Tak" if rule.enabled else "✕ Nie"))
             last_hit = (rule.last_triggered_at or "").replace("T", " ")[:16] or "—"
-            self._alerts_table.setItem(r, 4, QTableWidgetItem(last_hit))
+            self._alerts_table.setItem(r, 7, QTableWidgetItem(last_hit))
         self._alerts_table.setSortingEnabled(was_sorting)
         if hasattr(self, "_alerts_empty_lbl"):
             if not shown:
@@ -957,6 +1065,7 @@ class DealsCenterDialog(QDialog):
     def _refresh(self, *, mark_triggered: bool = False) -> None:
         self._all_alerts = self._db.list_price_alerts(enabled_only=False)
         enabled_alerts = [a for a in self._all_alerts if a.enabled]
+        muted_pids = {int(a.perfume_id) for a in self._all_alerts if not a.enabled}
         # Nie filtruj wstępnie powyżej najniższego skonfigurowanego progu (np. 2%)
         min_drop_query = min([5.0, *(abs(float(a.min_drop_pct)) for a in enabled_alerts)])
         drops = self._db.list_price_drops(min_drop_pct=min_drop_query)
@@ -966,6 +1075,7 @@ class DealsCenterDialog(QDialog):
             drops_vs_avg=drops,
             list_history_cb=lambda pid: self._db.list_price_history(pid, limit=30),
             shop_perfumes=self._shop_perfumes,
+            muted_pids=muted_pids,
         )
         if mark_triggered:
             enabled_pids = {int(a.perfume_id) for a in enabled_alerts}

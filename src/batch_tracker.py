@@ -64,8 +64,8 @@ def evaluate_batch_health(
     elif m_open is None and m_prod is not None:
         if batch.status == "resting" and m_prod >= rest_lim:
             warning = f"Nieotwarty · od produkcji {m_prod} mies. — rozważ test partii"
-        elif m_prod >= int(pao_other_months):
-            warning = f"Partia archiwalna / vintage (od produkcji {m_prod} mies.)"
+        elif m_prod >= pao_limit:
+            warning = f"Partia archiwalna / vintage (od produkcji {m_prod} mies., próg {pao_limit} mies.)"
 
     return BatchHealthSummary(
         batch=batch,

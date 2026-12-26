@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import json
 import os
 import sqlite3
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.backup_merge import apply_backup_plan, plan_backup_import
+from src.collection_filter import normalize_search_text
 from src.database import DeletedPerfumeSnapshot, PerfumeDatabase
 from src.db_backup_mixin import create_daily_backup_from_file
 from src.deduplicator import PerfumeMatchIndex
@@ -65,7 +67,12 @@ from src.ui.link_dialog import ManageLinksDialog, cleanup_detached_search_thread
 from src.ui.main_window_batch_mixin import MainWindowBatchMixin
 from src.ui.main_window_features_mixin import MainWindowFeaturesMixin
 from src.ui.main_window_sync_mixin import MainWindowSyncMixin
-from src.ui.perfume_actions import confirm_delete_perfume, exec_batch_context_menu, exec_perfume_context_menu
+from src.ui.perfume_actions import (
+    confirm_delete_perfume,
+    copy_perfume_to_other_profile,
+    exec_batch_context_menu,
+    exec_perfume_context_menu,
+)
 from src.ui.profile_compare_dialog import ProfileCompareDialog
 from src.ui.profile_dialogs import ProfileEditorDialog, ProfilePickerDialog, prompt_pin_if_needed
 from src.ui.profile_widgets import SidebarProfileCard
@@ -265,6 +272,9 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         self._collection_tab.layeringLabRequested.connect(self._on_open_layering_lab)
         self._collection_tab.giftConciergeRequested.connect(self._on_open_gift_concierge)
         self._collection_tab.healthAuditorRequested.connect(self._on_open_health_auditor)
+        self._collection_tab.seasonThresholdChanged.connect(self._on_season_threshold_changed)
+        self._collection_tab.exportFilteredRequested.connect(self._on_export_filtered_items)
+        self._collection_tab.shareCardFilteredRequested.connect(self._on_share_card_filtered_items)
         self._connect_batch_bar(self._collection_tab.batch_bar, "owned")
         self._pages.addWidget(self._collection_tab)
 
@@ -326,6 +336,9 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         self._wishlist_tab.syncParfumoRequested.connect(lambda: self._start_parfumo_auto_sync("wishlist"))
         self._wishlist_tab.extractRawLinksRequested.connect(lambda: self._extract_raw_links_for("wishlist"))
         self._wishlist_tab.smartViewsChanged.connect(self._on_wishlist_smart_views_changed)
+        self._wishlist_tab.seasonThresholdChanged.connect(self._on_season_threshold_changed)
+        self._wishlist_tab.exportFilteredRequested.connect(self._on_export_filtered_items)
+        self._wishlist_tab.shareCardFilteredRequested.connect(self._on_share_card_filtered_items)
         self._wishlist_tab.toastRequested.connect(self.show_toast)
         self._connect_batch_bar(self._wishlist_tab.batch_bar, "wishlist")
         self._pages.addWidget(self._wishlist_tab)
@@ -339,6 +352,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             set_setting_cb=self.db.set_setting,
             get_ranking_sessions_cb=self.db.list_ranking_sessions,
             get_perfume_notes_cb=self.db.list_all_perfume_notes,
+            get_wear_weather_map_cb=self.db.get_wear_weather_map,
         )
         self._export_tab.importBackupArchiveRequested.connect(self._on_import_backup)
         self._export_tab.backupDatabaseRequested.connect(self._on_backup_database)
@@ -366,6 +380,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             get_profile_id_cb=lambda: self._current_profile.id,
         )
         self._stats_tab.filterRequested.connect(self._on_stats_filter_requested)
+        self._stats_tab.seasonThresholdChanged.connect(self._on_season_threshold_changed)
         self._stats_tab.jumpToPerfumeRequested.connect(self._jump_to_perfume_by_id)
         self._stats_tab.toastRequested.connect(self.show_toast)
         self._pages.addWidget(self._stats_tab)
@@ -386,6 +401,12 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         self._shop_tab.copyShopToProfileRequested.connect(self._on_copy_shop_to_profile)
         self._shop_tab.deleteShopRequested.connect(self._on_delete_shop)
         self._shop_tab.smartViewsChanged.connect(self._on_shop_smart_views_changed)
+        self._shop_tab.seasonThresholdChanged.connect(self._on_season_threshold_changed)
+        self._shop_tab.exportFilteredRequested.connect(self._on_export_filtered_items)
+        self._shop_tab.shareCardFilteredRequested.connect(self._on_share_card_filtered_items)
+        self._shop_tab.shopAutoSortRequested.connect(self._on_shop_auto_sort_key)
+        self._shop_tab.shopUndoSortRequested.connect(self._undo_shop_auto_sort)
+        self._shop_tab.set_profile_id(self._current_profile.id)
         self._shop_tab.quickAddRequested.connect(self._on_shop_quick_add)
         self._shop_tab.pasteOfferSubmitted.connect(self._on_shop_paste_offer)
         self._shop_tab.importPerfumeHubRequested.connect(self._on_open_perfumehub_import)
@@ -471,7 +492,9 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             get_all_shop_cb=lambda: self._shop_cache,
             palette=self._palette,
         )
+        self._discovery_tab._allow_multi_shop_readd = True
         self._discovery_tab.addResultsRequested.connect(self._on_add_discovery_results)
+        self._discovery_tab.compareItemsRequested.connect(self._on_compare_items_requested)
         self._discovery_tab.toastRequested.connect(self.show_toast)
         self._pages.addWidget(self._discovery_tab)
 
@@ -499,18 +522,36 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             panel.decantStudioRequested.connect(
                 lambda p: self._on_open_decant_studio(initial_perfume_id=int(p.id)) if p.id is not None else None
             )
+            panel.addToCapsuleRequested.connect(self._on_single_add_to_capsule)
+            panel.batchTrackerRequested.connect(
+                lambda p: self._on_open_batch_tracker(initial_perfume_id=int(p.id)) if p.id is not None else None
+            )
             panel.ledgerHistoryRequested.connect(
                 lambda p: self._on_open_ledger(initial_perfume_id=int(p.id)) if p.id is not None else None
             )
             panel.customImageRequested.connect(self._on_custom_image_requested)
+            panel.refreshSourceRequested.connect(
+                lambda p, src: self._on_refresh_requested(p, "", only_source=src)
+            )
+            panel.copyRequested.connect(self._on_single_copy_by_mode)
+            panel.moveToShopRequested.connect(self._on_move_to_shop)
+            panel.copyToProfileRequested.connect(self._on_single_copy_to_profile)
             panel.parfumoUndoSnapshot.connect(self._on_parfumo_undo_snapshot)
             if hasattr(panel, "userFieldUndoSnapshot"):
                 panel.userFieldUndoSnapshot.connect(self._on_user_field_undo_snapshot)
-            panel.termFilterClicked.connect(self._on_detail_term_filter_clicked)
+            if hasattr(panel, "termFilterWithMode"):
+                panel.termFilterWithMode.connect(
+                    lambda tok, app: self._on_detail_term_filter_clicked(tok, append=app)
+                )
+            else:
+                panel.termFilterClicked.connect(self._on_detail_term_filter_clicked)
+            if hasattr(panel, "upgradeToBottleRequested"):
+                panel.upgradeToBottleRequested.connect(self._on_upgrade_sample_to_bottle)
             panel.openNotesDialogRequested.connect(self._on_open_perfume_notes_dialog)
             panel.rankBadgeClicked.connect(self._on_rank_badge_clicked)
             panel.notes_timeline.reminderRequested.connect(self._schedule_reminder)
             panel.notes_timeline.notesChanged.connect(self._on_arena_notes_changed)
+            panel.notes_timeline.perfumeUpdated.connect(self._on_external_perfume_updated)
 
         main_layout.addWidget(self._pages, 1)
         self._switch_page(0)
@@ -700,13 +741,14 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             self._export_tab._preview_search.selectAll()
             return
         if idx == 4:
-            self._stats_tab.show_wear_log_subtab()
-            if hasattr(self._stats_tab, "wear_log_tab") and hasattr(self._stats_tab.wear_log_tab, "focus_search"):
-                self._stats_tab.wear_log_tab.focus_search()
-            elif hasattr(self._stats_tab, "wear_log_tab") and hasattr(self._stats_tab.wear_log_tab, "_search_edit"):
-                se = self._stats_tab.wear_log_tab._search_edit
-                se.setFocus()
-                se.selectAll()
+            sub_idx = self._stats_tab._subtabs.currentIndex() if hasattr(self._stats_tab, "_subtabs") else 0
+            if sub_idx == 1 and hasattr(self._stats_tab, "wear_log_tab"):
+                if hasattr(self._stats_tab.wear_log_tab, "focus_search"):
+                    self._stats_tab.wear_log_tab.focus_search()
+                elif hasattr(self._stats_tab.wear_log_tab, "_search_edit"):
+                    se = self._stats_tab.wear_log_tab._search_edit
+                    se.setFocus()
+                    se.selectAll()
             return
         if idx == 5:
             self._shop_tab.focus_search()
@@ -791,7 +833,35 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             if le is not None and not le.isReadOnly():
                 le.undo()
                 return
-        self._undo_last_action()
+        page_idx = self._pages.currentIndex()
+        if page_idx == 1:
+            if getattr(self._bulk_tab, "_drop_undo_state", None):
+                self._bulk_tab._undo_remove_unchecked_rows()
+            return
+        if (
+            page_idx == 2
+            and hasattr(self._wishlist_tab, "is_wishlist_subtab_active")
+            and not self._wishlist_tab.is_wishlist_subtab_active()
+            and getattr(self._wishlist_tab, "_dedupe_undo_stack", None)
+        ):
+            self._wishlist_tab._on_dedupe_undo_shortcut()
+            return
+        if (
+            page_idx == 4
+            and hasattr(self._stats_tab, "_subtabs")
+            and self._stats_tab._subtabs.currentIndex() == 1
+            and hasattr(self._stats_tab, "wear_log_tab")
+            and getattr(self._stats_tab.wear_log_tab, "_deleted_batches", None)
+        ):
+            self._stats_tab.wear_log_tab._undo_last_delete_guarded()
+            return
+        lt = self._active_visible_list_type()
+        if lt is not None:
+            tl = self._detail_panel_for(lt).notes_timeline
+            if (fw is None or fw is tl or tl.isAncestorOf(fw)) and getattr(tl, "_deleted_notes_stack", None):
+                tl._on_undo_shortcut()
+                return
+            self._undo_last_action()
 
     def _confirm_and_delete(self, perfume: Perfume) -> None:
         should_confirm = self.db.get_setting("confirm_single_delete", "0") == "1"
@@ -873,14 +943,16 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             if p.id is not None and int(p.id) in tiers_by_id
         }
         updated = self.db.bulk_set_tiers(tiers_by_id)
+        undo_entry: dict[str, object] | None = None
         if updated > 0 and prev_tiers:
-            self._push_undo({"kind": "bulk_tiers", "prev_tiers": prev_tiers})
+            undo_entry = {"kind": "bulk_tiers", "prev_tiers": prev_tiers}
+            self._push_undo(undo_entry)
         self._reload_list("owned")
         self.show_toast(
             f"🏷 Zaktualizowano Tiery S–D dla {updated} perfum na podstawie rankingu Areny",
             duration_ms=5000,
-            action_label="↩ Cofnij" if updated > 0 and prev_tiers else "",
-            on_action=self._undo_last_action if updated > 0 and prev_tiers else None,
+            action_label="↩ Cofnij" if undo_entry is not None else "",
+            on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry is not None else None,
         )
 
     def _on_jump_to_perfume_from_arena(self, perfume_id: int) -> None:
@@ -1118,6 +1190,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             self._collection_tab.set_undo_sort_visible(False)
         if list_type in (None, "wishlist"):
             self._wishlist_tab.set_undo_sort_visible(False)
+        if list_type in (None, "shop"):
+            self._shop_tab.set_undo_sort_visible(False)
 
     def _push_undo(self, entry: dict[str, Any]) -> None:
         self._undo.push(entry)
@@ -1181,6 +1255,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
     def _activate_loaded_profile(self, profile_id: int) -> None:
         self._logged_out = False
         self._current_profile = self.db.set_active_profile(profile_id)
+        self._shop_tab.set_profile_id(self._current_profile.id)
+        self._sync_season_threshold_from_prefs()
         self._active_shop_id = None
         self._theme_mode = self._current_profile.theme
         self._palette = get_palette(self._theme_mode)
@@ -1205,6 +1281,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             warnings.append(f"aktywne przypomnienia ({len(self._reminder_timers)})")
         if hasattr(self, "_bulk_tab") and getattr(self._bulk_tab, "_has_manual_edits", False):
             warnings.append("niezapisane ręczne edycje we „Wklej i Dodaj”")
+        if hasattr(self, "_wishlist_tab") and getattr(self._wishlist_tab, "_dedupe_has_manual_edits", False):
+            warnings.append("niezapisane ręczne poprawki w „Filtrze duplikatów”")
         return warnings
 
     def _confirm_discard_active_work(self, action_label: str) -> bool:
@@ -1318,6 +1396,18 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                             self._export_tab._loading_prefs = False
                 except (json.JSONDecodeError, ValueError, TypeError):
                     pass
+        prof_id = self._current_profile.id if self._current_profile is not None else None
+        if prof_id is not None:
+            raw_page = self.db.get_setting(f"last_page_idx_p{int(prof_id)}", "")
+            if raw_page.isdigit():
+                p_idx = int(raw_page)
+                if 0 <= p_idx < self._pages.count():
+                    self._switch_page(p_idx)
+            raw_wl_sub = self.db.get_setting(f"last_wl_subtab_p{int(prof_id)}", "")
+            if raw_wl_sub.isdigit() and hasattr(self._wishlist_tab, "_subtabs"):
+                sub_i = int(raw_wl_sub)
+                if 0 <= sub_i < self._wishlist_tab._subtabs.count():
+                    self._wishlist_tab._subtabs.setCurrentIndex(sub_i)
 
     def _save_window_state(self) -> None:
         geom_b64 = base64.b64encode(bytes(self.saveGeometry())).decode("ascii")
@@ -1326,6 +1416,11 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             sizes = splitter.sizes()
             if len(sizes) == 2 and all(s >= 140 for s in sizes):
                 self.db.set_setting(key, json.dumps(sizes))
+        prof_id = self._current_profile.id if self._current_profile is not None else None
+        if prof_id is not None:
+            self.db.set_setting(f"last_page_idx_p{int(prof_id)}", str(self._pages.currentIndex()))
+            if hasattr(self._wishlist_tab, "_subtabs"):
+                self.db.set_setting(f"last_wl_subtab_p{int(prof_id)}", str(self._wishlist_tab._subtabs.currentIndex()))
 
     def _protected_undo_image_names(self) -> set[str]:
         names: set[str] = set()
@@ -1470,12 +1565,15 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
 
     def _on_arena_notes_changed(self) -> None:
         self._stats_tab.mark_dirty()
+        self._export_tab.mark_dirty()
         for panel in self._all_detail_panels():
             if panel.current_perfume_id() is not None:
                 panel.notes_timeline.reload()
 
     def _on_arena_rankings_changed(self) -> None:
         self._arena_stats_cache_key = None
+        self._stats_tab.mark_dirty()
+        self._export_tab.mark_dirty()
         self._refresh_collection_arena_stats()
 
     def _compute_unified_arena_stats_map(self, *, sessions: list | None = None) -> dict[int, object]:
@@ -1782,6 +1880,18 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         if hasattr(bar, "removeTagsRequested"):
             bar.removeTagsRequested.connect(lambda tags: self._on_batch_update(list_type, remove_tags=tags))
         bar.copyNamesRequested.connect(lambda mode: self._on_batch_copy_names(list_type, mode=mode))
+        bar.exportSelectedRequested.connect(
+            lambda lt=list_type: self._on_export_filtered_items(
+                self._selected_perfumes_for(lt),
+                f"Zaznaczone ({len(self._selected_perfumes_for(lt))})",
+            )
+        )
+        bar.shareCardSelectedRequested.connect(
+            lambda lt=list_type: self._on_share_card_filtered_items(
+                self._selected_perfumes_for(lt),
+                f"Wybrane zapachy ({len(self._selected_perfumes_for(lt))})",
+            )
+        )
         bar.addToCapsuleRequested.connect(lambda: self._on_batch_add_to_capsule(list_type))
         bar.createPriceAlertsRequested.connect(lambda: self._on_batch_create_price_alerts(list_type))
         bar.refreshRequested.connect(lambda: self._on_batch_refresh(list_type))
@@ -1811,6 +1921,10 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         target_list = self._list_widget_for(list_type)
         selected_cnt = target_list.selected_count()
         if selected_cnt >= 2:
+            selected_tags = sorted(
+                {t.strip() for p in self._selected_perfumes_for(list_type) for t in (p.user_tags or ()) if t.strip()},
+                key=str.casefold,
+            )
             exec_batch_context_menu(
                 self,
                 db=self.db,
@@ -1819,6 +1933,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 global_pos=global_pos,
                 list_type=list_type,
                 on_set_tier=lambda t: self._on_batch_update(list_type, tier=t),
+                on_set_rating=lambda rv: self._on_batch_update(list_type, user_rating=rv),
                 on_set_kind=lambda k: self._on_batch_update(list_type, item_kind=k),
                 on_set_volume=lambda v: self._on_batch_update(list_type, volume=v),
                 on_set_price=lambda pr: self._on_batch_update(list_type, price=pr),
@@ -1829,7 +1944,11 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 ),
                 on_add_tag=lambda tg: self._on_batch_update(list_type, add_tag=tg),
                 on_remove_tag=lambda tg: self._on_batch_update(list_type, remove_tag=tg),
+                on_add_tags=lambda tgs: self._on_batch_update(list_type, add_tags=tgs),
+                on_remove_tags=lambda tgs: self._on_batch_update(list_type, remove_tags=tgs),
+                selected_tags=selected_tags,
                 on_refresh=lambda: self._on_batch_refresh(list_type),
+                on_refresh_source=lambda src: self._on_batch_refresh(list_type, only_source=src),
                 on_compare=lambda: self._on_batch_compare(list_type),
                 on_send_to_arena=(
                     (lambda: self._on_batch_send_to_arena(list_type))
@@ -1852,7 +1971,6 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                     else None
                 ),
                 on_move_list=lambda: self._on_batch_move(list_type),
-                on_move_to_target=lambda tgt: self._on_batch_move(list_type, target_override=tgt),
                 on_copy_to_target=lambda tgt, sid: self._on_batch_copy_to_target(list_type, tgt, sid),
                 on_copy_to_profile=lambda pid, tl: self._on_batch_copy_to_profile(list_type, pid, tl),
                 on_delete=lambda: self._on_batch_delete(list_type),
@@ -1882,8 +2000,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             palette=self._palette,
             on_manage_links=self._on_manage_links_requested,
             on_refresh=lambda p: self._on_refresh_requested(p, ""),
+            on_refresh_source=lambda p, src: self._on_refresh_requested(p, "", only_source=src),
             on_move_list=self._on_move_list_requested,
-            on_move_to_target=self._on_move_to_target_list,
             on_copy_to_target=self._on_copy_to_target,
             on_delete=self._confirm_and_delete,
             show_toast=self.show_toast,
@@ -1908,13 +2026,18 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 if list_type in ("wishlist", "shop")
                 else None
             ),
+            on_add_to_capsule=(
+                (lambda p: self._on_single_add_to_capsule(p)) if list_type == "owned" else None
+            ),
             on_set_remaining_pct=self._on_set_single_remaining_pct if list_type == "owned" else None,
             on_set_tier=lambda p, t: self._on_single_field_update(p, tier=t),
+            on_set_rating=lambda p, rv: self._on_single_field_update(p, user_rating=rv),
             on_set_kind=lambda p, k: self._on_single_field_update(p, item_kind=k),
             on_set_volume=lambda p, v: self._on_single_field_update(p, volume=v),
             on_set_price=lambda p, pr: self._on_single_field_update(p, price=pr),
             on_add_tag=lambda p, tg: self._on_single_field_update(p, add_tag=tg),
             on_remove_tag=lambda p, tg: self._on_single_field_update(p, remove_tag=tg),
+            on_copy_by_mode=lambda p, mode: self._on_single_copy_by_mode(p, mode),
             quick_tags=self._collect_dynamic_batch_options()[0],
             item_kinds=self._collect_dynamic_batch_options()[1],
             on_filter_brand=lambda b: self._on_detail_term_filter_clicked(b),
@@ -1925,6 +2048,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 else None
             ),
             on_open_ledger_history=lambda p: self._on_open_ledger(initial_perfume_id=int(p.id)) if p.id is not None else None,
+            on_upgrade_to_bottle=self._on_upgrade_sample_to_bottle if list_type == "owned" else None,
+            on_dispose_bottle=self._on_dispose_bottle if list_type == "owned" else None,
             other_profiles=self._other_profiles_cache,
         )
 
@@ -1938,7 +2063,14 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 extras = " · ".join(x for x in (p.item_kind, p.volume, p.price) if x)
                 lines.append(f"{p.display_title} ({extras})" if extras else p.display_title)
             elif mode == "links":
-                url = p.fragrantica_url or p.fragrantica_en_url or p.parfumo_url or ""
+                url = (
+                    p.fragrantica_url
+                    or p.fragrantica_en_url
+                    or p.parfumo_url
+                    or p.perfumehub_url
+                    or p.scento_url
+                    or ""
+                )
                 lines.append(f"{p.display_title} — {url}" if url else p.display_title)
             else:
                 lines.append(p.display_title)
@@ -1949,14 +2081,79 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         lbl = {"details": "nazw z poj./ceną", "links": "pozycji z linkami"}.get(mode, "nazw")
         self.show_toast(f"📋 Skopiowano {len(selected)} {lbl} do schowka")
 
+    def _on_single_copy_by_mode(self, perfume: Perfume, mode: str = "plain") -> None:
+        if mode == "details":
+            extras = " · ".join(x for x in (perfume.item_kind, perfume.volume, perfume.price) if x)
+            txt = f"{perfume.display_title} ({extras})" if extras else perfume.display_title
+            lbl = "nazwę z poj./ceną"
+        elif mode == "links":
+            url = (
+                perfume.fragrantica_url
+                or perfume.fragrantica_en_url
+                or perfume.parfumo_url
+                or perfume.perfumehub_url
+                or perfume.scento_url
+                or ""
+            )
+            txt = f"{perfume.display_title} — {url}" if url else perfume.display_title
+            lbl = "pozycję z linkiem"
+        else:
+            txt = perfume.display_title
+            lbl = "nazwę zapachu"
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(txt)
+        self.show_toast(f"📋 Skopiowano {lbl} do schowka")
+
+    def _on_single_add_to_capsule(self, perfume: Perfume) -> None:
+        from PySide6.QtWidgets import QInputDialog  # noqa: PLC0415
+
+        from src.db_capsules_mixin import CapsuleItem  # noqa: PLC0415
+
+        if perfume.id is None:
+            return
+        caps = self.db.list_capsules()
+        if not caps:
+            self.show_toast("Utwórz najpierw kapsułę w „🧳 Garderoba Kapsułowa”")
+            return
+        labels = [f"{c.name} ({len(c.items)} poz.)" for c in caps]
+        picked, ok = QInputDialog.getItem(
+            self,
+            "Dodaj do Kapsuły",
+            f"Wybierz kapsułę dla „{perfume.display_title}”:",
+            labels,
+            0,
+            False,
+        )
+        if not ok or picked not in labels:
+            return
+        cap = caps[labels.index(picked)]
+        if cap.id is None:
+            return
+        if any(int(it.perfume_id) == int(perfume.id) for it in cap.items):
+            self.show_toast(f"„{perfume.display_title}” już jest w kapsule „{cap.name}”")
+            return
+        new_items = [*cap.items, CapsuleItem(perfume_id=int(perfume.id), role_label="Ręczny wybór")]
+        self.db.replace_capsule_items(int(cap.id), new_items)
+        self.show_toast(f"🧳 Dodano „{perfume.display_title}” do kapsuły „{cap.name}”")
+
     def _on_user_field_undo_snapshot(self, perfume: Perfume, prev_fields: dict[str, object], label: str) -> None:
         if perfume is None or perfume.id is None or not prev_fields:
             return
+        pid = int(perfume.id)
         undo_entry: dict[str, object] = {
             "kind": "bulk_fields",
             "list_type": perfume.list_type,
-            "prev_fields": {int(perfume.id): dict(prev_fields)},
+            "prev_fields": {pid: dict(prev_fields)},
         }
+        if "remaining_pct" in prev_fields and perfume.list_type == "owned":
+            cleared_map = getattr(self, "_last_cleared_accs", {})
+            if pid in cleared_map:
+                undo_entry["prev_accs"] = {pid: cleared_map.pop(pid)}
+            else:
+                from src.ledger_analytics import clear_bottle_ml_accumulators  # noqa: PLC0415
+
+                undo_entry["prev_accs"] = {pid: clear_bottle_ml_accumulators(self.db, pid)}
         self._push_undo(undo_entry)
         self.show_toast(
             f"✓ {label}",
@@ -1982,23 +2179,64 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             on_action=lambda e=undo_entry: self._undo_specific_entry(e),
         )
 
-    def _on_detail_term_filter_clicked(self, term: str) -> None:
+    def _on_season_threshold_changed(self, pct: int) -> None:
+        from src.ui.saved_views import profile_pref_key  # noqa: PLC0415
+
+        norm = int(pct) if int(pct) in (40, 50, 60) else 60
+        self.db.set_setting(profile_pref_key("season_threshold_pct", self._current_profile.id), str(norm))
+        self._collection_tab.set_season_threshold_pct(norm, emit_signal=False)
+        self._wishlist_tab.set_season_threshold_pct(norm, emit_signal=False)
+        self._shop_tab.set_season_threshold_pct(norm, emit_signal=False)
+        if hasattr(self, "_stats_tab") and hasattr(self._stats_tab, "set_season_threshold_pct"):
+            self._stats_tab.set_season_threshold_pct(norm, emit_signal=False)
+
+    def _sync_season_threshold_from_prefs(self) -> None:
+        from src.ui.saved_views import read_profile_pref  # noqa: PLC0415
+
+        raw = read_profile_pref(self.db.get_setting, "season_threshold_pct", self._current_profile.id, "60").strip()
+        norm = int(raw) if raw.isdigit() and int(raw) in (40, 50, 60) else 60
+        self._collection_tab.set_season_threshold_pct(norm, emit_signal=False)
+        self._wishlist_tab.set_season_threshold_pct(norm, emit_signal=False)
+        self._shop_tab.set_season_threshold_pct(norm, emit_signal=False)
+        if hasattr(self, "_stats_tab") and hasattr(self._stats_tab, "set_season_threshold_pct"):
+            self._stats_tab.set_season_threshold_pct(norm, emit_signal=False)
+
+    def _on_export_filtered_items(self, items: list[Perfume], label: str = "Widok") -> None:
+        if not items:
+            self.show_toast("⚠ Brak widocznych pozycji do eksportu")
+            return
+        self._export_tab.set_custom_scope(list(items), label)
+        self._switch_page(3)
+        self.show_toast(f"📤 Przekazano {len(items)} pozycji do Eksportu ({label})")
+
+    def _on_share_card_filtered_items(self, items: list[Perfume], label: str = "Kolekcja") -> None:
+        if not items:
+            self.show_toast("⚠ Brak pozycji do wygenerowania Karty PNG")
+            return
+        self._export_tab.open_share_card_for_items(list(items), label)
+
+    def _on_detail_term_filter_clicked(self, term: str, *, append: bool = False) -> None:
+        from src.collection_filter import append_filter_term  # noqa: PLC0415
+
         clean = (term or "").strip()
         if not clean:
             return
         lt = self._active_visible_list_type() or "owned"
         if lt == "wishlist":
             self._wishlist_tab.focus_wishlist_search()
-            self._wishlist_tab._wl_search_edit.setText(clean)
+            edit = self._wishlist_tab._wl_search_edit
         elif lt == "shop":
-            self._shop_tab.search_edit.setText(clean)
+            edit = self._shop_tab.search_edit
         else:
             self._switch_page(0)
-            self._collection_tab.search_edit.setText(clean)
-        self.show_toast(f"🔎 Filtrowanie po: {clean}")
+            edit = self._collection_tab.search_edit
+        new_q = append_filter_term(edit.text(), clean) if append else clean
+        edit.setText(new_q)
+        mode_lbl = "Dopisano do filtra" if append else "Filtrowanie po"
+        self.show_toast(f"🔎 {mode_lbl}: {clean}")
 
     def _on_rank_badge_clicked(self, perfume: Perfume) -> None:
-        if perfume is None:
+        if perfume is None or perfume.id is None:
             return
         lt = perfume.list_type
         target_list = self._list_widget_for(lt)
@@ -2006,14 +2244,68 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             from src.ui.perfume_actions import prompt_set_rank_position  # noqa: PLC0415
 
             prompt_set_rank_position(self, target_list, perfume, show_toast=self.show_toast)
+            return
+        if lt == "shop":
+            if perfume.shop_id is None or self._active_shop_id == ALL_SHOPS_ID:
+                self.show_toast("ℹ Wybierz konkretny sklep, aby zmienić globalną pozycję #N")
+                return
+            full_list = [p for p in self._shop_cache if p.shop_id == perfume.shop_id]
+            shop_id: int | None = int(perfume.shop_id)
+        elif lt == "wishlist":
+            full_list = list(self._wishlist_cache)
+            shop_id = None
         else:
-            self.show_toast("ℹ Zmiana pozycji (#N) działa bez aktywnych filtrów sortowania")
+            full_list = list(self._owned_cache)
+            shop_id = None
+        total = len(full_list)
+        if total <= 1:
+            return
+        from PySide6.QtWidgets import QInputDialog  # noqa: PLC0415
+
+        dlg = QInputDialog(self)
+        dlg.setWindowTitle("Ustaw globalną pozycję w rankingu")
+        dlg.setInputMode(QInputDialog.InputMode.IntInput)
+        dlg.setLabelText(f"Nowe miejsce globalne dla „{perfume.display_title}” (1 – {total}):")
+        dlg.setIntRange(1, total)
+        dlg.setIntValue(max(1, min(total, int(perfume.rank_position) + 1)))
+        for lbl in dlg.findChildren(QLabel):
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+        if dlg.exec() != QInputDialog.DialogCode.Accepted:
+            return
+        new_idx = max(0, min(total - 1, dlg.intValue() - 1))
+        prev_order = [int(p.id) for p in full_list if p.id is not None]
+        if int(perfume.id) not in prev_order:
+            return
+        new_order = [pid for pid in prev_order if pid != int(perfume.id)]
+        new_order.insert(new_idx, int(perfume.id))
+        if new_order == prev_order:
+            return
+        if lt == "shop" and shop_id is not None:
+            self.db.reorder_perfumes(new_order, list_type="shop", shop_id=shop_id)
+        else:
+            self.db.reorder_perfumes(new_order, list_type=lt)
+        undo_entry: dict[str, object] = {
+            "kind": "reorder",
+            "list_type": lt,
+            "shop_id": shop_id,
+            "prev_order": prev_order,
+            "is_auto_sort": False,
+        }
+        self._push_undo(undo_entry)
+        self._reload_list(lt, keep_selected_id=int(perfume.id), preferred_shop_id=shop_id)
+        self.show_toast(
+            f"✓ Przeniesiono „{perfume.display_title}” na #{new_idx + 1}",
+            duration_ms=4500,
+            action_label="↩ Cofnij",
+            on_action=lambda e=undo_entry: self._undo_specific_entry(e),
+        )
 
     def _on_single_field_update(
         self,
         perfume: Perfume,
         *,
         tier: str | None = None,
+        user_rating: float | None = None,
         item_kind: str | None = None,
         volume: str | None = None,
         price: str | None = None,
@@ -2030,6 +2322,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         new_tags: list[str] | None = None
         if tier is not None:
             snap["tier"] = fresh.tier
+        if user_rating is not None:
+            snap["user_rating"] = fresh.user_rating
         if item_kind is not None:
             snap["item_kind"] = fresh.item_kind
         if volume is not None:
@@ -2058,6 +2352,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         self.db.update_user_fields(
             int(fresh.id),
             tier=tier,
+            user_rating=user_rating,
             item_kind=item_kind,
             volume=volume,
             price=price,
@@ -2076,15 +2371,21 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         )
 
     def _on_set_single_remaining_pct(self, perfume: Perfume, pct: int | None) -> None:
+        from src.ledger_analytics import clear_bottle_ml_accumulators  # noqa: PLC0415
+
         if perfume.id is None:
             return
+        pid = int(perfume.id)
+        self._flush_detail_for_id(pid)
+        prev_accs = {pid: clear_bottle_ml_accumulators(self.db, pid)}
         undo_entry: dict[str, object] = {
             "kind": "bulk_fields",
             "list_type": "owned",
-            "prev_fields": {int(perfume.id): {"remaining_pct": perfume.remaining_pct}},
+            "prev_fields": {pid: {"remaining_pct": perfume.remaining_pct}},
+            "prev_accs": prev_accs,
         }
         self._push_undo(undo_entry)
-        self.db.update_user_fields(int(perfume.id), remaining_pct=pct, update_remaining_pct=True)
+        self.db.update_user_fields(pid, remaining_pct=pct, update_remaining_pct=True)
         self._reload_list("owned")
         lbl = f"{pct}%" if pct is not None else "nieśledzony"
         self.show_toast(
@@ -2140,8 +2441,18 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
 
         self._clear_undo_sort_state()
         created = self.db.add_perfume(self._build_perfume_from_cleaned(entry, "owned"))
+        undo_entry: dict[str, object] | None = None
+        if created.id is not None:
+            undo_entry = {"kind": "bulk_add", "ids": [int(created.id)]}
+            self._push_undo(undo_entry)
         self._quick_add_edit.clear()
         self._reload_list("owned", keep_selected_id=created.id)
+        self.show_toast(
+            f"✓ Dodano „{created.display_title}” do Kolekcji",
+            duration_ms=5000,
+            action_label="↩ Cofnij" if undo_entry is not None else "",
+            on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry is not None else None,
+        )
         self._start_enrich([created])
 
     def _on_bulk_import(self, entries: list[CleanedPerfumeEntry], target_list: str, auto_enrich: bool) -> None:
@@ -2176,11 +2487,18 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             existing_items = self._owned_cache if target_list == "owned" else self._wishlist_cache
             by_id = {int(p.id): p for p in existing_items if p.id is not None}
             m_idx = self._get_match_index(target_list)
+            dirty_existing: dict[int, Perfume] = {}
             for m in models:
-                hit = m_idx.find_match_with_id(m.display_title, mode="smart")
+                lookup_name = (
+                    f"{m.display_title} {m.concentration}".strip()
+                    if (m.concentration and m.concentration.casefold() not in m.display_title.casefold())
+                    else m.display_title
+                )
+                hit = m_idx.find_match_with_id(lookup_name, mode="smart")
                 if hit is not None and hit[0] is not None and int(hit[0]) in by_id:
                     ex_p = by_id[int(hit[0])]
-                    snap: dict[str, object] = {}
+                    ex_id = int(ex_p.id) if ex_p.id is not None else 0
+                    snap = merged_prev_fields.setdefault(ex_id, {}) if ex_id else {}
                     changed = False
                     for attr in (
                         "volume",
@@ -2193,20 +2511,43 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                         "tier",
                     ):
                         if not getattr(ex_p, attr) and getattr(m, attr):
-                            snap[attr] = getattr(ex_p, attr)
+                            snap.setdefault(attr, getattr(ex_p, attr))
                             setattr(ex_p, attr, getattr(m, attr))
                             changed = True
                     if not ex_p.user_tags and m.user_tags:
-                        snap["user_tags"] = list(ex_p.user_tags)
+                        snap.setdefault("user_tags", list(ex_p.user_tags))
                         ex_p.user_tags = list(m.user_tags)
                         changed = True
-                    if changed:
-                        if ex_p.id is not None:
-                            merged_prev_fields[int(ex_p.id)] = snap
-                        self.db.update_perfume(ex_p)
-                        updated_cnt += 1
+                    if changed and ex_id:
+                        dirty_existing[ex_id] = ex_p
+                    elif not snap and ex_id in merged_prev_fields:
+                        merged_prev_fields.pop(ex_id, None)
                     continue
+                if to_create:
+                    batch_idx = PerfumeMatchIndex(to_create)
+                    b_hit = batch_idx.find_match(lookup_name, mode="smart")
+                    if b_hit is not None:
+                        b_norm = normalize_search_text(b_hit[0])
+                        target_new = next((nc for nc in to_create if normalize_search_text(nc.display_title) == b_norm), to_create[0])
+                        for attr in (
+                            "volume",
+                            "item_kind",
+                            "price",
+                            "fragrantica_url",
+                            "parfumo_url",
+                            "perfumehub_url",
+                            "scento_url",
+                            "tier",
+                        ):
+                            if not getattr(target_new, attr) and getattr(m, attr):
+                                setattr(target_new, attr, getattr(m, attr))
+                        if not target_new.user_tags and m.user_tags:
+                            target_new.user_tags = list(m.user_tags)
+                        continue
                 to_create.append(m)
+            for ex_p in dirty_existing.values():
+                self.db.update_perfume(ex_p)
+                updated_cnt += 1
         else:
             to_create = models
         created = self.db.add_perfumes_bulk(to_create) if to_create else []
@@ -2283,15 +2624,36 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
 
     def _on_shop_selected(self, shop_id: int | None) -> None:
         self._shop_tab.detail_panel.flush_pending_edits()
+        prev_sid = self._active_shop_id
         self._active_shop_id = self._resolve_active_shop_id(shop_id)
         self.db.set_last_shop_id(self._active_shop_id)
+        shop_items = self._active_shop_perfumes()
         self._shop_tab.load_shop(
-            self._active_shop_perfumes(),
+            shop_items,
             haystack_cache=self._haystack_cache,
             shops=self._shops_cache,
             active_shop_id=self._active_shop_id,
             emit_if_same_id=True,
         )
+        if (
+            prev_sid is not None
+            and self._active_shop_id is not None
+            and prev_sid != self._active_shop_id
+            and self._shop_tab._has_active_filters()
+            and shop_items
+            and self._shop_tab.shop_list.count() == 0
+        ):
+            shop_label = (
+                "Wszystkie sklepy"
+                if self._active_shop_id == ALL_SHOPS_ID
+                else next((s.name for s in self._shops_cache if s.id == self._active_shop_id), "wybranym sklepie")
+            )
+            self.show_toast(
+                f"ℹ Brak trafień dla aktywnych filtrów w „{shop_label}”",
+                duration_ms=5500,
+                action_label="✕ Wyczyść filtry",
+                on_action=lambda: self._shop_tab.clear_all_filters(emit_if_same_id=True),
+            )
 
     def _on_create_shop(self, name: str, notes: str = "") -> None:
         ship_meta = getattr(self._shop_tab, "last_shipping_meta", None)
@@ -2449,9 +2811,19 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 if reply != QMessageBox.StandardButton.Yes:
                     return
         created = self.db.add_perfume(self._build_perfume_from_cleaned(entry, "shop"), shop_id=target_shop.id)
+        undo_entry: dict[str, object] | None = None
+        if created.id is not None:
+            undo_entry = {"kind": "bulk_add", "ids": [int(created.id)]}
+            self._push_undo(undo_entry)
         self.db.set_last_shop_id(target_shop.id)
         self._shop_tab.quick_add_edit.clear()
         self._reload_list("shop", keep_selected_id=created.id, preferred_shop_id=target_shop.id)
+        self.show_toast(
+            f"✓ Dodano „{created.display_title}” do sklepu „{target_shop.name}”",
+            duration_ms=5000,
+            action_label="↩ Cofnij" if undo_entry is not None else "",
+            on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry is not None else None,
+        )
         self._start_enrich([created])
 
     def _on_shop_paste_offer(
@@ -2477,16 +2849,14 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         except ValueError as exc:
             show_plain_message(self, "Nieprawidłowa nazwa sklepu", str(exc), icon=QMessageBox.Icon.Warning)
             return False
-        replaced_entry: dict[str, object] | None = None
+        replaced_snaps: list[DeletedPerfumeSnapshot] = []
         if replace_existing and target_shop.id is not None:
             self._shop_tab.detail_panel.discard_pending_edits()
             prev_ids = [int(p.id) for p in self._shop_cache if p.shop_id == target_shop.id and p.id is not None]
             if prev_ids:
-                snaps = self.db.snapshot_perfumes_for_undo(prev_ids)
-                if snaps:
-                    self._last_deleted_snapshot = snaps
-                    replaced_entry = {"kind": "delete", "snapshots": snaps, "list_type": "shop"}
-                    self._push_undo(replaced_entry)
+                replaced_snaps = self.db.snapshot_perfumes_for_undo(prev_ids)
+                if replaced_snaps:
+                    self._last_deleted_snapshot = replaced_snaps
             self.db.clear_list("shop", shop_id=target_shop.id)
         models = [self._build_perfume_from_cleaned(entry, "shop") for entry in entries]
         if batch_tags or batch_tier:
@@ -2506,11 +2876,18 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             existing_shop = [p for p in self._shop_cache if p.shop_id == target_shop.id]
             by_id = {int(p.id): p for p in existing_shop if p.id is not None}
             m_idx = PerfumeMatchIndex(existing_shop)
+            dirty_existing: dict[int, Perfume] = {}
             for m in models:
-                hit = m_idx.find_match_with_id(m.display_title, mode="smart")
+                lookup_name = (
+                    f"{m.display_title} {m.concentration}".strip()
+                    if (m.concentration and m.concentration.casefold() not in m.display_title.casefold())
+                    else m.display_title
+                )
+                hit = m_idx.find_match_with_id(lookup_name, mode="smart")
                 if hit is not None and hit[0] is not None and int(hit[0]) in by_id:
                     ex_p = by_id[int(hit[0])]
-                    snap: dict[str, object] = {}
+                    ex_id = int(ex_p.id) if ex_p.id is not None else 0
+                    snap = merged_prev_fields.setdefault(ex_id, {}) if ex_id else {}
                     changed = False
                     for attr in (
                         "volume",
@@ -2523,23 +2900,55 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                         "tier",
                     ):
                         if not getattr(ex_p, attr) and getattr(m, attr):
-                            snap[attr] = getattr(ex_p, attr)
+                            snap.setdefault(attr, getattr(ex_p, attr))
                             setattr(ex_p, attr, getattr(m, attr))
                             changed = True
                     if not ex_p.user_tags and m.user_tags:
-                        snap["user_tags"] = list(ex_p.user_tags)
+                        snap.setdefault("user_tags", list(ex_p.user_tags))
                         ex_p.user_tags = list(m.user_tags)
                         changed = True
-                    if changed:
-                        if ex_p.id is not None:
-                            merged_prev_fields[int(ex_p.id)] = snap
-                        self.db.update_perfume(ex_p)
-                        updated_cnt += 1
+                    if changed and ex_id:
+                        dirty_existing[ex_id] = ex_p
+                    elif not snap and ex_id in merged_prev_fields:
+                        merged_prev_fields.pop(ex_id, None)
                     continue
+                if to_create:
+                    batch_idx = PerfumeMatchIndex(to_create)
+                    b_hit = batch_idx.find_match(lookup_name, mode="smart")
+                    if b_hit is not None:
+                        b_norm = normalize_search_text(b_hit[0])
+                        target_new = next((nc for nc in to_create if normalize_search_text(nc.display_title) == b_norm), to_create[0])
+                        for attr in (
+                            "volume",
+                            "item_kind",
+                            "price",
+                            "fragrantica_url",
+                            "parfumo_url",
+                            "perfumehub_url",
+                            "scento_url",
+                            "tier",
+                        ):
+                            if not getattr(target_new, attr) and getattr(m, attr):
+                                setattr(target_new, attr, getattr(m, attr))
+                        if not target_new.user_tags and m.user_tags:
+                            target_new.user_tags = list(m.user_tags)
+                        continue
                 to_create.append(m)
+            for ex_p in dirty_existing.values():
+                self.db.update_perfume(ex_p)
+                updated_cnt += 1
         else:
             to_create = models
         created = self.db.add_perfumes_bulk(to_create, shop_id=target_shop.id) if to_create else []
+        replaced_entry: dict[str, object] | None = None
+        if replace_existing and (replaced_snaps or created):
+            replaced_entry = {
+                "kind": "replace_shop_offer",
+                "shop_id": target_shop.id,
+                "snapshots": replaced_snaps,
+                "created_ids": [int(p.id) for p in created if p.id is not None],
+            }
+            self._push_undo(replaced_entry)
         undo_entry: dict[str, object] | None = replaced_entry
         if replaced_entry is None and (created or merged_prev_fields):
             undo_entry = {
@@ -2587,6 +2996,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         from src.perfumehub_importer import build_perfume_from_ph_offer  # noqa: PLC0415
         from src.ui.perfumehub_import_dialog import PerfumeHubImportDialog  # noqa: PLC0415
 
+        breaker, limiter = self.worker.shared_http_controls()
         dlg = PerfumeHubImportDialog(
             self._shops_cache,
             active_shop_id=self._active_shop_id,
@@ -2595,6 +3005,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             get_setting_cb=self.db.get_setting,
             set_setting_cb=self.db.set_setting,
             profile_id=self._current_profile.id,
+            breaker=breaker,
+            limiter=limiter,
             parent=self,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.result_data is None:
@@ -2611,7 +3023,38 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             show_plain_message(self, "Nieprawidłowa nazwa sklepu", str(exc), icon=QMessageBox.Icon.Warning)
             return
         models = [build_perfume_from_ph_offer(offer, list_type="shop") for offer in res.offers]
+        existing_bucket = [p for p in self._shop_cache if p.shop_id == target_shop.id] if target_shop.id is not None else []
+        if existing_bucket:
+            idx_ex = PerfumeMatchIndex(existing_bucket)
+            dup_models = [m for m in models if idx_ex.find_match(m.display_title, mode="smart") is not None]
+            if dup_models:
+                dup_names = ", ".join(m.display_title for m in dup_models[:6])
+                if len(dup_models) > 6:
+                    dup_names += f" (+{len(dup_models) - 6})"
+                reply = show_plain_message(
+                    self,
+                    "Wykryto duplikaty w sklepie docelowym",
+                    f"Następujące pozycje wyglądają na już obecne w sklepie „{target_shop.name}”:\n{dup_names}\n\n"
+                    "• Tak — pomiń duplikaty i dodaj pozostałe\n"
+                    "• Nie — dodaj wszystkie mimo to\n"
+                    "• Anuluj — przerwij import",
+                    icon=QMessageBox.Icon.Question,
+                    buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                    default_button=QMessageBox.StandardButton.Yes,
+                )
+                if reply == QMessageBox.StandardButton.Cancel:
+                    return
+                if reply == QMessageBox.StandardButton.Yes:
+                    dup_set = {id(m) for m in dup_models}
+                    models = [m for m in models if id(m) not in dup_set]
+                    if not models:
+                        self.show_toast("Pominięto — wszystkie wybrane oferty już są w tym sklepie")
+                        return
         created = self.db.add_perfumes_bulk(models, shop_id=target_shop.id)
+        undo_entry: dict[str, object] | None = None
+        if created:
+            undo_entry = {"kind": "bulk_add", "ids": [int(p.id) for p in created if p.id is not None]}
+            self._push_undo(undo_entry)
         self.db.set_last_shop_id(target_shop.id)
         self._reload_list(
             "shop",
@@ -2619,7 +3062,12 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             preferred_shop_id=target_shop.id,
         )
         self._switch_page(5)
-        self.show_toast(f"🌐 Dodano {len(created)} flakonów z PerfumeHub do sklepu „{target_shop.name}”")
+        self.show_toast(
+            f"🌐 Dodano {len(created)} flakonów z PerfumeHub do sklepu „{target_shop.name}”",
+            duration_ms=6000,
+            action_label="↩ Cofnij" if undo_entry is not None else "",
+            on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry is not None else None,
+        )
         if res.auto_enrich_rest and created:
             self._start_enrich(created)
 
@@ -2709,18 +3157,19 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             target_shop_id = target_shop.id
             target_shop_name = target_shop.name
             replace_existing = bool(dlg.replace_existing)
+            replaced_snaps: list[DeletedPerfumeSnapshot] = []
             if replace_existing and target_shop_id is not None:
                 prev_ids = [int(p.id) for p in self._shop_cache if p.shop_id == target_shop_id and p.id is not None]
                 if prev_ids:
-                    snapshots = self.db.snapshot_perfumes_for_undo(prev_ids)
-                    if snapshots:
-                        self._last_deleted_snapshot = snapshots
-                        self._push_undo({"kind": "delete", "snapshots": snapshots, "list_type": "shop"})
+                    replaced_snaps = self.db.snapshot_perfumes_for_undo(prev_ids)
+                    if replaced_snaps:
+                        self._last_deleted_snapshot = replaced_snaps
                 self.db.clear_list("shop", shop_id=target_shop_id)
                 existing_bucket: list[Perfume] = []
             else:
                 existing_bucket = [p for p in self._shop_cache if p.shop_id == target_shop_id]
         else:
+            replaced_snaps = []
             existing_bucket = self._owned_cache if target == "owned" else self._wishlist_cache
         match_idx = PerfumeMatchIndex(existing_bucket) if existing_bucket else None
         fresh_results: list[DiscoveryResult] = []
@@ -2731,17 +3180,34 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 continue
             fresh_results.append(res)
         skipped_dups = len(skipped_results)
-        if skipped_results:
+        if skipped_results and target != "shop":
             self._discovery_tab.unmark_added(skipped_results, list_type=target)
         if not fresh_results:
             if replace_existing and target_shop_id is not None:
+                if replaced_snaps:
+                    self._push_undo(
+                        {
+                            "kind": "replace_shop_offer",
+                            "shop_id": target_shop_id,
+                            "snapshots": replaced_snaps,
+                            "created_ids": [],
+                        }
+                    )
                 self._reload_list("shop", preferred_shop_id=target_shop_id)
             self.show_toast(f"Pominięto — wszystkie zaznaczone pozycje już istnieją ({skipped_dups} duplikatów)")
             return
         models = [build_perfume_from_discovery(res, list_type=target) for res in fresh_results]
         created = self.db.add_perfumes_bulk(models, shop_id=target_shop_id)
         undo_entry: dict[str, object] | None = None
-        if created:
+        if replace_existing and (replaced_snaps or created):
+            undo_entry = {
+                "kind": "replace_shop_offer",
+                "shop_id": target_shop_id,
+                "snapshots": replaced_snaps,
+                "created_ids": [int(p.id) for p in created if p.id is not None],
+            }
+            self._push_undo(undo_entry)
+        elif created:
             undo_entry = {"kind": "bulk_add", "ids": [int(p.id) for p in created if p.id is not None]}
             self._push_undo(undo_entry)
         if target == "shop" and target_shop_id is not None:
@@ -2751,6 +3217,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             keep_selected_id=created[0].id if created else None,
             preferred_shop_id=target_shop_id,
         )
+        self._discovery_tab.refresh_existing_badges()
         label = f"sklepu „{target_shop_name}”" if target == "shop" and target_shop_name else _LIST_GENITIVE_LABELS.get(target, "Sklepu")
         dup_part = f" (pominięto {skipped_dups} duplikatów)" if skipped_dups else ""
         needs_cover = [p for p in created if p.image_url and not p.image_local_path]
@@ -2763,21 +3230,15 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry is not None else None,
             )
             self._start_enrich(created, skip_existing_sources=True)
-        elif needs_cover:
-            self.show_toast(
-                f"✓ Dodano {len(created)} pozycji z Odkrywcy do {label}{dup_part}",
-                duration_ms=6500,
-                action_label="🖼 Pobierz okładki",
-                on_action=lambda items=list(needs_cover): self._start_enrich(items, skip_existing_sources=True),
-            )
         else:
             def _jump_added(tp: int = target_page, t: str = target) -> None:
                 self._switch_page(tp)
                 if t == "wishlist":
                     self._wishlist_tab.show_wishlist_subtab()
 
+            cover_hint = " · okładki: użyj „Odśwież”" if needs_cover else ""
             self.show_toast(
-                f"✓ Dodano {len(created)} pozycji z Odkrywcy do {label}{dup_part}",
+                f"✓ Dodano {len(created)} pozycji z Odkrywcy do {label}{dup_part}{cover_hint}",
                 duration_ms=6500,
                 action_label="↩ Cofnij" if undo_entry is not None else "→ Przejdź",
                 on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry is not None else _jump_added,
@@ -2909,6 +3370,33 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
 
         self._clear_undo_sort_state()
         has_extras = bool(raw_sessions or raw_notes or raw_shops)
+        safety_bak_name = ""
+        if (
+            (strategy in ("overwrite", "copy") or bool(other_profile_note))
+            and str(self.db.db_path) != ":memory:"
+            and self.db.db_path.exists()
+        ):
+            from datetime import UTC, datetime  # noqa: PLC0415
+
+            stamp = datetime.now(tz=UTC).astimezone().strftime("%Y%m%d_%H%M%S_%f")
+            bak_path = self.db.db_path.with_name(f"{self.db.db_path.name}.pre_json_import_{stamp}.bak")
+            try:
+                saved_bak = self.db.backup_database(bak_path)
+                safety_bak_name = saved_bak.name
+            except (OSError, sqlite3.Error) as exc:
+                _log.warning("Nie udało się zapisać kopii bezpieczeństwa przed importem JSON: %s", exc)
+                show_plain_message(
+                    self,
+                    "Błąd kopii bezpieczeństwa",
+                    f"Nie udało się utworzyć kopii bezpieczeństwa przed importem JSON:\n{exc}",
+                    icon=QMessageBox.Icon.Warning,
+                )
+                return
+        prev_ids = {
+            int(p.id)
+            for p in (*self._owned_cache, *self._wishlist_cache, *self._shop_cache)
+            if p.id is not None
+        }
         imported_sessions = 0
         imported_notes = 0
         if has_extras:
@@ -2926,6 +3414,17 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             for panel in self._all_detail_panels():
                 if panel.current_perfume_id() is not None:
                     panel.notes_timeline.reload()
+        undo_entry: dict[str, object] | None = None
+        if strategy in ("skip", "copy") and not plan.to_update and not has_extras:
+            after_ids = {
+                int(p.id)
+                for p in (*self._owned_cache, *self._wishlist_cache, *self._shop_cache)
+                if p.id is not None
+            }
+            new_ids = sorted(after_ids - prev_ids)
+            if new_ids:
+                undo_entry = {"kind": "bulk_add", "ids": new_ids}
+                self._push_undo(undo_entry)
         src_suffix = f" (z profilu {source_profile})" if other_profile_note else ""
         extras_suffix = (
             f"; Arena: +{imported_sessions}, Dziennik: +{imported_notes}"
@@ -2939,9 +3438,12 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         if un_n > 0:
             unmatched_parts.append(f"{un_n} wpisów Dziennika")
         unmatched_suffix = f"; pominięto niedopasowanych: {', '.join(unmatched_parts)}" if unmatched_parts else ""
+        bak_suffix = f"; kopia: {safety_bak_name}" if safety_bak_name else ""
         self.show_toast(
-            f"✓ Import JSON{src_suffix}: dodano {len(plan.to_add)}, nadpisano {len(plan.to_update)}, pominięto {plan.skipped}{extras_suffix}{unmatched_suffix}",
-            duration_ms=4800,
+            f"✓ Import JSON{src_suffix}: dodano {len(plan.to_add)}, nadpisano {len(plan.to_update)}, pominięto {plan.skipped}{extras_suffix}{unmatched_suffix}{bak_suffix}",
+            duration_ms=6500 if undo_entry is not None else 4800,
+            action_label="↩ Cofnij" if undo_entry is not None else "",
+            on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry is not None else None,
         )
 
     def _on_similar_perfume_clicked(self, name: str) -> None:
@@ -2967,6 +3469,73 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 self.show_toast(f"⭐ „{match_wl.display_title}” jest już na Twojej Liście Życzeń")
                 return
 
+        # Sprawdź oferty zapisanych Sklepów zanim zaproponujesz dodanie na Życzenia
+        shop_matches = [
+            p
+            for p in self._shop_cache
+            if p.id is not None
+        ]
+        if shop_matches:
+            from src.deduplicator import PerfumeMatchIndex  # noqa: PLC0415
+            from src.models import effective_pln_price  # noqa: PLC0415
+
+            shop_idx = PerfumeMatchIndex(shop_matches)
+            s_hit = shop_idx.find_match_with_id(name, mode="smart")
+            if s_hit is not None and s_hit[0] is not None:
+                matching_offers = [
+                    sp for sp in shop_matches if sp.id == s_hit[0]
+                ]
+                if not matching_offers:
+                    matching_offers = []
+                # Wybierz najtańszą ofertę sklepową dla zapachu
+                cand_obj = matching_offers[0] if matching_offers else None
+                if cand_obj is not None:
+                    cand_idx = PerfumeMatchIndex([cand_obj])
+                    best_offer = min(
+                        (
+                            sp
+                            for sp in shop_matches
+                            if cand_idx.find_match(sp.display_title, mode="smart") is not None
+                        ),
+                        key=lambda sp: effective_pln_price(sp) if effective_pln_price(sp) is not None else 1e12,
+                        default=cand_obj,
+                    )
+                    pr_v = effective_pln_price(best_offer)
+                    pr_s = f" ({pr_v:.0f} zł)" if pr_v is not None else ""
+                    box = QMessageBox(self)
+                    box.setWindowTitle("Znaleziono w Sklepach")
+                    box.setIcon(QMessageBox.Icon.Question)
+                    box.setTextFormat(Qt.TextFormat.PlainText)
+                    box.setText(
+                        f"Nie masz jeszcze „{name}” w Kolekcji ani na Liście Życzeń, "
+                        f"ale jest dostępny w sklepie „{best_offer.shop_name or 'Sklep'}”{pr_s}."
+                    )
+                    btn_shop = box.addButton("🏪 Pokaż najtańszą ofertę w Sklepie", QMessageBox.ButtonRole.AcceptRole)
+                    btn_wl = box.addButton("☆ Dodaj na Listę Życzeń", QMessageBox.ButtonRole.ActionRole)
+                    box.addButton("Anuluj", QMessageBox.ButtonRole.RejectRole)
+                    box.exec()
+                    clicked = box.clickedButton()
+                    if clicked == btn_shop and best_offer.id is not None:
+                        self._jump_to_perfume_by_id(int(best_offer.id))
+                        self.show_toast(f"🏪 Otwarto ofertę: {best_offer.display_title}")
+                        return
+                    if clicked == btn_wl:
+                        cleaned = clean_perfume_line(name)
+                        if cleaned:
+                            created = self.db.add_perfume(self._build_perfume_from_cleaned(cleaned, "wishlist"))
+                            undo_entry: dict[str, object] = {"kind": "bulk_add", "ids": [int(created.id)]} if created.id is not None else {}
+                            if undo_entry:
+                                self._push_undo(undo_entry)
+                            self._reload_list("wishlist", keep_selected_id=created.id)
+                            self._start_enrich([created])
+                            self.show_toast(
+                                f"⭐ Dodano „{created.display_title}” na Listę Życzeń",
+                                duration_ms=5000,
+                                action_label="↩ Cofnij" if undo_entry else "",
+                                on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry else None,
+                            )
+                    return
+
         reply = show_plain_message(
             self,
             "Dodać do Listy Życzeń?",
@@ -2978,9 +3547,17 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             cleaned = clean_perfume_line(name)
             if cleaned:
                 created = self.db.add_perfume(self._build_perfume_from_cleaned(cleaned, "wishlist"))
+                undo_entry = {"kind": "bulk_add", "ids": [int(created.id)]} if created.id is not None else {}
+                if undo_entry:
+                    self._push_undo(undo_entry)
                 self._reload_list("wishlist", keep_selected_id=created.id)
                 self._start_enrich([created])
-                self.show_toast(f"⭐ Dodano „{created.display_title}” na Listę Życzeń")
+                self.show_toast(
+                    f"⭐ Dodano „{created.display_title}” na Listę Życzeń",
+                    duration_ms=5000,
+                    action_label="↩ Cofnij" if undo_entry else "",
+                    on_action=(lambda e=undo_entry: self._undo_specific_entry(e)) if undo_entry else None,
+                )
 
     def _on_order_changed(self, ordered_ids: list[int], list_type: str) -> None:
         if not ordered_ids:
@@ -2995,14 +3572,19 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             prev_order = [int(p.id) for p in prev_list if p.id is not None]
             self.db.reorder_perfumes(ordered_ids, list_type=list_type)
         if prev_order and prev_order != list(ordered_ids):
-            self._push_undo(
-                {
-                    "kind": "reorder",
-                    "list_type": list_type,
-                    "shop_id": self._active_shop_id if list_type == "shop" else None,
-                    "prev_order": prev_order,
-                    "is_auto_sort": False,
-                }
+            undo_entry: dict[str, object] = {
+                "kind": "reorder",
+                "list_type": list_type,
+                "shop_id": self._active_shop_id if list_type == "shop" else None,
+                "prev_order": prev_order,
+                "is_auto_sort": False,
+            }
+            self._push_undo(undo_entry)
+            self.show_toast(
+                "↕ Zmieniono kolejność",
+                duration_ms=4500,
+                action_label="↩ Cofnij",
+                on_action=lambda e=undo_entry: self._undo_specific_entry(e),
             )
         pos_map = {pid: pos for pos, pid in enumerate(ordered_ids)}
         if list_type == "owned":
@@ -3012,6 +3594,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             self._clear_undo_sort_state("wishlist")
             target_cache = self._wishlist_cache
         else:
+            self._clear_undo_sort_state("shop")
             target_cache = self._shop_cache
 
         for p in target_cache:
@@ -3053,6 +3636,15 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         include_specs = getattr(panel, "last_save_included_specs", False) if same_panel else False
         name_or_url_changed = panel.last_save_name_or_url_changed if same_panel else True
         taste_changed = panel.last_save_taste_changed if same_panel else True
+        if perfume.list_type == "owned":
+            prev_db_row = self.db.get_perfume(int(perfume.id))
+            if prev_db_row is not None and prev_db_row.remaining_pct != perfume.remaining_pct:
+                from src.ledger_analytics import clear_bottle_ml_accumulators  # noqa: PLC0415
+
+                cleared_accs = clear_bottle_ml_accumulators(self.db, int(perfume.id))
+                if not hasattr(self, "_last_cleared_accs"):
+                    self._last_cleared_accs: dict[int, dict[str, object]] = {}
+                self._last_cleared_accs[int(perfume.id)] = cleared_accs
         self.db.update_user_fields(
             perfume.id,
             name=perfume.name,
@@ -3148,6 +3740,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         if fresh is None:
             _cleanup_new()
             return
+        pre_snapshot = copy.deepcopy(fresh)
         prev_path = fresh.image_local_path
         fresh.image_local_path = new_path
         if clear_url:
@@ -3156,10 +3749,14 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         self.db.update_perfume(fresh, profile_id=profile_id, resolve_cached_image=False)
         if prev_path and prev_path != new_path:
             PixmapCache.invalidate(prev_path)
-            if Path(prev_path).name.startswith("bottle_custom_"):
-                self.db.cleanup_orphan_images(only_names=[prev_path])
         if new_path:
             PixmapCache.invalidate(new_path)
+        undo_entry: dict[str, object] = {
+            "kind": "full_perfume_snapshot",
+            "snapshot": pre_snapshot,
+            "list_type": fresh.list_type,
+        }
+        self._push_undo(undo_entry)
         self._replace_in_cache(fresh, invalidate_match_index=False)
         if fresh.list_type == "owned":
             self._collection_tab.update_perfume_in_view(fresh, update_detail=True)
@@ -3167,7 +3764,12 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             self._wishlist_tab.update_wishlist_item(fresh, update_detail=True)
         else:
             self._shop_tab.update_perfume_in_view(fresh, update_detail=True)
-        self.show_toast("✓ Zaktualizowano okładkę flakonu" if new_path else "🗑 Usunięto okładkę flakonu")
+        self.show_toast(
+            "✓ Zaktualizowano okładkę flakonu" if new_path else "🗑 Usunięto okładkę flakonu",
+            duration_ms=6000,
+            action_label="↩ Cofnij",
+            on_action=lambda e=undo_entry: self._undo_specific_entry(e),
+        )
 
     def _on_custom_image_requested(self, perfume: Perfume, payload: object) -> None:
         """Zapisuje własne zdjęcie flakonu (w QThreadPool dla obrazu) albo synchronicznie usuwa obecne."""
@@ -3324,6 +3926,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         if kind == "bulk_tiers":
             prev_tiers: dict[int, str] = dict(entry.get("prev_tiers") or {})  # type: ignore[arg-type]
             if prev_tiers:
+                self._discard_pending_edits_for_ids({int(pid) for pid in prev_tiers})
                 restored = self.db.bulk_set_tiers(prev_tiers)
                 self._reload_list("owned", keep_selected_ids=set(prev_tiers.keys()))
                 self.show_toast(f"↩ Przywrócono poprzednie Tiery ({restored} pozycji)")
@@ -3332,6 +3935,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             pid = int(entry.get("perfume_id") or 0)
             lt = str(entry.get("list_type") or "owned")
             prev_state = dict(entry.get("prev_state") or {})  # type: ignore[arg-type]
+            if pid:
+                self._discard_pending_edits_for_ids({pid})
             rec = self.db.get_perfume(pid)
             if rec is not None:
                 prev_metrics = dict(prev_state.get("metrics") or {})  # type: ignore[arg-type]
@@ -3360,9 +3965,96 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                     self._reload_list(lt, keep_selected_id=pid, preferred_shop_id=rec.shop_id if lt == "shop" else None)
                     self.show_toast("↩ Przywrócono poprzednie dane Parfumo")
             return
+        if kind == "replace_shop_offer":
+            shop_id = entry.get("shop_id")
+            created_ids = [int(pid) for pid in (entry.get("created_ids") or []) if isinstance(pid, int)]  # type: ignore[arg-type]
+            snapshots: list[DeletedPerfumeSnapshot] = list(entry.get("snapshots") or [])  # type: ignore[arg-type]
+            existing_new = [pid for pid in created_ids if self.db.get_perfume(pid) is not None]
+            if existing_new:
+                self._discard_pending_edits_for_ids(set(existing_new))
+                self.db.bulk_delete_perfumes(existing_new)
+            self._last_deleted_snapshot = None
+            if snapshots:
+                self.db.restore_deleted_snapshots(snapshots)
+            self._reload_list(
+                "shop",
+                preferred_shop_id=int(shop_id) if isinstance(shop_id, int) else None,
+            )
+            self._ranking_tab.mark_dirty()
+            self._stats_tab.mark_dirty()
+            self.show_toast(
+                f"↩ Przywrócono poprzednią ofertę sklepu ({len(snapshots)} pozycji)",
+                duration_ms=4500,
+            )
+            return
+        if kind == "upgrade_bottle":
+            snap_p = entry.get("snapshot")
+            prev_acc = entry.get("prev_acc")
+            created_tx_id = entry.get("created_tx_id")
+            created_note_id = entry.get("created_note_id")
+            created_batch_id = entry.get("created_batch_id")
+            wl_snaps: list[DeletedPerfumeSnapshot] = list(entry.get("deleted_wishlist_snapshots") or [])  # type: ignore[arg-type]
+            if isinstance(snap_p, Perfume) and snap_p.id is not None:
+                self._discard_pending_edits_for_ids({int(snap_p.id)})
+                self.db.update_perfume(copy.deepcopy(snap_p))
+                if isinstance(prev_acc, dict):
+                    from src.ledger_analytics import restore_bottle_ml_accumulators  # noqa: PLC0415
+
+                    restore_bottle_ml_accumulators(self.db, int(snap_p.id), prev_acc)
+            if isinstance(created_tx_id, int):
+                self.db.delete_transaction(created_tx_id)
+            if isinstance(created_batch_id, int) and hasattr(self.db, "delete_batch_record"):
+                self.db.delete_batch_record(created_batch_id)
+            if isinstance(created_note_id, int):
+                with contextlib.suppress(Exception):
+                    self.db.delete_perfume_note(created_note_id)
+            if wl_snaps:
+                self.db.restore_deleted_snapshots(wl_snaps)
+            self._reload_all()
+            self.show_toast("↩ Cofnięto awans na pełny flakon")
+            return
+        if kind == "dispose_bottle":
+            created_tx_id = entry.get("created_tx_id")
+            if isinstance(created_tx_id, int):
+                self.db.delete_transaction(created_tx_id)
+            mode = str(entry.get("mode") or "delete")
+            if mode == "delete":
+                snaps_d: list[DeletedPerfumeSnapshot] = list(entry.get("snapshots") or [])  # type: ignore[arg-type]
+                if snaps_d:
+                    self._last_deleted_snapshot = None
+                    self._restore_delete_snapshots(snaps_d)
+            else:
+                snap_p = entry.get("snapshot")
+                prev_acc = entry.get("prev_acc")
+                if isinstance(snap_p, Perfume) and snap_p.id is not None:
+                    self._discard_pending_edits_for_ids({int(snap_p.id)})
+                    self.db.update_perfume(copy.deepcopy(snap_p))
+                    if isinstance(prev_acc, dict):
+                        from src.ledger_analytics import restore_bottle_ml_accumulators  # noqa: PLC0415
+
+                        restore_bottle_ml_accumulators(self.db, int(snap_p.id), prev_acc)
+                    self._reload_list("owned", keep_selected_id=int(snap_p.id))
+            self.show_toast("↩ Cofnięto rozliczenie sprzedaży / oddania")
+            return
+        if kind == "full_perfume_snapshot":
+            snap_p = entry.get("snapshot")
+            lt = str(entry.get("list_type") or "owned")
+            if isinstance(snap_p, Perfume) and snap_p.id is not None:
+                self._discard_pending_edits_for_ids({int(snap_p.id)})
+                self.db.update_perfume(copy.deepcopy(snap_p))
+                self._reload_list(
+                    lt,
+                    keep_selected_id=int(snap_p.id),
+                    preferred_shop_id=snap_p.shop_id if lt == "shop" else None,
+                )
+                self.show_toast(f"↩ Przywrócono poprzedni stan „{snap_p.display_title}”")
+            return
         if kind == "bulk_fields":
             lt = str(entry.get("list_type") or "owned")
             prev_fields: dict[int, dict[str, object]] = dict(entry.get("prev_fields") or {})  # type: ignore[arg-type]
+            prev_accs: dict[int, dict[str, object]] = dict(entry.get("prev_accs") or {})  # type: ignore[arg-type]
+            if prev_fields:
+                self._discard_pending_edits_for_ids({int(pid) for pid in prev_fields})
             restored = 0
             for pid, snap in prev_fields.items():
                 if self.db.get_perfume(int(pid)) is None:
@@ -3378,6 +4070,10 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                     update_remaining_pct="remaining_pct" in snap,
                     user_tags=list(snap["user_tags"]) if "user_tags" in snap else None,  # type: ignore[arg-type]
                 )
+                if int(pid) in prev_accs:
+                    from src.ledger_analytics import restore_bottle_ml_accumulators  # noqa: PLC0415
+
+                    restore_bottle_ml_accumulators(self.db, int(pid), prev_accs[int(pid)])
                 restored += 1
             if restored > 0:
                 self._reload_list(
@@ -3422,6 +4118,8 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         if kind == "move":
             prev_positions: list[tuple[int, str, int | None, int]] = list(entry.get("prev_positions") or [])  # type: ignore[arg-type]
             target_list = str(entry.get("target_list") or "")
+            if prev_positions:
+                self._discard_pending_edits_for_ids({int(pos[0]) for pos in prev_positions})
             restored_count = self._undo.undo_move(self.db, prev_positions, target_list, self._reload_list)
             if restored_count > 0:
                 self.show_toast(f"↩ Cofnięto przeniesienie ({restored_count} pozycji)")
@@ -3503,11 +4201,12 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             self._on_copy_to_target(perfume, target, None)
             return
         source_list = perfume.list_type
-        prev_pos = (int(perfume.id), source_list, perfume.shop_id, int(perfume.rank_position))
+        prev_pos = (int(perfume.id), source_list, perfume.shop_id, int(perfume.rank_position), perfume.remaining_pct)
         self._clear_undo_sort_state(source_list)
         self._clear_undo_sort_state(target)
         self.db.move_to_list(perfume.id, target)
-        self._push_undo({"kind": "move", "prev_positions": [prev_pos], "target_list": target})
+        undo_entry: dict[str, object] = {"kind": "move", "prev_positions": [prev_pos], "target_list": target}
+        self._push_undo(undo_entry)
         self._reload_list(source_list)
         self._reload_list(target, keep_selected_id=perfume.id)
         dest_label = _LIST_GENITIVE_LABELS.get(target, "Sklepu")
@@ -3515,7 +4214,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             f"✓ Przeniesiono „{perfume.display_title}” do {dest_label}",
             duration_ms=4500,
             action_label="↩ Cofnij",
-            on_action=self._undo_last_action,
+            on_action=lambda e=undo_entry: self._undo_specific_entry(e),
         )
 
     def _on_copy_to_target(
@@ -3585,6 +4284,22 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         )
         return copied
 
+    def _on_single_copy_to_profile(self, perfume: Perfume, target_profile_id: int, target_list: str) -> None:
+        target_prof = self.db.get_profile(target_profile_id)
+        if target_prof is None:
+            self.show_toast("Wybrany profil docelowy już nie istnieje.")
+            return
+        copy_perfume_to_other_profile(
+            self,
+            self.db,
+            current_profile_id=self._current_profile.id,
+            perfume=perfume,
+            target_profile=target_prof,
+            target_list=target_list,
+            palette=self._palette,
+            show_toast=self.show_toast,
+        )
+
     def _on_move_to_shop(self, perfume: Perfume, target_shop_id: int) -> None:
         if perfume.id is None or (perfume.list_type == "shop" and perfume.shop_id == target_shop_id):
             return
@@ -3627,6 +4342,7 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             if reloaded is None:
                 return
             perfume = reloaded
+        pre_snapshot = copy.deepcopy(perfume)
 
         if res.fragrantica_cleared:
             perfume.fragrantica_url = ""
@@ -3674,6 +4390,13 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
             if getattr(res, "scento_changed", False):
                 perfume.scento_url = getattr(res, "scento_url", "")
             if any_changed or any_cleared:
+                link_undo: dict[str, object] = {
+                    "kind": "full_perfume_snapshot",
+                    "perfume_id": int(perfume.id) if perfume.id is not None else 0,
+                    "list_type": perfume.list_type,
+                    "snapshot": pre_snapshot,
+                }
+                self._push_undo(link_undo)
                 perfume.enrichment_error = ""
                 perfume.enrichment_status = (
                     "done" if perfume.enrichment_sources else ("partial" if perfume.primary_link else "pending")
@@ -3681,12 +4404,31 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                 self.db.update_perfume(perfume)
                 self._replace_in_cache(perfume)
                 self._sync_single_perfume_in_ui(perfume, external_only=True)
-                self.show_toast("✓ Zapisano linki bez pobierania z sieci")
+                self.show_toast(
+                    "✓ Zapisano linki bez pobierania z sieci",
+                    duration_ms=5000,
+                    action_label="↩ Cofnij",
+                    on_action=lambda e=link_undo: self._undo_specific_entry(e),
+                )
             return
 
-        if any_cleared or res.fragrantica_en_changed:
+        scento_changed = bool(getattr(res, "scento_changed", False))
+        scento_url_new = str(getattr(res, "scento_url", "") or "")
+        link_undo_entry: dict[str, object] | None = None
+        if any_changed or any_cleared:
+            link_undo_entry = {
+                "kind": "full_perfume_snapshot",
+                "perfume_id": int(perfume.id) if perfume.id is not None else 0,
+                "list_type": perfume.list_type,
+                "snapshot": pre_snapshot,
+            }
+            self._push_undo(link_undo_entry)
+
+        if any_cleared or res.fragrantica_en_changed or scento_changed:
             if res.fragrantica_en_changed:
                 perfume.fragrantica_en_url = res.fragrantica_en_url
+            if scento_changed:
+                perfume.scento_url = scento_url_new
             perfume.enrichment_error = ""
             perfume.enrichment_status = (
                 "done" if perfume.enrichment_sources else ("partial" if perfume.primary_link else "pending")
@@ -3721,7 +4463,13 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         elif res.perfumehub_changed and res.perfumehub_url:
             self._on_refresh_requested(perfume, res.perfumehub_url)
         elif res.force_refresh:
-            primary_manual = res.fragrantica_url or res.fragrantica_en_url or res.parfumo_url or res.perfumehub_url
+            primary_manual = (
+                res.fragrantica_url
+                or res.fragrantica_en_url
+                or res.parfumo_url
+                or res.perfumehub_url
+                or scento_url_new
+            )
             self._on_refresh_requested(
                 perfume,
                 primary_manual,
@@ -3732,8 +4480,13 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
                     res.perfumehub_url if primary_manual != res.perfumehub_url and res.perfumehub_url else None
                 ),
             )
-        elif any_cleared or res.fragrantica_en_changed:
-            self.show_toast("✓ Zaktualizowano linki")
+        elif any_cleared or res.fragrantica_en_changed or scento_changed:
+            self.show_toast(
+                "✓ Zaktualizowano linki",
+                duration_ms=5000,
+                action_label="↩ Cofnij" if link_undo_entry is not None else "",
+                on_action=(lambda e=link_undo_entry: self._undo_specific_entry(e)) if link_undo_entry is not None else None,
+            )
 
     def _on_refresh_requested(
         self,
@@ -3742,7 +4495,11 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         *,
         manual_parfumo_url: str | None = None,
         manual_perfumehub_url: str | None = None,
+        only_source: str | None = None,
     ) -> None:
+        if only_source and not manual_url and not manual_parfumo_url and not manual_perfumehub_url:
+            self._start_enrich([perfume], only_source=only_source)
+            return
         enqueued = self.worker.enqueue(
             perfume,
             manual_url=manual_url or None,
@@ -3788,6 +4545,9 @@ class MainWindow(MainWindowFeaturesMixin, MainWindowBatchMixin, MainWindowSyncMi
         for panel in self._all_detail_panels():
             panel.stop_timers()
         self._ranking_tab.stop_timers()
+        if hasattr(self._discovery_tab, "_save_criteria_timer") and self._discovery_tab._save_criteria_timer.isActive():
+            self._discovery_tab._save_criteria_timer.stop()
+            self._discovery_tab.save_criteria()
         self._discovery_tab.stop_worker(wait_ms=1500)
         self._discovery_tab.close_cache()
         self.lan_companion.stop()

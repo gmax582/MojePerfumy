@@ -28,6 +28,20 @@ from src.name_cleaner import extract_supported_urls_from_text
 from src.ui.widgets import set_plain_text_format, show_plain_message
 
 _SEVERITY_LABELS = {"high": "Wysoka", "medium": "Średnia", "low": "Niska"}
+_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+
+
+class _SeveritySortItem(QTableWidgetItem):
+    """Komórka wagi sortująca po priorytecie (Wysoka → Średnia → Niska)."""
+
+    def __init__(self, text: str, rank: int) -> None:
+        super().__init__(text)
+        self._rank = int(rank)
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _SeveritySortItem):
+            return self._rank < other._rank
+        return super().__lt__(other)
 _CATEGORY_LABELS = {
     "duplicate": "Duplikat",
     "empty_offer": "Pusta oferta",
@@ -47,6 +61,7 @@ class HealthAuditorDialog(QDialog):
         *,
         on_jump_perfume: Callable[[int], None] | None = None,
         on_enrich_perfumes: Callable[[list[Perfume]], None] | None = None,
+        on_compare_perfumes: Callable[[list[Perfume]], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -55,6 +70,7 @@ class HealthAuditorDialog(QDialog):
         self._db = db
         self._on_jump = on_jump_perfume
         self._on_enrich = on_enrich_perfumes
+        self._on_compare = on_compare_perfumes
         self._issues: list[AuditIssue] = []
         self._undo_fixes: list[list[dict[str, object]]] = []
         self.fixed_any = False
@@ -115,6 +131,38 @@ class HealthAuditorDialog(QDialog):
         self._detail_lbl.setWordWrap(True)
         root.addWidget(self._detail_lbl)
 
+        # Kontekstowy pasek szybkiego uzupełniania braków metadanych inline (bez zamykania Audytora)
+        from src.models import ITEM_KINDS, VALID_TIERS  # noqa: PLC0415
+
+        self._inline_bar = QWidget()
+        il = QHBoxLayout(self._inline_bar)
+        il.setContentsMargins(0, 2, 0, 2)
+        il.setSpacing(6)
+        il.addWidget(QLabel("Szybka poprawa:"))
+        self._inline_vol_edit = QLineEdit()
+        self._inline_vol_edit.setPlaceholderText("Poj. np. 100ml")
+        self._inline_vol_edit.setMaximumWidth(120)
+        self._inline_kind_combo = QComboBox()
+        self._inline_kind_combo.addItem("— Forma —", "")
+        for k in ITEM_KINDS:
+            if k:
+                self._inline_kind_combo.addItem(k, k)
+        self._inline_tier_combo = QComboBox()
+        self._inline_tier_combo.addItem("— Tier —", "")
+        for t in VALID_TIERS:
+            if t:
+                self._inline_tier_combo.addItem(f"Tier {t}", t)
+        self._btn_inline_save = QPushButton("💾 Zapisz i następny")
+        self._btn_inline_save.setProperty("variant", "primary")
+        self._btn_inline_save.clicked.connect(self._on_inline_save_next)
+        il.addWidget(self._inline_vol_edit)
+        il.addWidget(self._inline_kind_combo)
+        il.addWidget(self._inline_tier_combo)
+        il.addWidget(self._btn_inline_save)
+        il.addStretch()
+        self._inline_bar.hide()
+        root.addWidget(self._inline_bar)
+
         btns = QHBoxLayout()
         self._btn_fix_sel = QPushButton("🔧 Napraw zaznaczone")
         self._btn_fix_sel.setProperty("variant", "primary")
@@ -128,13 +176,23 @@ class HealthAuditorDialog(QDialog):
         self._btn_enrich_missing.setToolTip("Wysyła pozycje z brakującymi porami roku lub linkami do kolejki pobierania danych")
         self._btn_enrich_missing.setVisible(self._on_enrich is not None)
         self._btn_enrich_missing.clicked.connect(self._on_enrich_missing_clicked)
-        self._btn_jump = QPushButton("👁 Pokaż pozycję")
+        self._btn_compare_dup = QPushButton("⚖️ Porównaj duplikaty")
+        self._btn_compare_dup.setEnabled(False)
+        self._btn_compare_dup.hide()
+        self._btn_compare_dup.clicked.connect(self._on_compare_duplicates_clicked)
+        self._btn_peek = QPushButton("👁 Pokaż w tle")
+        self._btn_peek.setToolTip("Przełącza zaznaczony zapach w głównym oknie bez zamykania Audytora")
+        self._btn_peek.setEnabled(False)
+        self._btn_peek.clicked.connect(self._on_peek_clicked)
+        self._btn_jump = QPushButton("👁 Przejdź i zamknij")
         self._btn_jump.setEnabled(False)
         self._btn_jump.clicked.connect(self._on_jump_clicked)
         btns.addWidget(self._btn_fix_sel)
         btns.addWidget(self._btn_fix_all)
         btns.addWidget(self._btn_enrich_missing)
+        btns.addWidget(self._btn_compare_dup)
         btns.addWidget(self._btn_undo)
+        btns.addWidget(self._btn_peek)
         btns.addWidget(self._btn_jump)
         btns.addStretch()
         btn_close = QPushButton("Zamknij")
@@ -215,7 +273,10 @@ class HealthAuditorDialog(QDialog):
         try:
             self._table.setRowCount(len(shown))
             for r, iss in enumerate(shown):
-                it_s = QTableWidgetItem(_SEVERITY_LABELS.get(iss.severity, iss.severity.upper()))
+                it_s = _SeveritySortItem(
+                    _SEVERITY_LABELS.get(iss.severity, iss.severity.upper()),
+                    _SEVERITY_RANK.get(iss.severity, 9),
+                )
                 if iss.perfume_id is not None:
                     it_s.setData(Qt.ItemDataRole.UserRole, int(iss.perfume_id))
                 it_s.setData(Qt.ItemDataRole.UserRole + 1, iss)
@@ -296,24 +357,54 @@ class HealthAuditorDialog(QDialog):
         row = self._table.currentRow()
         if hasattr(self, "_btn_jump"):
             self._btn_jump.setEnabled(row >= 0 and self._on_jump is not None)
+        if hasattr(self, "_btn_peek"):
+            self._btn_peek.setEnabled(row >= 0 and self._on_jump is not None)
+        iss = None
+        if row >= 0:
+            it_cur = self._table.item(row, 0)
+            maybe_iss = it_cur.data(Qt.ItemDataRole.UserRole + 1) if it_cur is not None else None
+            if isinstance(maybe_iss, AuditIssue):
+                iss = maybe_iss
+        if hasattr(self, "_inline_bar"):
+            show_inline = iss is not None and iss.category == "missing_meta" and iss.perfume_id is not None
+            self._inline_bar.setVisible(show_inline)
+            if show_inline and iss is not None and iss.perfume_id is not None:
+                p_obj = self._db.get_perfume(int(iss.perfume_id))
+                if p_obj is not None:
+                    self._inline_vol_edit.setText(p_obj.volume or "")
+                    ik = self._inline_kind_combo.findData(p_obj.item_kind or "")
+                    self._inline_kind_combo.setCurrentIndex(ik if ik >= 0 else 0)
+                    it_t = self._inline_tier_combo.findData(p_obj.tier or "")
+                    self._inline_tier_combo.setCurrentIndex(it_t if it_t >= 0 else 0)
+        if hasattr(self, "_btn_compare_dup"):
+            dup_ids: list[int] = []
+            if iss is not None and iss.category == "duplicate":
+                seen_d: set[int] = set()
+                for cand_id in (iss.perfume_id, *iss.related_perfume_ids):
+                    if cand_id is not None and int(cand_id) not in seen_d:
+                        seen_d.add(int(cand_id))
+                        dup_ids.append(int(cand_id))
+            can_cmp = len(dup_ids) >= 2
+            self._btn_compare_dup.setVisible(can_cmp)
+            self._btn_compare_dup.setEnabled(can_cmp)
         if row < 0:
             self._detail_lbl.setText(status_msg or "Zaznacz wiersz, aby podejrzeć szczegóły.")
             return
         it = self._table.item(row, 0)
         iss = it.data(Qt.ItemDataRole.UserRole + 1) if it is not None else None
         if not isinstance(iss, AuditIssue) or iss.perfume_id is None:
-            self._detail_lbl.setText("")
+            self._detail_lbl.setText(status_msg)
             return
         p = self._db.get_perfume(int(iss.perfume_id))
         if p is None:
-            self._detail_lbl.setText("")
+            self._detail_lbl.setText(status_msg)
             return
         if iss.autofix_kind == "clear_broken_image":
-            self._detail_lbl.setText(f"Ścieżka do wyczyszczenia: {p.image_local_path}")
+            detail = f"Ścieżka do wyczyszczenia: {p.image_local_path}"
         elif iss.autofix_kind == "extract_raw_links":
             urls = extract_supported_urls_from_text(p.raw_input)
             preview = ", ".join(f"{k}={v}" for k, v in urls.items() if v)
-            self._detail_lbl.setText(f"Wykryte linki w raw_input: {preview or 'brak'}")
+            detail = f"Wykryte linki w raw_input: {preview or 'brak'}"
         elif iss.category == "duplicate":
             ids_to_show = list(iss.related_perfume_ids) if iss.related_perfume_ids else [int(p.id)]
             lines_d = [iss.message]
@@ -334,9 +425,10 @@ class HealthAuditorDialog(QDialog):
                     if x
                 )
                 lines_d.append(f"• #{rp.id}: {rp.display_title} ({meta})")
-            self._detail_lbl.setText("\n".join(lines_d))
+            detail = "\n".join(lines_d)
         else:
-            self._detail_lbl.setText(iss.message)
+            detail = iss.message
+        self._detail_lbl.setText(f"{status_msg}\n{detail}" if status_msg else detail)
 
     def _apply_fixes_for(self, issues: list[AuditIssue]) -> None:
         undo_batch: list[dict[str, object]] = []
@@ -446,6 +538,13 @@ class HealthAuditorDialog(QDialog):
                     active=True,
                     note=str(item.get("note") or ""),
                 )
+            elif kind == "meta":
+                self._db.update_user_fields(
+                    int(item["perfume_id"]),  # type: ignore[arg-type]
+                    volume=str(item.get("prev_volume") or ""),
+                    item_kind=str(item.get("prev_item_kind") or ""),
+                    tier=str(item.get("prev_tier") or ""),
+                )
             elif kind == "delete_wl_dup":
                 snaps = list(item.get("snapshots") or [])  # type: ignore[arg-type]
                 if snaps:
@@ -453,6 +552,86 @@ class HealthAuditorDialog(QDialog):
         self._btn_undo.setEnabled(bool(self._undo_fixes))
         self.fixed_any = bool(self._undo_fixes)
         self._refresh(status_msg="↩ Cofnięto ostatnią paczkę napraw.")
+
+    def _on_inline_save_next(self) -> None:
+        from src.ui.perfume_actions import _validate_volume_input  # noqa: PLC0415
+
+        row = self._table.currentRow()
+        if row < 0:
+            return
+        it = self._table.item(row, 0)
+        iss = it.data(Qt.ItemDataRole.UserRole + 1) if it is not None else None
+        if not isinstance(iss, AuditIssue) or iss.perfume_id is None:
+            return
+        p = self._db.get_perfume(int(iss.perfume_id))
+        if p is None or p.id is None:
+            return
+        validated_vol = _validate_volume_input(self, self._inline_vol_edit.text())
+        if validated_vol is None:
+            return
+        new_vol = validated_vol
+        new_kind = str(self._inline_kind_combo.currentData() or "")
+        new_tier = str(self._inline_tier_combo.currentData() or "")
+        if new_vol == (p.volume or "") and new_kind == (p.item_kind or "") and new_tier == (p.tier or ""):
+            self._detail_lbl.setText("ℹ Nie wprowadzono żadnych zmian.")
+            return
+        prev_key = self._issue_check_key(iss)
+        undo_entry: dict[str, object] = {
+            "kind": "meta",
+            "perfume_id": int(p.id),
+            "prev_volume": p.volume or "",
+            "prev_item_kind": p.item_kind or "",
+            "prev_tier": p.tier or "",
+        }
+        self._db.update_user_fields(int(p.id), volume=new_vol, item_kind=new_kind, tier=new_tier)
+        self._undo_fixes.append([undo_entry])
+        self._btn_undo.setEnabled(True)
+        self.fixed_any = True
+        self._refresh(status_msg=f"✓ Zapisano metadane dla „{p.display_title}”.")
+        if self._table.rowCount() > 0:
+            same_row_still_there = False
+            if row < self._table.rowCount():
+                cur_it = self._table.item(row, 0)
+                cur_iss = cur_it.data(Qt.ItemDataRole.UserRole + 1) if cur_it is not None else None
+                if isinstance(cur_iss, AuditIssue) and self._issue_check_key(cur_iss) == prev_key:
+                    same_row_still_there = True
+            next_row = min(row + 1 if same_row_still_there else row, self._table.rowCount() - 1)
+            self._table.selectRow(next_row)
+
+    def _on_compare_duplicates_clicked(self) -> None:
+        row = self._table.currentRow()
+        if row < 0:
+            return
+        it = self._table.item(row, 0)
+        iss = it.data(Qt.ItemDataRole.UserRole + 1) if it is not None else None
+        if not isinstance(iss, AuditIssue) or iss.category != "duplicate":
+            return
+        seen: set[int] = set()
+        items: list[Perfume] = []
+        for cid in (iss.perfume_id, *iss.related_perfume_ids):
+            if cid is not None and int(cid) not in seen:
+                seen.add(int(cid))
+                p = self._db.get_perfume(int(cid))
+                if p is not None:
+                    items.append(p)
+        if len(items) < 2:
+            return
+        if self._on_compare is not None:
+            self._on_compare(items[:4])
+            return
+        from src.ui.compare_perfumes_dialog import ComparePerfumesDialog  # noqa: PLC0415
+
+        dlg = ComparePerfumesDialog(items[:4], parent=self)
+        dlg.exec()
+
+    def _on_peek_clicked(self) -> None:
+        row = self._table.currentRow()
+        if row < 0 or self._on_jump is None:
+            return
+        it = self._table.item(row, 0)
+        pid = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        if isinstance(pid, int):
+            self._on_jump(pid)
 
     def _on_jump_clicked(self) -> None:
         row = self._table.currentRow()
